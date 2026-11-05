@@ -3752,4 +3752,19 @@ fn remaining_panel_and_modal_boxes_navigate_with_arrows() {
             .is_none()
     );
     assert_eq!(ui.reason.as_deref(), Some("ab!"));
+
+#[test]
+fn the_pointer_is_an_i_beam_over_a_find_bar_input_row() {
+    use crate::pointer_shape::PointerShape::{Arrow, Text};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut find = crate::widgets::editor_find::EditorFind::new(
+        String::from("needle"),
+        crate::widgets::search::SearchOpts::default(),
+    );
+    find.last_rect = ratatui::layout::Rect::new(10, 2, 48, 3);
+    app.editor_find = Some(find);
+    assert_eq!(app.pointer_shape_at(15, 3), Text);
+    assert_eq!(app.pointer_shape_at(10, 3), Arrow, "the left border");
+    assert_eq!(app.pointer_shape_at(15, 2), Arrow, "the title row");
 }
