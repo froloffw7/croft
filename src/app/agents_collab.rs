@@ -149,6 +149,9 @@ pub(super) struct PairState {
     /// The comment box a reply turn answers: the navigator's prose is
     /// appended to it (one thread) rather than opening a second box.
     pub(super) reply_note: Option<u64>,
+    /// Where the answer of a Save Context turn is written (CONTEXT.md in the
+    /// workspace); its prose is captured instead of anchored as a comment.
+    pub(super) save_context: Option<std::path::PathBuf>,
     /// Notes the navigator left since its turn started, so the TurnDone
     /// status can surface them instead of overwriting the NoteAdded status.
     pub(super) notes_this_turn: usize,
@@ -218,6 +221,7 @@ impl PairState {
             commentary_buf: String::new(),
             turn_origin: None,
             reply_note: None,
+            save_context: None,
             notes_this_turn: 0,
             last_noted_file: None,
             noted_files: std::collections::BTreeSet::new(),
@@ -1438,6 +1442,22 @@ impl App {
                     let prose = std::mem::take(&mut self.pair.commentary_buf);
                     let origin = self.pair.turn_origin.take();
                     let reply_note = self.pair.reply_note.take();
+                    if let Some(path) = self.pair.save_context.take() {
+                        if cancelled || failed.is_some() || prose.trim().is_empty() {
+                            self.status =
+                                format!("{name}: context not saved (turn did not finish)");
+                        } else {
+                            let text = strip_wrapping_fence(prose.trim());
+                            self.status = match std::fs::write(&path, format!("{text}\n")) {
+                                Ok(()) => format!(
+                                    "Saved context to {} (edit it freely; it is loaded when the navigator starts)",
+                                    path.display()
+                                ),
+                                Err(e) => format!("Saving context failed: {e}"),
+                            };
+                        }
+                        continue;
+                    }
                     self.reply_waiting = None;
                     // Whatever the outcome, the fix turn is over: the row's
                     // spinner stops, and the LSP's next publish decides
@@ -1779,6 +1799,36 @@ impl App {
 
     /// Palette: drop every navigator comment — the pilot's anchors, the
     /// per-file snapshots, and the boxes they feed.
+    /// `Navigator: Save Context`: ask the model for notes to continue the
+    /// work in a new session and write its answer to CONTEXT.md in the
+    /// workspace root, updating the file when one exists.
+    pub(super) fn save_navigator_context(&mut self) {
+        let Some(host) = &self.pair.host else {
+            self.status =
+                String::from("Navigator is not active (run croft pair in this workspace)");
+            return;
+        };
+        if host.is_busy() {
+            self.status = format!("{} is mid-turn; wait for it to finish", host.name());
+            return;
+        }
+        let path = self.tree.root.join(crate::pair::CONTEXT_FILE);
+        let existing = std::fs::read_to_string(&path).ok();
+        let body = crate::pair::save_context_instruction(existing.as_deref());
+        match host.send_plain_turn(body) {
+            Ok(()) => {
+                self.pair.save_context = Some(path);
+                self.pair.turn_origin = None;
+                self.status = format!(
+                    "Asked {} to write {}",
+                    host.name(),
+                    crate::pair::CONTEXT_FILE
+                );
+            }
+            Err(e) => self.status = format!("Save context failed: {e}"),
+        }
+    }
+
     pub(super) fn clear_navigator_notes(&mut self) {
         if let Some(host) = &self.pair.host {
             host.clear_notes();
@@ -3888,4 +3938,17 @@ impl ServerModels {
             &self.name
         }
     }
+}
+
+/// A model sometimes wraps the whole reply in one Markdown fence; the file
+/// should hold the notes, not the fence.
+pub(super) fn strip_wrapping_fence(text: &str) -> &str {
+    let t = text.trim();
+    if let Some(rest) = t.strip_prefix("```")
+        && let Some(nl) = rest.find('\n')
+        && let Some(body) = rest[nl + 1..].strip_suffix("```")
+    {
+        return body.trim();
+    }
+    t
 }

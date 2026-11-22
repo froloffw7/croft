@@ -2871,6 +2871,11 @@ commands! {
         title: "Navigator: Clear Comments",
         hint: "",
     }
+    SaveNavigatorContext {
+        id: "navigator_save_context",
+        title: "Navigator: Save Context to CONTEXT.md",
+        hint: "",
+    }
     /// Toggle the navigator's proactive comment-only looks (a completed
     /// construct plus a typing pause hands it the floor on its own).
     ToggleProactiveNavigator {
