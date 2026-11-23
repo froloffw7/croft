@@ -102,6 +102,28 @@ impl Setting {
     }
 }
 
+/// The default (empty), then the sixteen ANSI names of the active theme (the same
+/// list as `widgets::hover::ANSI_NAMES`, which a test keeps in step).
+const HOVER_COLOURS: &[&str] = &[
+    "",
+    "black",
+    "red",
+    "green",
+    "yellow",
+    "blue",
+    "magenta",
+    "cyan",
+    "white",
+    "bright_black",
+    "bright_red",
+    "bright_green",
+    "bright_yellow",
+    "bright_blue",
+    "bright_magenta",
+    "bright_cyan",
+    "bright_white",
+];
+
 /// Every top-level setting, in `Prefs`'s order.
 pub static SETTINGS: &[Setting] = &[
     workspace("theme").values(Values::Theme),
@@ -147,6 +169,13 @@ pub static SETTINGS: &[Setting] = &[
     workspace("disable_bracket_colors"),
     workspace("disable_indent_guides"),
     user("home_walks_wrapped_rows"),
+    user("hover_heading").values(Values::OneOf(&["soft", "color", "accent", "pill"])),
+    user("hover_heading_color").values(Values::OneOf(HOVER_COLOURS)),
+    user("hover_icon").values(Values::OneOf(&["accent", "color", "pill"])),
+    user("hover_icon_color").values(Values::OneOf(HOVER_COLOURS)),
+    user("hover_heading_pill_color").values(Values::OneOf(HOVER_COLOURS)),
+    user("hover_icon_pill_color").values(Values::OneOf(HOVER_COLOURS)),
+    user("popup_border").values(Values::OneOf(&["plain", "rounded", "double", "thick"])),
     workspace("line_numbers").values(Values::OneOf(&["on", "relative", "interval", "off"])),
     workspace("disable_inlay_hints"),
     user("disable_proactive_navigator"),
