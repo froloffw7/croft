@@ -80,7 +80,7 @@ r00 c000-002 fg=reset bg=#000000
 r00 c003-003 fg=darkgray bg=#000000
 r00 c004-013 fg=#e7e7e7 bg=#000000 mod=BOLD
 r00 c014-030 fg=darkgray bg=#000000
-r00 c031-033 fg=#4fb1a6 bg=#000000
+r00 c031-033 fg=#e7e7e7 bg=#000000
 r00 c034-034 fg=darkgray bg=#000000
 r00 c035-045 fg=white bg=#264f4a mod=BOLD
 r00 c046-111 fg=reset bg=#1f2436
@@ -708,7 +708,7 @@ r25 c070-076 fg=#808898 bg=#000000
 r25 c077-077 fg=reset bg=#000000
 r25 c078-087 fg=#808898 bg=#000000
 r25 c088-115 fg=reset bg=#000000
-r25 c116-118 fg=#4fb1a6 bg=#000000
+r25 c116-118 fg=#e7e7e7 bg=#000000
 r25 c119-119 fg=reset bg=#000000
 r26 c000-002 fg=reset bg=#000000
 r26 c003-003 fg=darkgray bg=#000000
