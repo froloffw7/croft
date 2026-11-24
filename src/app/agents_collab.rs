@@ -149,6 +149,12 @@ pub(super) struct PairState {
     /// The comment box a reply turn answers: the navigator's prose is
     /// appended to it (one thread) rather than opening a second box.
     pub(super) reply_note: Option<u64>,
+    /// The note-id watermark when the reply went out: notes the model makes
+    /// after it belong to the thread answered.
+    pub(super) reply_since: u64,
+    /// The question just asked of the navigator, so its answer's box opens
+    /// with it.
+    pub(super) ask_text: Option<String>,
     /// Where the answer of a Save Context turn is written (CONTEXT.md in the
     /// workspace); its prose is captured instead of anchored as a comment.
     pub(super) save_context: Option<std::path::PathBuf>,
@@ -221,6 +227,8 @@ impl PairState {
             commentary_buf: String::new(),
             turn_origin: None,
             reply_note: None,
+            reply_since: u64::MAX,
+            ask_text: None,
             save_context: None,
             notes_this_turn: 0,
             last_noted_file: None,
@@ -1442,6 +1450,7 @@ impl App {
                     let prose = std::mem::take(&mut self.pair.commentary_buf);
                     let origin = self.pair.turn_origin.take();
                     let reply_note = self.pair.reply_note.take();
+                    let ask_text = self.pair.ask_text.take();
                     if let Some(path) = self.pair.save_context.take() {
                         if cancelled || failed.is_some() || prose.trim().is_empty() {
                             self.status =
@@ -1494,16 +1503,38 @@ impl App {
                         // the box was ignored meanwhile) the answer is not lost:
                         // it falls through to OUTPUT below.
                         let mut appended = false;
-                        let landed_id = match (reply_note, &self.pair.host) {
-                            (Some(id), Some(h)) if h.append_to_note(id, prose.trim()) => {
-                                appended = true;
-                                Some(id)
+                        let thread = match (reply_note, &self.pair.host) {
+                            (Some(id), Some(h)) => {
+                                // A model that answered through its note tool
+                                // made boxes of its own: they join the thread.
+                                let folded = h.fold_notes_into(id, self.pair.reply_since);
+                                (folded.iter().any(|b| b.trim() == prose.trim())
+                                    || h.append_to_note(id, prose.trim()))
+                                .then_some(id)
                             }
-                            _ => anchor.as_ref().and_then(|(f, row)| {
-                                self.pair.host
-                                    .as_ref()
-                                    .and_then(|h| h.add_note_now(f, *row, prose.trim()))
-                            }),
+                            _ => None,
+                        };
+                        let landed_id = if let Some(id) = thread {
+                            appended = true;
+                            Some(id)
+                        } else {
+                            anchor.as_ref().and_then(|(f, row)| {
+                                self.pair.host.as_ref().and_then(|h| {
+                                    // The same words already left through the
+                                    // note tool: one box, not two.
+                                    h.note_with_body(f, prose.trim()).or_else(|| {
+                                        // An ask's box opens with the question,
+                                        // so the box says what it answers.
+                                        let body = match ask_text.as_deref() {
+                                            Some(q) if !q.is_empty() => {
+                                                format!("you: {q}\n{}", prose.trim())
+                                            }
+                                            _ => prose.trim().to_string(),
+                                        };
+                                        h.add_note_now(f, *row, &body)
+                                    })
+                                })
+                            })
                         };
                         // Scroll the answer into view: it lands below the
                         // caret and sat off screen until the caret moved.
