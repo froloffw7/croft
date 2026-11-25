@@ -2893,7 +2893,7 @@ commands! {
     /// caret (Shift+F4).
     IgnoreComment {
         id: "navigator_ignore_comment",
-        title: "Navigator: Ignore Comment",
+        title: "Navigator: Hide Comment",
         hint: "Shift+F4",
     }
 }
