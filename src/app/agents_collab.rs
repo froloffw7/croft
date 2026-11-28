@@ -1010,6 +1010,22 @@ impl App {
                     // spinner stops, and the LSP's next publish decides
                     // whether the row itself goes (#374).
                     self.clear_problem_fix();
+                    // A reply answered ONLY through note fences (no prose)
+                    // still belongs to the thread it answered: fold those
+                    // boxes in instead of leaving a second frame beside it.
+                    if !cancelled
+                        && prose.trim().is_empty()
+                        && let Some(id) = reply_note
+                    {
+                        let since = self.pair_reply_since;
+                        let folded = self
+                            .pair_host
+                            .as_ref()
+                            .is_some_and(|h| !h.fold_notes_into(id, since).is_empty());
+                        if folded {
+                            self.reveal_box = Some(id);
+                        }
+                    }
                     if !cancelled && !prose.trim().is_empty() {
                         // Anchor the turn's prose at its invocation point (or
                         // where it last commented). A file that is not live
