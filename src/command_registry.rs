@@ -2846,18 +2846,18 @@ commands! {
         title: "Navigator: Next Comment",
         hint: "F4",
     }
-    /// Focus the active file's previous comment box (Cmd/Ctrl+F4).
+    /// Focus the active file's previous comment box (Shift+F4).
     PreviousComment {
         id: "navigator_previous_comment",
         title: "Navigator: Previous Comment",
-        hint: "Cmd+F4",
+        hint: "Shift+F4",
     }
-    /// Ignore the focused navigator comment box, or the next one from the
-    /// caret (Shift+F4).
+    /// Hide the focused navigator comment box, or the next one from the
+    /// caret (Cmd/Ctrl+F4).
     IgnoreComment {
         id: "navigator_ignore_comment",
         title: "Navigator: Hide Comment",
-        hint: "Shift+F4",
+        hint: "Cmd+F4",
     }
 }
 

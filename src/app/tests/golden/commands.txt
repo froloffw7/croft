@@ -489,8 +489,8 @@
 486 | ClearNavigatorNotes | navigator_clear_notes | Navigator: Clear Comments |  |  |  |
 487 | ToggleProactiveNavigator | navigator_toggle_proactive | Navigator: Toggle Proactive Comments |  |  |  |
 488 | NextComment | navigator_next_comment | Navigator: Next Comment |  | F4 | F4 |
-489 | PreviousComment | navigator_previous_comment | Navigator: Previous Comment |  | Cmd+F4 | Ctrl+F4 |
-490 | IgnoreComment | navigator_ignore_comment | Navigator: Hide Comment |  | Shift+F4 | Shift+F4 |
+489 | PreviousComment | navigator_previous_comment | Navigator: Previous Comment |  | Shift+F4 | Shift+F4 |
+490 | IgnoreComment | navigator_ignore_comment | Navigator: Hide Comment |  | Cmd+F4 | Ctrl+F4 |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

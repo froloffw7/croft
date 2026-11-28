@@ -195,7 +195,7 @@ it leaves, and riding its edits as they stream. Inside the editor:
   box's exchange from a local model's conversation, so a long-running chat stays within its
   context; it needs a local provider, since the Claude CLI keeps its own history. A reply is your turn: ask for the change a box proposes
   ("correct this") and the edit streams in, exactly as for `Cmd+K Q`. `F4` hops to the next
-  box, `Shift+F4` hides one. Any edit it attempts on a yielded turn is discarded by the
+  box, `Shift+F4` goes back, `Cmd/Ctrl+F4` hides one. Any edit it attempts on a yielded turn is discarded by the
   host, not just discouraged.
 - **Cancel a stream mid-run**: click the orange `■` stop button in the gutter or press
   `Cmd+K X` — the streamed text is reverted and the conversation stays alive for your next
