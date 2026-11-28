@@ -2525,6 +2525,7 @@ impl App {
             Cmd::SaveNavigatorContext => self.save_navigator_context(),
             Cmd::ToggleProactiveNavigator => self.toggle_proactive_navigator(),
             Cmd::NextComment => self.cycle_comment_box(),
+            Cmd::PreviousComment => self.cycle_comment_box_back(),
             Cmd::IgnoreComment => self.ignore_focused_comment(),
             Cmd::RunTask => self.open_run_task_picker(),
             Cmd::RunBuildTask => self.run_build_task(),

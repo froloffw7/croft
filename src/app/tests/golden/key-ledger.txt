@@ -143,6 +143,7 @@ editor | ctrl+f | status="Find: type to search, Enter next, Shift+Enter prev, Es
 editor | ctrl+f10 | status="Run to Cursor: no debug session"
 editor | ctrl+f12 | -
 editor | ctrl+f2 | caret=4:13 sel=4:8-4:13 carets=1:35-1:40,5:7-5:12,6:19-6:24 status="Selected 4 occurrences (type to replace, Esc to cancel)"
+editor | ctrl+f4 | status="No navigator comments in this file"
 editor | ctrl+g g | caret=0:0 status="Top of file"
 editor | ctrl+home | caret=0:0
 editor | ctrl+insert | -
@@ -433,6 +434,7 @@ selection | ctrl+f | status="Find: type to search, Enter next, Shift+Enter prev,
 selection | ctrl+f10 | status="Run to Cursor: no debug session"
 selection | ctrl+f12 | -
 selection | ctrl+f2 | status="No symbol under cursor"
+selection | ctrl+f4 | status="No navigator comments in this file"
 selection | ctrl+g g | caret=0:0 sel=- status="Top of file"
 selection | ctrl+home | caret=0:0 sel=-
 selection | ctrl+insert | status="Copied 5 chars to clipboard" clip="total"
@@ -723,6 +725,7 @@ explorer | ctrl+f | +prompt("New File in ." "")
 explorer | ctrl+f10 | status="Run to Cursor: no debug session"
 explorer | ctrl+f12 | -
 explorer | ctrl+f2 | +prompt("Rename main.rs" "main.rs")
+explorer | ctrl+f4 | -
 explorer | ctrl+g g | -
 explorer | ctrl+home | tree=./+,.vscode/,docs/,main.rs > .
 explorer | ctrl+insert | status="Copied 1 item"
@@ -1012,6 +1015,7 @@ terminal | ctrl+f | status="Find in terminal: type to search, Enter next, Shift+
 terminal | ctrl+f10 | status="Run to Cursor: no debug session"
 terminal | ctrl+f12 | typed=0:"\u{1b}[24;5~"
 terminal | ctrl+f2 | typed=0:"\u{1b}[1;5Q"
+terminal | ctrl+f4 | typed=0:"\u{1b}[1;5S"
 terminal | ctrl+g g | typed=0:"\u{7}g"
 terminal | ctrl+home | typed=0:"\u{1b}[1;5H"
 terminal | ctrl+insert | typed=0:"\u{1b}[2;5~"
@@ -1302,6 +1306,7 @@ search | ctrl+f | status="Search: unhandled Ctrl+f"
 search | ctrl+f10 | status="Run to Cursor: no debug session"
 search | ctrl+f12 | -
 search | ctrl+f2 | -
+search | ctrl+f4 | -
 search | ctrl+g g | status="Search: unhandled Ctrl+g" search="totalg" @Query:6 hits=0@0
 search | ctrl+home | search="total" @Query:0 hits=4@0
 search | ctrl+insert | -
@@ -1592,6 +1597,7 @@ scm | ctrl+f | -
 scm | ctrl+f10 | status="Run to Cursor: no debug session"
 scm | ctrl+f12 | -
 scm | ctrl+f2 | -
+scm | ctrl+f4 | -
 scm | ctrl+g g | scm="Ship itg"@8 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+home | scm="Ship it"@0 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+insert | -
@@ -1882,6 +1888,7 @@ palette | ctrl+f | -
 palette | ctrl+f10 | -
 palette | ctrl+f12 | -
 palette | ctrl+f2 | -
+palette | ctrl+f4 | -
 palette | ctrl+f5 | -
 palette | ctrl+g g | ~palette("g" @1 > "Go Back")
 palette | ctrl+home | -
@@ -2175,6 +2182,7 @@ confirm | ctrl+f | -
 confirm | ctrl+f10 | -
 confirm | ctrl+f12 | -
 confirm | ctrl+f2 | -
+confirm | ctrl+f4 | -
 confirm | ctrl+f5 | -
 confirm | ctrl+g g | -
 confirm | ctrl+home | -

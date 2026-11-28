@@ -506,6 +506,11 @@ impl App {
                 self.cycle_comment_box();
                 return;
             }
+            // Cmd/Ctrl+F4: the previous box.
+            if key.modifiers == KeyModifiers::CONTROL || key.modifiers == KeyModifiers::SUPER {
+                self.cycle_comment_box_back();
+                return;
+            }
         }
         if is_completion_trigger_key(key) {
             self.trigger_completion();

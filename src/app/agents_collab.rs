@@ -3796,6 +3796,24 @@ pub(super) fn next_note_by_row(notes: &[(u64, usize, String)], here: (usize, usi
         .unwrap_or(0)
 }
 
+/// The mirror of [`next_note_by_row`]: the nearest note strictly before
+/// `here` (by row, then position), wrapping to the last one.
+pub(super) fn prev_note_by_row(notes: &[(u64, usize, String)], here: (usize, usize)) -> usize {
+    notes
+        .iter()
+        .enumerate()
+        .filter(|(i, (_, row, _))| (*row, *i) < here)
+        .max_by_key(|(i, (_, row, _))| (*row, *i))
+        .or_else(|| {
+            notes
+                .iter()
+                .enumerate()
+                .max_by_key(|(i, (_, row, _))| (*row, *i))
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
 /// The text a lane's Explorer root row wears after its name (#348): the
 /// branch, then the seated agent as the pane pill shows it (`◆ claude ●`),
 /// or the configured agent's bare name while nothing is seated yet, or
