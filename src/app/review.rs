@@ -168,8 +168,8 @@ pub(super) enum PrGhJob {
 impl App {
     /// Keys while a comment box's reply field has focus: type into the
     /// draft, Enter sends the reply turn, Esc leaves the box (its draft
-    /// survives until the box goes), F4 hops to the next box, Shift+F4
-    /// ignores this one.
+    /// survives until the box goes), F4 hops to the next box, Shift+F4 to
+    /// the previous one, Cmd/Ctrl+F4 hides this one.
     pub(super) fn handle_comment_focus_key(&mut self, key: KeyEvent) {
         // Cmd+V / Ctrl+V where the terminal hands the chord over as a key
         // rather than a bracketed paste: the reply field is the target.
@@ -181,12 +181,12 @@ impl App {
         }
         if matches!(key.code, KeyCode::F(4)) {
             if key.modifiers.contains(KeyModifiers::SHIFT) {
-                self.ignore_focused_comment();
+                self.cycle_comment_box_back();
             } else if key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
             {
-                self.cycle_comment_box_back();
+                self.ignore_focused_comment();
             } else {
                 self.cycle_comment_box();
             }
@@ -893,7 +893,7 @@ impl App {
         self.status = String::from("Comment hidden");
     }
 
-    /// Shift+F4 / palette: ignore the focused box, or the next one from the
+    /// Cmd/Ctrl+F4 / palette: hide the focused box, or the next one from the
     /// caret when none is focused.
     pub(super) fn ignore_focused_comment(&mut self) {
         let id = self
@@ -988,7 +988,7 @@ impl App {
         self.step_comment_box(true);
     }
 
-    /// Cmd/Ctrl+F4: the same walk, backwards.
+    /// Shift+F4: the same walk, backwards.
     pub(super) fn cycle_comment_box_back(&mut self) {
         self.step_comment_box(false);
     }

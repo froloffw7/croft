@@ -125,8 +125,8 @@ Per platform:
 | `Cmd+K` `Q` | Navigator: ask the AI pair programmer about the caret line or the selected lines (also on the gutter and body right-click menus) |
 | `Cmd+K` `Y` | Navigator: yield the turn: it reviews the active file with comments only (orange `◆` in the gutter, and the Navigator OUTPUT channel) |
 | PROBLEMS row right-click → **Fix with Navigator** (also the last row of the `Cmd+.` Quick Fix picker when the caret sits on a diagnostic, and the palette's **Problems: Fix With Navigator**) | Navigator: fix that diagnostic; its edit streams into the buffer. `Cmd+K X` cancels and reverts it |
-| `F4` / `Cmd`/`Ctrl`+`F4` | Focus the active file's next / previous comment box (wraps; the status bar shows "Comment 3 of 9"). While a reply field has focus, `Tab` / `Shift`+`Tab` walk the boxes too |
-| `Shift+F4` | Hide the focused navigator comment box (or the next one from the caret) |
+| `F4` / `Shift+F4` | Focus the active file's next / previous comment box (wraps; the status bar shows "Comment 3 of 9"). While a reply field has focus, `Tab` / `Shift`+`Tab` walk the boxes too |
+| `Cmd`/`Ctrl`+`F4` | Hide the focused navigator comment box (or the next one from the caret) |
 | (box focused) type / `Backspace` / `←` `→` | Edit the box's reply draft |
 | (box focused) `Enter` | Send the reply to the navigator |
 | (box focused) `Esc` | Leave the box and return to the buffer |

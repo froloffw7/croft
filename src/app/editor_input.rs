@@ -495,20 +495,20 @@ impl App {
             self.dismiss_signature_help();
             return;
         }
-        // F4: focus the active file's next navigator comment box;
-        // Shift+F4 ignores the nearest one.
+        // F4: focus the active file's next navigator comment box, Shift+F4
+        // the previous one (the usual next / previous pairing), Cmd/Ctrl+F4
+        // hides the nearest one.
         if matches!(key.code, KeyCode::F(4)) {
             if key.modifiers == KeyModifiers::SHIFT {
-                self.ignore_focused_comment();
+                self.cycle_comment_box_back();
                 return;
             }
             if key.modifiers.is_empty() {
                 self.cycle_comment_box();
                 return;
             }
-            // Cmd/Ctrl+F4: the previous box.
             if key.modifiers == KeyModifiers::CONTROL || key.modifiers == KeyModifiers::SUPER {
-                self.cycle_comment_box_back();
+                self.ignore_focused_comment();
                 return;
             }
         }

@@ -370,7 +370,7 @@ fn turn_done_status_keeps_the_notes_visible() {
     );
 }
 
-/// Cmd/Ctrl+F4 walks the boxes backwards (wrapping), Tab / Shift+Tab do the
+/// Shift+F4 walks the boxes backwards (wrapping), Tab / Shift+Tab do the
 /// same while a reply field has focus, and the status bar says which of how
 /// many the caret is on.
 #[test]
@@ -390,10 +390,10 @@ fn comment_boxes_can_be_walked_backwards_and_say_where_you_are() {
     );
     let focused = |app: &App| app.editor.comment_focus.as_ref().map(|f| f.id);
     // From the top, backwards wraps to the last box.
-    app.handle_key(key(KeyCode::F(4), KeyModifiers::CONTROL)).unwrap();
+    app.handle_key(key(KeyCode::F(4), KeyModifiers::SHIFT)).unwrap();
     assert_eq!((focused(&app), app.editor.cursor_row), (Some(3), 5));
     assert_eq!(app.status, "Comment 3 of 3");
-    app.handle_key(key(KeyCode::F(4), KeyModifiers::CONTROL)).unwrap();
+    app.handle_key(key(KeyCode::F(4), KeyModifiers::SHIFT)).unwrap();
     assert_eq!(focused(&app), Some(2));
     assert_eq!(app.status, "Comment 2 of 3");
     // Forward again, then Tab / Shift+Tab from inside the reply field.
@@ -460,9 +460,9 @@ fn f4_focuses_comment_boxes_typing_edits_the_draft_and_esc_releases() {
         .unwrap();
     assert!(app.editor.comment_focus.is_none());
 
-    // Shift+F4 ignores the nearest box: it leaves the snapshot immediately.
+    // Ctrl+F4 ignores the nearest box: it leaves the snapshot immediately.
     app.editor.cursor_row = 0;
-    app.handle_key(key(KeyCode::F(4), KeyModifiers::SHIFT))
+    app.handle_key(key(KeyCode::F(4), KeyModifiers::CONTROL))
         .unwrap();
     assert_eq!(
         app.pair.navigator_notes.get("f.txt").map(|n| n.len()),

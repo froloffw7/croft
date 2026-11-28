@@ -172,7 +172,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
-                keys: "F4 / Cmd/Ctrl+F4 / Shift+F4",
+                keys: "F4 / Shift+F4 / Cmd/Ctrl+F4",
                 description: "Comments: go to the next / previous comment (the status bar says which of how many), hide the one at the caret; Tab / Shift+Tab do the same while a reply box has focus",
                 handler: "",
             },

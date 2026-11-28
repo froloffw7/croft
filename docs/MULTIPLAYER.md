@@ -493,7 +493,7 @@ The model anchors a remark to a line with a NOTE fence
   appends to exactly one. Only the driver closes a box.
 - Clicking a box or `F4` (next box, wrapping) focuses its reply field.
   `Enter` sends the reply; `Esc` releases the keyboard.
-- `✕ Ignore` (or `Shift+F4`) dismisses one box. "Navigator: Clear Comments"
+- `✕ Ignore` (or `Cmd/Ctrl+F4`) dismisses one box. "Navigator: Clear Comments"
   drops them all.
 - Prose outside fences lands as one comment box at the turn's origin (the
   asked line, the yield caret, or the replied note) when the turn ends.
