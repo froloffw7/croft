@@ -59,10 +59,28 @@ impl App {
         if matches!(key.code, KeyCode::F(4)) {
             if key.modifiers.contains(KeyModifiers::SHIFT) {
                 self.ignore_focused_comment();
+            } else if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+            {
+                self.cycle_comment_box_back();
             } else {
                 self.cycle_comment_box();
             }
             return;
+        }
+        // The reply field is one line, so Tab / Shift+Tab are free to walk
+        // the boxes.
+        match key.code {
+            KeyCode::Tab => {
+                self.cycle_comment_box();
+                return;
+            }
+            KeyCode::BackTab => {
+                self.cycle_comment_box_back();
+                return;
+            }
+            _ => {}
         }
         match key.code {
             KeyCode::Esc => {
@@ -766,6 +784,16 @@ impl App {
     /// The active file's next comment from the caret (by row, wrapping):
     /// (id, row).
     pub(super) fn next_comment_from_caret(&self) -> Option<(u64, usize)> {
+        self.step_comment_from_caret(true)
+            .map(|(id, row, ..)| (id, row))
+    }
+
+    /// The comment `forward` (or back) from the caret or the focused box,
+    /// wrapping: (id, row, its 1-based place in row order, how many there are).
+    pub(super) fn step_comment_from_caret(
+        &self,
+        forward: bool,
+    ) -> Option<(u64, usize, usize, usize)> {
         // Built from the same two SOURCES the render merges, in the same
         // order, rather than from `editor.comment_boxes` itself: that field
         // is a render output, so reading it would make F4 depend on a frame
@@ -812,15 +840,34 @@ impl App {
             .as_ref()
             .and_then(|f| notes.iter().position(|(id, ..)| *id == f.id))
             .map(|i| (notes[i].1, i))
-            .unwrap_or((self.editor.cursor_row, usize::MAX));
-        let idx = next_note_by_row(&notes, here);
-        Some((notes[idx].0, notes[idx].1))
+            .unwrap_or((self.editor.cursor_row, if forward { usize::MAX } else { 0 }));
+        let idx = if forward {
+            next_note_by_row(&notes, here)
+        } else {
+            prev_note_by_row(&notes, here)
+        };
+        let place = notes
+            .iter()
+            .enumerate()
+            .filter(|(i, (_, row, _))| (*row, *i) < (notes[idx].1, idx))
+            .count()
+            + 1;
+        Some((notes[idx].0, notes[idx].1, place, notes.len()))
     }
 
     /// F4: focus the active file's next comment box (by row, wrapping),
     /// jumping the caret to its anchor line so the box scrolls into view.
     pub(super) fn cycle_comment_box(&mut self) {
-        let Some((id, row)) = self.next_comment_from_caret() else {
+        self.step_comment_box(true);
+    }
+
+    /// Cmd/Ctrl+F4: the same walk, backwards.
+    pub(super) fn cycle_comment_box_back(&mut self) {
+        self.step_comment_box(false);
+    }
+
+    fn step_comment_box(&mut self, forward: bool) {
+        let Some((id, row, place, total)) = self.step_comment_from_caret(forward) else {
             self.status = String::from("No navigator comments in this file");
             return;
         };
@@ -830,6 +877,7 @@ impl App {
             Ok(()) => {
                 self.editor.release_comment_focus();
                 self.editor.comment_focus = Some(self.editor.focus_for_comment(id));
+                self.status = format!("Comment {place} of {total}");
             }
             Err(e) => self.status = format!("Comment jump failed: {e}"),
         }

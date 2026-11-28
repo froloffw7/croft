@@ -366,6 +366,43 @@ fn turn_done_status_keeps_the_notes_visible() {
     );
 }
 
+/// Cmd/Ctrl+F4 walks the boxes backwards (wrapping), Tab / Shift+Tab do the
+/// same while a reply field has focus, and the status bar says which of how
+/// many the caret is on.
+#[test]
+fn comment_boxes_can_be_walked_backwards_and_say_where_you_are() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("f.txt");
+    std::fs::write(&file, "a\nb\nc\nd\ne\nf").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.open_file_at_launch(&file);
+    app.navigator_notes.insert(
+        "f.txt".into(),
+        vec![
+            (1, 1, "one".into()),
+            (2, 3, "two".into()),
+            (3, 5, "three".into()),
+        ],
+    );
+    let focused = |app: &App| app.editor.comment_focus.as_ref().map(|f| f.id);
+    // From the top, backwards wraps to the last box.
+    app.handle_key(key(KeyCode::F(4), KeyModifiers::CONTROL)).unwrap();
+    assert_eq!((focused(&app), app.editor.cursor_row), (Some(3), 5));
+    assert_eq!(app.status, "Comment 3 of 3");
+    app.handle_key(key(KeyCode::F(4), KeyModifiers::CONTROL)).unwrap();
+    assert_eq!(focused(&app), Some(2));
+    assert_eq!(app.status, "Comment 2 of 3");
+    // Forward again, then Tab / Shift+Tab from inside the reply field.
+    app.handle_key(key(KeyCode::F(4), KeyModifiers::NONE)).unwrap();
+    assert_eq!(focused(&app), Some(3));
+    app.handle_key(key(KeyCode::BackTab, KeyModifiers::SHIFT)).unwrap();
+    assert_eq!(focused(&app), Some(2));
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+    assert_eq!(focused(&app), Some(3));
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+    assert_eq!((focused(&app), app.status.as_str()), (Some(1), "Comment 1 of 3"));
+}
+
 /// The navigator note popup: opens when the caret LANDS on a noted line
 /// (staying put never re-triggers), Esc dismisses it without eating the
 /// selection, F4 cycles through the file's notes (wrapping) and jumps the
