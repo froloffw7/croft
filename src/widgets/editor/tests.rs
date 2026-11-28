@@ -1982,8 +1982,7 @@ fn provenance_overlay_paints_a_seat_coloured_bar_per_line() {
 #[test]
 fn provenance_overlay_stays_silent_on_a_conflict_header() {
     use crate::provenance::Seat;
-    let mut e = editor_with("<<<<<<< HEAD\na\n=======\nb\n>>>>>>> x");
-    let _ = e.conflicts();
+    let mut e = editor_with("    let _ = e.conflicts();
     e.provenance.record(0..1, Seat::Me);
     e.provenance_overlay = true;
     e.blame_enabled = true;
@@ -22986,6 +22985,7 @@ fn the_toggle_disables_every_pair_behavior() {
     e.backspace();
     assert_eq!(e.lines[0], ")", "off means plain backspace");
 }
+<<<<<<< HEAD
 
 /// A file `bytes` long whose head is `head`: the rest reads as zeros and
 /// costs no disk, which is all a size check looks at.
@@ -24105,4 +24105,63 @@ fn text_hit_stops_at_the_horizontal_scrollbar() {
     );
     assert!(!e.text_hit(col, bar.y), "the bar row keeps the arrow");
     assert!(!e.text_hit(bar.x + 1, bar.y));
+}
+
+/// The wheel walks through a box taller than the window, wrap mode included:
+/// every point of the answer shows on some frame, middle too, wherever the
+/// caret happens to sit (on the box's own line, above it or below it).
+#[test]
+fn wrap_wheeling_down_walks_through_a_tall_comment_box() {
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width: 60,
+        height: 10,
+    };
+    let screen = |e: &mut Editor| -> String {
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        (e as &mut Editor).render(area, &mut buf);
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut missing = Vec::new();
+    for caret in [0usize, 1, 3] {
+        let mut e = editor_with("first\nsecond\nthird\nfourth");
+        e.wrap_override = Some(true);
+        e.comment_boxes = vec![CommentBox {
+            id: 1,
+            line: 0,
+            author: "navigator".into(),
+            body: (0..40)
+                .map(|i| format!("point {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }];
+        e.cursor_row = caret;
+        screen(&mut e);
+        let mut seen = std::collections::HashSet::new();
+        // Up first (the caret below the box starts with the view at the
+        // box's tail), then back down.
+        for step in 0..160 {
+            if step < 80 {
+                e.scroll_up(1);
+            } else {
+                e.scroll_down(1);
+            }
+            let s = screen(&mut e);
+            for i in 0..40 {
+                if s.contains(&format!("point {i} ")) {
+                    seen.insert(i);
+                }
+            }
+        }
+        missing.extend((0..40).filter(|i| !seen.contains(i)).map(|i| (caret, i)));
+    }
+    assert!(missing.is_empty(), "never on screen (caret row, point): {missing:?}");
 }
