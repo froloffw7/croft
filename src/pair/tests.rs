@@ -1977,6 +1977,32 @@ fn malformed_note_headers_become_commentary() {
     }
 }
 
+/// Models copy the prompt's `<file>:<row>>>>` template and close the header
+/// with four `>`: that must still open the fence (it used to show the raw
+/// `<<<NOTE` / `<<<END>>>` text in the comment box). Two do not.
+#[test]
+fn headers_closed_with_extra_angle_brackets_still_open_the_fence() {
+    for chunk in [1, 4, 100] {
+        let events = run_chunks("<<<NOTE a.cpp:0>>>>\nremark\n<<<END>>>\n", chunk);
+        assert!(
+            events.iter().any(
+                |e| matches!(e, FenceEvent::NoteStart { file, row } if file == "a.cpp" && *row == 0)
+            ),
+            "chunk {chunk}"
+        );
+        assert_eq!(note_body_of(&events), "remark");
+        assert!(!commentary_of(&events).contains("<<<"));
+        let events = run_chunks("<<<EDIT a.cpp:0:0-0:0>>>>\nx\n<<<END>>>\n", chunk);
+        assert_eq!(body_of(&events), "x");
+    }
+    let events = run_chunks("<<<NOTE a.cpp:0>>\nremark\n<<<END>>>\n", 100);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, FenceEvent::NoteStart { .. }))
+    );
+}
+
 /// A turn ending mid-note aborts it so nothing anchors.
 #[test]
 fn unterminated_note_aborts_at_finish() {

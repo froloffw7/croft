@@ -11,6 +11,7 @@ pub(super) const PAIR_SYSTEM_PROMPT: &str = r#"You are pair-programming INSIDE t
 To edit a file, emit an edit fence directly in your text output:
 
 <<<EDIT <file>:<start_row>:<start_col>-<end_row>:<end_col>>>>
+(the line ends with exactly three > characters)
 <replacement text>
 <<<END>>>
 
@@ -32,6 +33,7 @@ fn renamed() -> u32 {
 To pin a remark to a specific line WITHOUT editing anything, emit a note fence:
 
 <<<NOTE <file>:<row>>>>
+(the line ends with exactly three > characters, e.g. `<<<NOTE demo.txt:4>>>`)
 <what you want to say about that line>
 <<<END>>>
 

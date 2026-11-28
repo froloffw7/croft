@@ -237,6 +237,15 @@ impl FenceMachine {
     }
 }
 
+/// The header's closing `>>>`, tolerating extra `>` after it: models copy the
+/// prompt's `<file>:<row>>>>` template literally and write four (`...:0>>>>`),
+/// which used to degrade the whole fence to visible commentary. None when
+/// fewer than three close the line.
+fn strip_header_close(rest: &str) -> Option<&str> {
+    let inner = rest.trim_end_matches('>');
+    (rest.len() - inner.len() >= 3).then_some(inner)
+}
+
 /// Parse an EDIT header into its [`FenceEvent::EditStart`]. Two forms:
 /// four integers `<file>:SR:SC-ER:EC` (character range), or two integers
 /// `<file>:SR-ER` (whole rows, inclusive — start column 0, end column
@@ -245,7 +254,7 @@ impl FenceMachine {
 /// ':' or '-'. None = not a well-formed header (the line degrades to
 /// commentary).
 pub(super) fn parse_header(line: &str) -> Option<FenceEvent> {
-    let inner = line.strip_prefix(EDIT_MARKER)?.strip_suffix(">>>")?;
+    let inner = strip_header_close(line.strip_prefix(EDIT_MARKER)?)?;
     parse_char_range_header(inner).or_else(|| parse_whole_line_header(inner))
 }
 
@@ -292,7 +301,7 @@ pub(super) fn parse_whole_line_header(inner: &str) -> Option<FenceEvent> {
 /// row binds rightmost so the file name may itself contain ':'. None = not
 /// a well-formed header (the line degrades to commentary).
 pub(super) fn parse_note_header(line: &str) -> Option<FenceEvent> {
-    let inner = line.strip_prefix(NOTE_MARKER)?.strip_suffix(">>>")?;
+    let inner = strip_header_close(line.strip_prefix(NOTE_MARKER)?)?;
     let (file, row) = inner.rsplit_once(':')?;
     if file.is_empty() {
         return None;
