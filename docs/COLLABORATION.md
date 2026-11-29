@@ -232,6 +232,10 @@ Reasoning models spend the reply budget on hidden thinking; when a turn ends wit
 cap with `--max-tokens` (default 8192, range 256-200000). `--api` and `--max-tokens` are saved in the workspace's
 `pair.json` (`~/.local/state/croft/pair/`); `CROFT_PAIR_API` / `CROFT_PAIR_MAX_TOKENS` override them for one run.
 
+**Raw replies.** `CROFT_PAIR_LOG=/path/to/file` appends every local-model reply, exactly as streamed and before
+the fence parser sees it, with the endpoint and the turn's outcome. Use it to see how a model deviates from the
+`<<<NOTE>>>` / `<<<EDIT>>>` protocol.
+
 **Context window.** A local model has a fixed window (whatever the server was started with) and
 croft cannot read it from every server, so declare it: `croft pair --provider local --model <m>
 --context 131072` (kept in the pair record; later `croft pair` runs inherit it). croft then keeps

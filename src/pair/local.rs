@@ -502,6 +502,7 @@ pub(crate) fn stream_turn_until(
     } else {
         None
     };
+    log_reply(base_url, &assistant, failure.as_deref());
     match failure {
         Some(reason) => {
             messages.pop(); // balanced: the next ask starts a clean exchange
@@ -516,6 +517,27 @@ pub(crate) fn stream_turn_until(
             messages.push(json!({ "role": "assistant", "content": assistant }));
             end_turn(state, turn_tx, false, assistant);
         }
+    }
+}
+
+/// `CROFT_PAIR_LOG=<file>`: append every raw reply (before fence parsing) to
+/// that file, with the endpoint and the turn's outcome, to study how a model
+/// deviates from the fence protocol. Best effort: a write problem never
+/// affects the turn.
+fn log_reply(base_url: &str, reply: &str, failure: Option<&str>) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("CROFT_PAIR_LOG").filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let outcome = failure.unwrap_or("ok");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(
+            f,
+            "===== reply @{secs} {base_url} [{outcome}] =====\n{reply}\n===== end ====="
+        );
     }
 }
 
