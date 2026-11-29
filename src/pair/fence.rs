@@ -237,13 +237,14 @@ impl FenceMachine {
     }
 }
 
-/// The header's closing `>>>`, tolerating extra `>` after it: models copy the
-/// prompt's `<file>:<row>>>>` template literally and write four (`...:0>>>>`),
-/// which used to degrade the whole fence to visible commentary. None when
-/// fewer than three close the line.
+/// The header's closing `>>>`, tolerating a wrong count of `>`: models copy
+/// the prompt's `<file>:<row>>>>` template literally and write four
+/// (`...:0>>>>`), or drop one (`...:293 >>`), which used to degrade the whole
+/// fence to visible commentary. Spaces before the closer are ignored too.
+/// None when fewer than two `>` close the line.
 fn strip_header_close(rest: &str) -> Option<&str> {
     let inner = rest.trim_end_matches('>');
-    (rest.len() - inner.len() >= 3).then_some(inner)
+    (rest.len() - inner.len() >= 2).then_some(inner.trim_end())
 }
 
 /// Parse an EDIT header into its [`FenceEvent::EditStart`]. Two forms:
