@@ -1339,6 +1339,74 @@ fn a_trickling_stream_is_cut_at_the_deadline() {
     pump.join().unwrap();
 }
 
+/// A busy endpoint (503) is asked again after a pause instead of failing the
+/// turn; the second attempt's stream is the answer.
+#[test]
+fn a_busy_endpoint_is_retried_before_the_turn_fails() {
+    let harness = OwnerHarness::start("hello world");
+    let (state, stop, pump) = pumped_state(&harness);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let ok_body = format!(
+        "event: content_block_delta\ndata: {}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"fine"}})
+    );
+    let server = std::thread::spawn(move || {
+        let mut served = 0;
+        for attempt in 0..2 {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                if let Some(h) = text.find("\r\n\r\n") {
+                    let cl = text[..h]
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if req.len() >= h + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            served += 1;
+            let resp = if attempt == 0 {
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbusy"
+                    .to_string()
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{ok_body}"
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes());
+        }
+        served
+    });
+    let (turn_tx, turn_rx) = std::sync::mpsc::channel();
+    let mut messages = vec![json!({ "role": "user", "content": "hi" })];
+    state.lock().unwrap().turn_active = true;
+    local::stream_turn_until(
+        &base_url,
+        "test-model",
+        PAIR_SYSTEM_PROMPT,
+        &mut messages,
+        &state,
+        &turn_tx,
+        Instant::now() + Duration::from_secs(30),
+    );
+    assert_eq!(server.join().unwrap(), 2, "asked twice");
+    let end = turn_rx.try_recv().expect("turn ended");
+    assert!(!end.is_error, "the retry answered: {}", end.text);
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
 /// The deadline used to be polled only BETWEEN reads: a peer that sent
 /// headers and then held the body open without a single byte parked the
 /// loop inside the blocking `read` (up to the 300s socket timeout) past

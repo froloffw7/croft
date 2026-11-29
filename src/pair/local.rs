@@ -277,6 +277,31 @@ pub(crate) fn stream_turn_until(
         }
         post.send(req.to_string())
     };
+    // A busy or flaky endpoint (free tiers especially) answers 429 / 5xx or
+    // drops the connection before any reply: retry with a growing pause while
+    // nothing has streamed yet, within the turn's budget. The last answer is
+    // handed back unchanged so its error text still names the real cause.
+    let send = |api: Api| {
+        let mut result = send(api);
+        for pause in RETRY_PAUSES {
+            if !should_retry(&result) {
+                break;
+            }
+            let wake = std::time::Instant::now() + pause;
+            if wake >= deadline {
+                break;
+            }
+            if let Ok(r) = result.as_mut() {
+                let _ = r.body_mut().read_to_string(); // drain before reuse
+            }
+            std::thread::sleep(pause);
+            if state.lock().unwrap().cancelled {
+                break;
+            }
+            result = send(api);
+        }
+        result
+    };
     let pinned = pinned_api();
     let mut api = pinned.unwrap_or_else(|| {
         if OPENAI_ENDPOINTS
@@ -524,6 +549,28 @@ pub(crate) fn stream_turn_until(
             messages.push(json!({ "role": "assistant", "content": assistant }));
             end_turn(state, turn_tx, false, assistant);
         }
+    }
+}
+
+/// Pauses before each retry of a refused request (so up to three retries).
+const RETRY_PAUSES: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+/// Worth asking again: the endpoint is busy (429, 502-504, 529) or the
+/// connection failed outright before any reply. A 4xx other than 429 is the
+/// request's own fault and a timeout means the budget is gone; neither helps
+/// to repeat.
+fn should_retry(result: &Result<ureq3::http::Response<ureq3::Body>, ureq3::Error>) -> bool {
+    match result {
+        Ok(r) => matches!(r.status().as_u16(), 429 | 502 | 503 | 504 | 529),
+        Err(ureq3::Error::Timeout(_)) => false,
+        Err(ureq3::Error::Io(_) | ureq3::Error::ConnectionFailed | ureq3::Error::HostNotFound) => {
+            true
+        }
+        Err(_) => false,
     }
 }
 
