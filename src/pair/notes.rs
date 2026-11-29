@@ -54,9 +54,32 @@ impl PairState {
     /// otherwise open a second box beside the thread it was asked in. Returns
     /// the folded bodies, in order.
     pub(crate) fn fold_notes_into(&mut self, target: u64, since: u64) -> Vec<String> {
+        // Only boxes on the thread's own line fold in: a note the model
+        // anchored elsewhere ("see line 252") is a comment of its own and
+        // keeps its frame at that position.
+        let row_of = |st: &Self, file: &str, offset: usize| {
+            st.doc_lines(file).map(|l| position(&l, offset).0)
+        };
+        let target_at = self
+            .notes
+            .iter()
+            .find(|n| n.id == target)
+            .map(|n| (n.file.clone(), row_of(self, &n.file, n.offset)));
+        let fold_ids: Vec<u64> = self
+            .notes
+            .iter()
+            .filter(|n| n.id >= since && n.id != target)
+            .filter(|n| match &target_at {
+                Some((file, Some(row))) => {
+                    n.file == *file && row_of(self, &n.file, n.offset).is_none_or(|r| r == *row)
+                }
+                _ => true,
+            })
+            .map(|n| n.id)
+            .collect();
         let mut folded = Vec::new();
         self.notes.retain(|n| {
-            if n.id >= since && n.id != target {
+            if fold_ids.contains(&n.id) {
                 folded.push(n.body.clone());
                 false
             } else {
