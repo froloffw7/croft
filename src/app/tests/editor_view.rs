@@ -3028,3 +3028,60 @@ fn the_caret_stays_below_the_sticky_band_when_it_moves_up_into_it() {
     app.keep_caret_below_sticky();
     assert_eq!(app.editor.scroll, 170);
 }
+
+/// Wheeling through a comment box taller than the window, under a sticky
+/// band, moves the view a row per notch in the notch's direction and never
+/// drags the caret against it (wheel up used to push the caret DOWN and then
+/// snap the view back, so the box could not be read).
+#[test]
+fn wheeling_a_tall_box_under_the_sticky_band_is_monotonic() {
+    use crate::lsp::manager::OutlineKind;
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("switcher.cpp");
+    let text: String = (0..300).map(|i| format!("l{i}\n")).collect();
+    std::fs::write(&f, text).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&f).unwrap();
+    let mut wf = sym("wf", OutlineKind::Namespace, 0, 10, 290);
+    wf.line = 10;
+    let mut class = sym("word_switcher", OutlineKind::Class, 1, 30, 280);
+    class.line = 30;
+    let mut method = sym("on_key", OutlineKind::Method, 2, 100, 270);
+    method.line = 100;
+    app.outline.set_symbols(f.clone(), vec![wf, class, method]);
+    let body: String = (0..30)
+        .map(|i| format!("point {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.navigator_notes
+        .insert("switcher.cpp".into(), vec![(1, 171, body)]);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
+    term.draw(|fr| app.render(fr)).unwrap();
+    app.editor.scroll = 165;
+    app.editor.cursor_row = 171;
+    term.draw(|fr| app.render(fr)).unwrap();
+    let mut prev = (app.editor.nonwrap_top_for_test(), app.editor.cursor_row);
+    let mut trace = Vec::new();
+    for step in 0..140 {
+        let down = step < 45 || (90..110).contains(&step);
+        if down {
+            app.editor.scroll_down(1);
+        } else {
+            app.editor.scroll_up(1);
+        }
+        term.draw(|fr| app.render(fr)).unwrap();
+        let now = (app.editor.nonwrap_top_for_test(), app.editor.cursor_row);
+        trace.push((down, prev, now));
+        let ok = if down {
+            now.0 >= prev.0 && now.1 >= prev.1
+        } else {
+            now.0 <= prev.0 && now.1 <= prev.1
+        };
+        assert!(
+            ok,
+            "step {step} down={down}: (top,caret) {prev:?} -> {now:?}\n{:?}",
+            &trace[trace.len().saturating_sub(8)..]
+        );
+        prev = now;
+    }
+}
