@@ -353,9 +353,11 @@ impl App {
         // at that boundary and stuck the scroll.
         if wheel {
             let band = self.build_sticky_lines().len();
-            let top = self.editor.scroll;
-            if band > 0 && self.editor.cursor_row < top + band {
-                self.editor.drag_caret_to_row(top + band);
+            if band > 0 {
+                let floor = self.editor.caret_floor_for_band(band);
+                if self.editor.cursor_row < floor {
+                    self.editor.drag_caret_to_row(floor);
+                }
             }
             return;
         }
@@ -363,7 +365,7 @@ impl App {
         for _ in 0..4 {
             let band = self.build_sticky_lines().len();
             let top = self.editor.scroll;
-            if band == 0 || (caret >= top + band && caret >= top) {
+            if band == 0 || (caret >= self.editor.caret_floor_for_band(band) && caret >= top) {
                 return;
             }
             self.editor.scroll = caret.saturating_sub(band);

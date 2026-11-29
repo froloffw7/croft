@@ -705,6 +705,12 @@ impl Editor {
         self.scroll + self.box_rows_between(0, self.scroll, bw) + self.scroll_sub
     }
 
+    /// Test hook: the non-wrap viewport top in content rows.
+    #[cfg(test)]
+    pub(crate) fn nonwrap_top_for_test(&self) -> usize {
+        self.nonwrap_top_content_row()
+    }
+
     /// Set the non-wrap viewport top to content row `row`, landing mid-box
     /// when it falls inside a comment box (`scroll_sub` counts rows past
     /// the top line's own text row). Mirrors `wrap_set_top` for the
@@ -910,7 +916,29 @@ impl Editor {
             return self.scroll;
         }
         let rows_avail = (self.last_inner.height as usize).saturating_sub(1);
-        self.scroll + self.sticky_lines.len().min(rows_avail)
+        self.caret_floor_for_band(self.sticky_lines.len().min(rows_avail))
+    }
+
+    /// The first line whose own text row clears a sticky band of `band` rows,
+    /// counting the comment-box rows between lines (and the rows already
+    /// scrolled into the top line's box): with a tall box in view the band
+    /// covers box rows, not lines, so `scroll + band` would name a line far
+    /// below the screen and the caret dragged there pulled the view back
+    /// down. Capped at the last line whose text row is on screen.
+    pub(crate) fn caret_floor_for_band(&self, band: usize) -> usize {
+        if self.wrap_enabled() || self.comment_boxes.is_empty() {
+            return self.scroll + band;
+        }
+        let viewport = self.text_rows();
+        let bw = self.visible_text_width();
+        let last_visible = self.nonwrap_last_visible_line(viewport.max(1));
+        let mut pos = -(self.scroll_sub as isize);
+        let mut line = self.scroll;
+        while line < last_visible && pos < band as isize {
+            pos += 1 + self.box_rows_between(line, line + 1, bw) as isize;
+            line += 1;
+        }
+        line.min(last_visible)
     }
 }
 

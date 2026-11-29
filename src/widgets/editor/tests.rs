@@ -24164,4 +24164,64 @@ fn wrap_wheeling_down_walks_through_a_tall_comment_box() {
         missing.extend((0..40).filter(|i| !seen.contains(i)).map(|i| (caret, i)));
     }
     assert!(missing.is_empty(), "never on screen (caret row, point): {missing:?}");
+
+/// Wheeling through a box taller than the window moves the view one row per
+/// notch, in the notch's direction, and never drags the caret against it:
+/// wheeling up must not push the caret down, nor the view jump back.
+#[test]
+fn wheeling_through_a_tall_box_is_monotonic() {
+    let text: String = (0..80).map(|i| format!("line {i}\n")).collect();
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width: 60,
+        height: 12,
+    };
+    for wrap in [false, true] {
+        for caret in [20usize, 21] {
+            let mut e = editor_with(&text);
+            e.wrap_override = Some(wrap);
+            e.comment_boxes = vec![CommentBox {
+                id: 1,
+                line: 20,
+                author: "navigator".into(),
+                body: (0..30)
+                    .map(|i| format!("point {i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            }];
+            render_once(&mut e, area);
+            e.scroll = 15;
+            e.cursor_row = caret;
+            render_once(&mut e, area);
+            let top = |e: &Editor| {
+                if wrap {
+                    e.top_visual_row(e.visible_text_width())
+                } else {
+                    e.nonwrap_top_content_row()
+                }
+            };
+            let mut trace = Vec::new();
+            let mut prev = (top(&e), e.cursor_row);
+            for step in 0..120 {
+                let down = step < 40 || (80..100).contains(&step);
+                if down {
+                    e.scroll_down(1);
+                } else {
+                    e.scroll_up(1);
+                }
+                render_once(&mut e, area);
+                let now = (top(&e), e.cursor_row);
+                trace.push((down, prev, now));
+                let ok_top = if down { now.0 >= prev.0 } else { now.0 <= prev.0 };
+                let ok_caret = if down { now.1 >= prev.1 } else { now.1 <= prev.1 };
+                assert!(
+                    ok_top && ok_caret,
+                    "wrap={wrap} caret={caret} step {step} down={down}: (top,caret) {prev:?} -> {now:?}\n{:?}",
+                    &trace[trace.len().saturating_sub(8)..]
+                );
+                prev = now;
+            }
+        }
+    }
 }
