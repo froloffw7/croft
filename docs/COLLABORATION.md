@@ -233,7 +233,8 @@ cap with `--max-tokens` (default 8192, range 256-200000). `--api` and `--max-tok
 `pair.json` (`~/.local/state/croft/pair/`); `CROFT_PAIR_API` / `CROFT_PAIR_MAX_TOKENS` override them for one run.
 
 **Raw replies.** `CROFT_PAIR_LOG=/path/to/file` appends every local-model reply, exactly as streamed and before
-the fence parser sees it, with the endpoint and the turn's outcome. Use it to see how a model deviates from the
+the fence parser sees it, preceded by the request's last user message (question plus buffer), with the endpoint
+and the turn's outcome; the system prompt is written once per run. Use it to see how a model deviates from the
 `<<<NOTE>>>` / `<<<EDIT>>>` protocol.
 
 **Context window.** A local model has a fixed window (whatever the server was started with) and

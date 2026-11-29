@@ -502,7 +502,14 @@ pub(crate) fn stream_turn_until(
     } else {
         None
     };
-    log_reply(base_url, &assistant, failure.as_deref());
+    let asked = messages
+        .last()
+        .map(|m| match m["content"].as_str() {
+            Some(t) => t.to_string(),
+            None => m["content"].to_string(),
+        })
+        .unwrap_or_default();
+    log_reply(base_url, system, &asked, &assistant, failure.as_deref());
     match failure {
         Some(reason) => {
             messages.pop(); // balanced: the next ask starts a clean exchange
@@ -521,11 +528,15 @@ pub(crate) fn stream_turn_until(
 }
 
 /// `CROFT_PAIR_LOG=<file>`: append every raw reply (before fence parsing) to
-/// that file, with the endpoint and the turn's outcome, to study how a model
-/// deviates from the fence protocol. Best effort: a write problem never
-/// affects the turn.
-fn log_reply(base_url: &str, reply: &str, failure: Option<&str>) {
+/// that file, preceded by the request's last user message (the question plus
+/// the buffer it carried), with the endpoint and the turn's outcome. The
+/// system prompt is written once per run, before the first entry. Used to
+/// study how a model deviates from the fence protocol. Best effort: a write
+/// problem never affects the turn.
+fn log_reply(base_url: &str, system: &str, asked: &str, reply: &str, failure: Option<&str>) {
     use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SYSTEM_LOGGED: AtomicBool = AtomicBool::new(false);
     let Some(path) = std::env::var_os("CROFT_PAIR_LOG").filter(|p| !p.is_empty()) else {
         return;
     };
@@ -533,12 +544,16 @@ fn log_reply(base_url: &str, reply: &str, failure: Option<&str>) {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let outcome = failure.unwrap_or("ok");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(
-            f,
-            "===== reply @{secs} {base_url} [{outcome}] =====\n{reply}\n===== end ====="
-        );
+    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    if !SYSTEM_LOGGED.swap(true, Ordering::Relaxed) {
+        let _ = writeln!(f, "===== system prompt =====\n{system}\n===== end =====");
     }
+    let _ = writeln!(
+        f,
+        "===== request @{secs} {base_url} =====\n{asked}\n===== reply [{outcome}] =====\n{reply}\n===== end ====="
+    );
 }
 
 /// Total wall-clock ceiling for one turn, enforced by the transport's
