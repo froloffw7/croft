@@ -90,6 +90,9 @@ impl FenceMachine {
                     };
                     let line: String = self.buf.drain(..=nl).collect();
                     let trimmed = &line[..line.len() - 1];
+                    // Models wrap a header in backticks or leave trailing
+                    // spaces / a CR: still a header.
+                    let trimmed = trimmed.trim_matches(|c: char| c == '`' || c.is_whitespace());
                     if let Some(start) = parse_header(trimmed) {
                         events.push(start);
                         self.state = FenceState::Body {
@@ -121,7 +124,7 @@ impl FenceMachine {
                     if *at_line_start {
                         match self.buf.find('\n') {
                             Some(nl) => {
-                                if &self.buf[..nl] == END_MARKER {
+                                if is_end_line(&self.buf[..nl]) {
                                     // The held newline separated body from
                                     // the marker: stripped, not body.
                                     self.buf.drain(..=nl);
@@ -146,7 +149,11 @@ impl FenceMachine {
                                 }
                             }
                             None => {
-                                if END_MARKER.starts_with(self.buf.as_str()) {
+                                if END_MARKER.starts_with(
+                                    self.buf
+                                        .trim_start_matches('`')
+                                        .trim_end_matches(|c: char| c == '`' || c.is_whitespace()),
+                                ) {
                                     // Could still become the terminator (or
                                     // is it, pending its newline): wait.
                                     break;
@@ -218,7 +225,7 @@ impl FenceMachine {
                 is_note,
                 ..
             } => {
-                if at_line_start && self.buf == END_MARKER {
+                if at_line_start && is_end_line(&self.buf) {
                     events.push(if is_note {
                         FenceEvent::NoteEnd
                     } else {
@@ -235,6 +242,11 @@ impl FenceMachine {
         self.state = FenceState::Outside;
         events
     }
+}
+
+/// `<<<END>>>`, tolerating a wrapping backtick, spaces or a CR around it.
+fn is_end_line(line: &str) -> bool {
+    line.trim_matches(|c: char| c == '`' || c.is_whitespace()) == END_MARKER
 }
 
 /// The header's closing `>>>`, tolerating extra `>` after it: models copy the

@@ -1910,6 +1910,23 @@ fn headers_closed_with_extra_angle_brackets_still_open_the_fence() {
     );
 }
 
+/// A header or terminator wrapped in backticks / trailing spaces still counts.
+#[test]
+fn backtick_wrapped_fence_markers_still_work() {
+    for chunk in [1, 5, 100] {
+        let events = run_chunks("answer\n<<<NOTE a.cpp:252>>>`\nremark\n`<<<END>>>` \nafter\n", chunk);
+        assert!(
+            events.iter().any(
+                |e| matches!(e, FenceEvent::NoteStart { file, row } if file == "a.cpp" && *row == 252)
+            ),
+            "chunk {chunk}"
+        );
+        assert_eq!(note_body_of(&events), "remark", "chunk {chunk}");
+        let c = commentary_of(&events);
+        assert!(c.contains("answer") && c.contains("after") && !c.contains("<<<"), "{c:?}");
+    }
+}
+
 /// A turn ending mid-note aborts it so nothing anchors.
 #[test]
 fn unterminated_note_aborts_at_finish() {
