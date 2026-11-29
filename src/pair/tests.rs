@@ -1902,7 +1902,8 @@ fn headers_closed_with_extra_angle_brackets_still_open_the_fence() {
         let events = run_chunks("<<<EDIT a.cpp:0:0-0:0>>>>\nx\n<<<END>>>\n", chunk);
         assert_eq!(body_of(&events), "x");
     }
-    let events = run_chunks("<<<NOTE a.cpp:0>>\nremark\n<<<END>>>\n", 100);
+    // A single `>` is not a closer.
+    let events = run_chunks("<<<NOTE a.cpp:0>\nremark\n<<<END>>>\n", 100);
     assert!(
         !events
             .iter()
@@ -1924,6 +1925,21 @@ fn backtick_wrapped_fence_markers_still_work() {
         assert_eq!(note_body_of(&events), "remark", "chunk {chunk}");
         let c = commentary_of(&events);
         assert!(c.contains("answer") && c.contains("after") && !c.contains("<<<"), "{c:?}");
+    }
+}
+
+/// A header closed with only two `>` (and a space before them) still opens.
+#[test]
+fn headers_with_a_short_closer_still_open_the_fence() {
+    for chunk in [1, 7, 100] {
+        let events = run_chunks("<<<NOTE a.cpp:293 >>\nbody\n<<<END>>>\n", chunk);
+        assert!(
+            events.iter().any(
+                |e| matches!(e, FenceEvent::NoteStart { file, row } if file == "a.cpp" && *row == 293)
+            ),
+            "chunk {chunk}"
+        );
+        assert_eq!(note_body_of(&events), "body", "chunk {chunk}");
     }
 }
 
