@@ -1214,7 +1214,10 @@ fn a_token_limit_truncation_is_a_failed_turn() {
     // The question and the part answered stay in the history, marked.
     assert_eq!(messages.len(), 2, "{messages:?}");
     let kept = messages[1]["content"].as_str().unwrap();
-    assert!(kept.starts_with("prose") && kept.contains("cut off"), "{kept}");
+    assert!(
+        kept.starts_with("prose") && kept.contains("cut off"),
+        "{kept}"
+    );
     stop.store(true, Ordering::Relaxed);
     pump.join().unwrap();
 }
@@ -2012,7 +2015,10 @@ fn headers_closed_with_extra_angle_brackets_still_open_the_fence() {
 #[test]
 fn backtick_wrapped_fence_markers_still_work() {
     for chunk in [1, 5, 100] {
-        let events = run_chunks("answer\n<<<NOTE a.cpp:252>>>`\nremark\n`<<<END>>>` \nafter\n", chunk);
+        let events = run_chunks(
+            "answer\n<<<NOTE a.cpp:252>>>`\nremark\n`<<<END>>>` \nafter\n",
+            chunk,
+        );
         assert!(
             events.iter().any(
                 |e| matches!(e, FenceEvent::NoteStart { file, row } if file == "a.cpp" && *row == 252)
@@ -2021,7 +2027,10 @@ fn backtick_wrapped_fence_markers_still_work() {
         );
         assert_eq!(note_body_of(&events), "remark", "chunk {chunk}");
         let c = commentary_of(&events);
-        assert!(c.contains("answer") && c.contains("after") && !c.contains("<<<"), "{c:?}");
+        assert!(
+            c.contains("answer") && c.contains("after") && !c.contains("<<<"),
+            "{c:?}"
+        );
     }
 }
 
@@ -2048,6 +2057,40 @@ fn an_end_marker_with_an_extra_angle_bracket_still_closes() {
         assert_eq!(note_body_of(&events), "body", "chunk {chunk}");
         assert!(commentary_of(&events).contains("after"), "chunk {chunk}");
     }
+}
+
+/// Earlier exchanges lose their buffer copy once the newest message carries a
+/// fresh one; the task and the answers stay.
+#[test]
+fn superseded_buffers_are_stubbed_in_the_history() {
+    let buf = |t: &str| {
+        format!("Task: {t}\n\n--- CURRENT BUFFER (a.rs, each line) ---\n0|x\n--- END BUFFER ---")
+    };
+    let mut msgs = vec![
+        json!({"role": "user", "content": buf("one")}),
+        json!({"role": "assistant", "content": "answer one"}),
+        json!({"role": "user", "content": buf("two")}),
+    ];
+    super::history::stub_superseded_buffers(&mut msgs);
+    let first = msgs[0]["content"].as_str().unwrap();
+    assert!(
+        first.contains("Task: one") && first.contains("buffer of a.rs omitted"),
+        "{first}"
+    );
+    assert!(!first.contains("0|x"));
+    assert_eq!(msgs[1]["content"], "answer one");
+    assert!(
+        msgs[2]["content"].as_str().unwrap().contains("0|x"),
+        "the newest keeps its buffer"
+    );
+    // Nothing to supersede it with: leave the old copy alone.
+    let mut msgs = vec![
+        json!({"role": "user", "content": buf("one")}),
+        json!({"role": "assistant", "content": "a"}),
+        json!({"role": "user", "content": "just a question"}),
+    ];
+    super::history::stub_superseded_buffers(&mut msgs);
+    assert!(msgs[0]["content"].as_str().unwrap().contains("0|x"));
 }
 
 /// A turn ending mid-note aborts it so nothing anchors.
@@ -3369,7 +3412,10 @@ fn forgetting_a_box_removes_its_answers_and_their_prompts() {
         json!({ "role": "user", "content": "reply on foo" }),
         json!({ "role": "assistant", "content": "More on foo." }),
     ];
-    let gone = forget_exchange(&mut msgs, "you: ask about foo\nfoo does X\nyou: reply on foo\nMore on foo.");
+    let gone = forget_exchange(
+        &mut msgs,
+        "you: ask about foo\nfoo does X\nyou: reply on foo\nMore on foo.",
+    );
     assert_eq!(gone, 4);
     assert_eq!(
         msgs,

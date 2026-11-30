@@ -72,6 +72,53 @@ pub(crate) fn trim(mut msgs: Vec<Value>) -> Vec<Value> {
     msgs
 }
 
+/// Replace the buffer copy inside every EARLIER user message with a one-line
+/// stub, provided the newest message carries a fresh one. A turn re-sends the
+/// whole file, so the saved exchanges otherwise hold up to three stale copies:
+/// wasted context (small local models run out first) and old row numbers the
+/// model may quote against the current text. The task, the answer and any
+/// selection stay; only the superseded `--- CURRENT BUFFER ... END BUFFER ---`
+/// block goes.
+pub(crate) fn stub_superseded_buffers(msgs: &mut [Value]) {
+    const OPEN: &str = "--- CURRENT BUFFER (";
+    const CLOSE: &str = "--- END BUFFER ---";
+    let Some((last, earlier)) = msgs.split_last_mut() else {
+        return;
+    };
+    if !last
+        .get("content")
+        .and_then(Value::as_str)
+        .is_some_and(|c| c.contains(OPEN))
+    {
+        return;
+    }
+    for m in earlier {
+        if m.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(text) = m.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        let (Some(start), Some(end)) = (text.find(OPEN), text.find(CLOSE)) else {
+            continue;
+        };
+        if end < start {
+            continue;
+        }
+        let file = text[start + OPEN.len()..]
+            .split([',', ')'])
+            .next()
+            .unwrap_or("the file")
+            .to_string();
+        let stubbed = format!(
+            "{}[buffer of {file} omitted: superseded by the current one in the latest message]{}",
+            &text[..start],
+            &text[end + CLOSE.len()..]
+        );
+        m["content"] = Value::String(stubbed);
+    }
+}
+
 /// Marks a message on the turn queue as "forget this exchange" instead of a
 /// user turn (the NULs cannot start a real prompt).
 pub(crate) const FORGET_PREFIX: &str = "\u{0}forget\u{0}";
