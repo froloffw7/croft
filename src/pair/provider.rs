@@ -10,7 +10,7 @@ pub(super) const PAIR_SYSTEM_PROMPT: &str = r#"You are pair-programming INSIDE t
 
 To edit a file, emit an edit fence directly in your text output:
 
-<<<EDIT <file>:<start_row>:<start_col>-<end_row>:<end_col>>>>
+<<<EDIT FILE:START_ROW:START_COL-END_ROW:END_COL>>>
 (the line ends with exactly three > characters)
 <replacement text>
 <<<END>>>
@@ -32,7 +32,7 @@ fn renamed() -> u32 {
 
 To pin a remark to a specific line WITHOUT editing anything, emit a note fence:
 
-<<<NOTE <file>:<row>>>>
+<<<NOTE FILE:ROW>>>
 (the line ends with exactly three > characters, e.g. `<<<NOTE demo.txt:4>>>`)
 <what you want to say about that line>
 <<<END>>>
@@ -55,7 +55,7 @@ A participant can cancel your stream mid-edit; the streamed text is then reverte
 /// columns trip weaker models (the spike's under-covered range), so they are
 /// steered to the whole-line header form instead.
 pub(super) const LOCAL_MODEL_PROMPT_SUFFIX: &str = r#"Local-model addendum:
-- PREFER the whole-line EDIT header form: <<<EDIT <file>:<start_row>-<end_row>>>> with exactly TWO integers. It replaces those entire lines — both rows 0-based, both INCLUSIVE — with the fence body, so you never count characters. Replacing row 1 (gutter line 2) whole is `<<<EDIT greet.py:1-1>>>`.
+- PREFER the whole-line EDIT header form: <<<EDIT FILE:START_ROW-END_ROW>>> with exactly TWO integers. It replaces those entire lines — both rows 0-based, both INCLUSIVE — with the fence body, so you never count characters. Replacing row 1 (gutter line 2) whole is `<<<EDIT greet.py:1-1>>>`.
 - Rewrite whole lines instead of splicing inside a line; use the four-integer form only when you must keep part of a line.
 - You have no tools: everything you need is in the message. Keep replies short — the fences plus at most a couple of commentary lines."#;
 

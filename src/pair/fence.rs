@@ -149,7 +149,7 @@ impl FenceMachine {
                                 }
                             }
                             None => {
-                                if END_MARKER.starts_with(
+                                if could_become_end(
                                     self.buf
                                         .trim_start_matches('`')
                                         .trim_end_matches(|c: char| c == '`' || c.is_whitespace()),
@@ -244,9 +244,21 @@ impl FenceMachine {
     }
 }
 
+/// Whether streamed text so far could still turn into the terminator: a
+/// prefix of `<<<END>>>`, or `<<<END` plus any run of `>`.
+fn could_become_end(probe: &str) -> bool {
+    END_MARKER.starts_with(probe)
+        || probe
+            .strip_prefix("<<<END")
+            .is_some_and(|rest| rest.bytes().all(|b| b == b'>'))
+}
+
 /// `<<<END>>>`, tolerating a wrapping backtick, spaces or a CR around it.
 fn is_end_line(line: &str) -> bool {
-    line.trim_matches(|c: char| c == '`' || c.is_whitespace()) == END_MARKER
+    let line = line.trim_matches(|c: char| c == '`' || c.is_whitespace());
+    // Models also write `<<<END>>>>` (an extra `>`): still the terminator.
+    line.strip_prefix("<<<END")
+        .is_some_and(|rest| rest.len() >= 3 && rest.bytes().all(|b| b == b'>'))
 }
 
 /// The header's closing `>>>`, tolerating a wrong count of `>`: models copy
