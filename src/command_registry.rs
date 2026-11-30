@@ -2827,6 +2827,12 @@ commands! {
         title: "Navigator: Activate or Deactivate",
         hint: "",
     }
+    /// Pick the navigator's model from the endpoint's own `/v1/models` list.
+    ChooseNavigatorModel {
+        id: "navigator_choose_model",
+        title: "Navigator: Choose Model",
+        hint: "",
+    }
     /// Drop every navigator comment box.
     ClearNavigatorNotes {
         id: "navigator_clear_notes",
@@ -3028,7 +3034,7 @@ mod tests {
     /// How many palette commands show no chord on this platform: the ratchet
     /// below holds it there or lower. Kill to End of Line has one on macOS
     /// only, which is the difference between the two.
-    const WITHOUT_A_CHORD: usize = if cfg!(target_os = "macos") { 273 } else { 274 };
+    const WITHOUT_A_CHORD: usize = if cfg!(target_os = "macos") { 274 } else { 275 };
 
     /// Everything has a shortcut (TENETS.md): every row of the table must
     /// state its hint, and the number with none may only fall. A new command

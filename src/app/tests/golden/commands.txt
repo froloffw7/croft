@@ -486,11 +486,12 @@
 483 | SwitchHttpEnvironment | http_switch_environment | HTTP: Switch Environment |  |  |  |
 484 | YieldToNavigator | navigator_yield | Navigator: Yield the Turn |  | Cmd+K Y | Ctrl+K Y |
 485 | ToggleNavigator | navigator_toggle | Navigator: Activate or Deactivate |  |  |  |
-486 | ClearNavigatorNotes | navigator_clear_notes | Navigator: Clear Comments |  |  |  |
-487 | ToggleProactiveNavigator | navigator_toggle_proactive | Navigator: Toggle Proactive Comments |  |  |  |
-488 | NextComment | navigator_next_comment | Navigator: Next Comment |  | F4 | F4 |
-489 | PreviousComment | navigator_previous_comment | Navigator: Previous Comment |  | Shift+F4 | Shift+F4 |
-490 | IgnoreComment | navigator_ignore_comment | Navigator: Hide Comment |  | Cmd+F4 | Ctrl+F4 |
+486 | ChooseNavigatorModel | navigator_choose_model | Navigator: Choose Model |  |  |  |
+487 | ClearNavigatorNotes | navigator_clear_notes | Navigator: Clear Comments |  |  |  |
+488 | ToggleProactiveNavigator | navigator_toggle_proactive | Navigator: Toggle Proactive Comments |  |  |  |
+489 | NextComment | navigator_next_comment | Navigator: Next Comment |  | F4 | F4 |
+490 | PreviousComment | navigator_previous_comment | Navigator: Previous Comment |  | Shift+F4 | Shift+F4 |
+491 | IgnoreComment | navigator_ignore_comment | Navigator: Hide Comment |  | Cmd+F4 | Ctrl+F4 |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

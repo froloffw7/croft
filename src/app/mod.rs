@@ -3663,6 +3663,10 @@ pub struct App {
     pair_host_lock_path: PathBuf,
     /// Cadence gate for the pair-record stat (1s, not every tick).
     last_pair_check: Option<std::time::Instant>,
+    /// The model list a "Navigator: Choose Model" fetch is bringing back (the
+    /// request runs off the UI thread; the tick opens the picker).
+    pair_models_rx:
+        Option<std::sync::mpsc::Receiver<Result<Vec<crate::pair::models::ModelInfo>, String>>>,
     /// Per-file (0-based row, body) snapshots of the navigator's anchored
     /// notes, refreshed each tick from the host; drives the gutter ◆ marks
     /// and the note popup.
@@ -5003,6 +5007,7 @@ impl App {
             pair_socket: crate::session::collab_socket_path(&root),
             pair_host_lock_path: crate::session::pair_host_lock_path(&root),
             last_pair_check: None,
+            pair_models_rx: None,
             navigator_notes: std::collections::HashMap::new(),
             pair_commentary_buf: String::new(),
             pair_turn_origin: None,

@@ -4330,3 +4330,54 @@ fn context_notes_lose_a_wrapping_fence() {
     assert_eq!(strip_wrapping_fence("## Goal\nx"), "## Goal\nx");
     assert_eq!(strip_wrapping_fence("a ```b``` c"), "a ```b``` c");
 }
+
+/// "Navigator: Choose Model": the picker lists the endpoint's usable chat
+/// models with the seat's current one marked, and a pick is recorded.
+#[test]
+fn choosing_a_navigator_model_records_it_in_the_pair_record() {
+    use crate::pair::models::{ModelInfo, Wire};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.pair_record_path = tmp.path().join("x.pair.json");
+    // No local seat configured: say so instead of fetching.
+    app.choose_navigator_model();
+    assert!(app.status.contains("local endpoint"), "{}", app.status);
+    crate::session::write_pair_record(
+        &app.pair_record_path,
+        &crate::session::PairRecord {
+            model: Some("old".into()),
+            name: "navigator".into(),
+            enabled: false,
+            task: None,
+            provider: Some("local".into()),
+            base_url: Some("http://localhost:1".into()),
+            context: None,
+            tuning: Default::default(),
+        },
+    )
+    .unwrap();
+    let m = |id: &str, chat: bool, wire: Option<Wire>| ModelInfo {
+        id: id.into(),
+        chat,
+        wire,
+        wire_base: None,
+        context: Some(1_000_000),
+        output: None,
+        training: false,
+        free: false,
+    };
+    app.open_navigator_model_picker(&[
+        m("old", true, None),
+        m("new", true, Some(Wire::OpenAi)),
+        m("embed", false, None),
+        m("resp", true, Some(Wire::Unsupported("responses".into()))),
+    ]);
+    let picker = app.list_picker.as_ref().expect("picker opens");
+    assert_eq!(picker.rows.len(), 2, "embeddings and unsupported wires are left out");
+    assert!(picker.rows[0].label.starts_with("● old"), "{}", picker.rows[0].label);
+    app.set_navigator_model("new");
+    let record = crate::session::read_pair_record(&app.pair_record_path).unwrap();
+    assert_eq!(record.model.as_deref(), Some("new"));
+    assert_eq!(record.base_url.as_deref(), Some("http://localhost:1"), "the rest is kept");
+    assert!(app.status.contains("new"), "{}", app.status);
+}
