@@ -306,7 +306,9 @@ pub(crate) fn seat_local(
                         &state,
                         crate::output::OutputLevel::Info,
                         &if gone == 0 {
-                            String::from("[pair] forget: nothing in the conversation matches that box")
+                            String::from(
+                                "[pair] forget: nothing in the conversation matches that box",
+                            )
                         } else {
                             format!("[pair] forgot {gone} message(s) from the conversation")
                         },
@@ -314,6 +316,7 @@ pub(crate) fn seat_local(
                     continue;
                 }
                 messages.push(json!({ "role": "user", "content": body }));
+                history::stub_superseded_buffers(&mut messages);
                 if let Some(limit) = context {
                     match context::fit(&system, &mut messages, limit) {
                         context::Fit::TooBig { used } => {
