@@ -91,7 +91,7 @@ fn local_provider_appends_line_range_guidance() {
     });
     assert!(prompt.starts_with(PAIR_SYSTEM_PROMPT));
     assert!(
-        prompt.contains("<start_row>-<end_row>"),
+        prompt.contains("START_ROW-END_ROW"),
         "suffix must teach the two-integer whole-line header"
     );
 }
@@ -1189,6 +1189,10 @@ fn a_token_limit_truncation_is_a_failed_turn() {
     let end = turn_rx.try_recv().expect("turn ended");
     assert!(end.is_error, "truncation must not read as success");
     assert!(end.text.contains("truncated"), "{}", end.text);
+    // The question and the part answered stay in the history, marked.
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    let kept = messages[1]["content"].as_str().unwrap();
+    assert!(kept.starts_with("prose") && kept.contains("cut off"), "{kept}");
     stop.store(true, Ordering::Relaxed);
     pump.join().unwrap();
 }
@@ -2011,6 +2015,16 @@ fn headers_with_a_short_closer_still_open_the_fence() {
     }
 }
 
+/// `<<<END>>>>` (one `>` too many) still terminates the fence.
+#[test]
+fn an_end_marker_with_an_extra_angle_bracket_still_closes() {
+    for chunk in [1, 6, 100] {
+        let events = run_chunks("<<<NOTE a.cpp:3>>>\nbody\n<<<END>>>>\nafter\n", chunk);
+        assert_eq!(note_body_of(&events), "body", "chunk {chunk}");
+        assert!(commentary_of(&events).contains("after"), "chunk {chunk}");
+    }
+}
+
 /// A turn ending mid-note aborts it so nothing anchors.
 #[test]
 fn unterminated_note_aborts_at_finish() {
@@ -2720,7 +2734,7 @@ fn claude_resolves_to_an_absolute_path_off_a_stripped_path() {
 /// host enforces.
 #[test]
 fn system_prompt_teaches_note_fence_and_yield_rules() {
-    assert!(PAIR_SYSTEM_PROMPT.contains("<<<NOTE <file>:<row>>>>"));
+    assert!(PAIR_SYSTEM_PROMPT.contains("<<<NOTE FILE:ROW>>>"));
     assert!(PAIR_SYSTEM_PROMPT.contains("<<<NOTE demo.txt:4>>>"));
     assert!(PAIR_SYSTEM_PROMPT.contains("COMMENT-ONLY"));
     assert!(

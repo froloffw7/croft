@@ -537,7 +537,17 @@ pub(crate) fn stream_turn_until(
     log_reply(base_url, system, &asked, &assistant, failure.as_deref());
     match failure {
         Some(reason) => {
-            messages.pop(); // balanced: the next ask starts a clean exchange
+            if truncated && !assistant.trim().is_empty() {
+                // Cut off by the token limit: the question and what the model
+                // managed to say stay in the history (marked), so the next ask
+                // knows what was already answered and the pair stays valid.
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": format!("{assistant}\n[reply cut off at the token limit]"),
+                }));
+            } else {
+                messages.pop(); // balanced: the next ask starts a clean exchange
+            }
             end_turn(
                 state,
                 turn_tx,
