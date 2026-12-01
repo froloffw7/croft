@@ -3728,6 +3728,7 @@ fn the_fallback_request_is_rebuilt_in_the_openai_shape() {
     );
     stop.store(true, Ordering::Relaxed);
     pump.join().unwrap();
+}
 
 /// An ask about a file outside the workspace is read-only prose over the
 /// selected rows only.

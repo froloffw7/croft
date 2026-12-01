@@ -256,6 +256,11 @@ pub(crate) struct PairTuning {
     pub(crate) presence_penalty: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) frequency_penalty: Option<f64>,
+    /// Where to go when a turn fails for want of the server ("server/model",
+    /// in order; the server is a name in providers.toml). croft asks before
+    /// switching.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) fallback: Vec<String>,
 }
 
 impl PairTuning {
@@ -271,6 +276,7 @@ impl PairTuning {
         seed: None,
         presence_penalty: None,
         frequency_penalty: None,
+        fallback: Vec::new(),
     };
 }
 
@@ -490,6 +496,7 @@ mod tests {
                 timeout: Some(3600),
                 temperature: Some(0.0),
                 seed: Some(7),
+                fallback: vec![String::from("b/m")],
                 ..Default::default()
             },
         };

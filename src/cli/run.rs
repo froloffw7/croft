@@ -332,6 +332,7 @@ impl Cli {
                 task,
                 provider,
                 endpoint,
+                fallback,
                 base_url,
                 context,
                 api,
@@ -484,6 +485,15 @@ impl Cli {
                         .frequency_penalty
                         .or(listed.as_ref().and_then(|p| p.tuning.frequency_penalty))
                         .or_else(|| recorded!(frequency_penalty)),
+                    fallback: if !fallback.is_empty() {
+                        fallback
+                    } else if let Some(p) = listed.as_ref().filter(|p| !p.tuning.fallback.is_empty()) {
+                        p.tuning.fallback.clone()
+                    } else if inherit {
+                        current.as_ref().map(|r| r.tuning.fallback.clone()).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    },
                 };
                 let provider = provider.or(recorded);
                 let (provider, base_url) = resolve_pair_provider(provider, base_url)?;

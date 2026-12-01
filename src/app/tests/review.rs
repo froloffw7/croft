@@ -380,7 +380,7 @@ fn comment_boxes_can_be_walked_backwards_and_say_where_you_are() {
     std::fs::write(&file, "a\nb\nc\nd\ne\nf").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.open_file_at_launch(&file);
-    app.navigator_notes.insert(
+    app.pair.navigator_notes.insert(
         "f.txt".into(),
         vec![
             (1, 1, "one".into()),

@@ -1982,7 +1982,8 @@ fn provenance_overlay_paints_a_seat_coloured_bar_per_line() {
 #[test]
 fn provenance_overlay_stays_silent_on_a_conflict_header() {
     use crate::provenance::Seat;
-    let mut e = editor_with("    let _ = e.conflicts();
+    let mut e = editor_with("<<<<<<< HEAD\na\n=======\nb\n>>>>>>> x");
+    let _ = e.conflicts();
     e.provenance.record(0..1, Seat::Me);
     e.provenance_overlay = true;
     e.blame_enabled = true;
@@ -22985,7 +22986,6 @@ fn the_toggle_disables_every_pair_behavior() {
     e.backspace();
     assert_eq!(e.lines[0], ")", "off means plain backspace");
 }
-<<<<<<< HEAD
 
 /// A file `bytes` long whose head is `head`: the rest reads as zeros and
 /// costs no disk, which is all a size check looks at.
@@ -24091,6 +24091,7 @@ fn focused_reply_field_owns_the_caret() {
     e.comment_focus = None;
     (&mut e as &mut Editor).render(area, &mut buf);
     assert_ne!(e.cursor_screen_pos().map(|p| p.1), Some(4));
+}
 
 #[test]
 fn text_hit_stops_at_the_horizontal_scrollbar() {
@@ -24164,6 +24165,7 @@ fn wrap_wheeling_down_walks_through_a_tall_comment_box() {
         missing.extend((0..40).filter(|i| !seen.contains(i)).map(|i| (caret, i)));
     }
     assert!(missing.is_empty(), "never on screen (caret row, point): {missing:?}");
+}
 
 /// Wheeling through a box taller than the window moves the view one row per
 /// notch, in the notch's direction, and never drags the caret against it:

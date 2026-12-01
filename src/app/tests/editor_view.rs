@@ -3232,7 +3232,7 @@ fn wheeling_a_tall_box_under_the_sticky_band_is_monotonic() {
         .map(|i| format!("point {i}"))
         .collect::<Vec<_>>()
         .join("\n");
-    app.navigator_notes
+    app.pair.navigator_notes
         .insert("switcher.cpp".into(), vec![(1, 171, body)]);
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
     term.draw(|fr| app.render(fr)).unwrap();

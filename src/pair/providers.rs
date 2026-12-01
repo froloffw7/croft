@@ -51,6 +51,9 @@ struct Entry {
     presence_penalty: Option<f64>,
     #[serde(default)]
     frequency_penalty: Option<f64>,
+    /// "server/model" entries to offer when a turn on this server fails.
+    #[serde(default)]
+    fallback: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -101,6 +104,11 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Provider>, String> {
                 "providers.toml [{name}]: api must be openai or anthropic"
             ));
         }
+        if let Some(bad) = entry.fallback.iter().find(|f| !f.contains('/')) {
+            return Err(format!(
+                "providers.toml [{name}]: fallback {bad:?} must be \"server/model\""
+            ));
+        }
         out.push(Provider {
             name,
             base_url,
@@ -117,6 +125,7 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Provider>, String> {
                 seed: entry.seed,
                 presence_penalty: entry.presence_penalty,
                 frequency_penalty: entry.frequency_penalty,
+                fallback: entry.fallback,
             },
         });
     }

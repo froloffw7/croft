@@ -17,6 +17,16 @@ impl App {
         self.message_card = Some(MessageCard::new(title, text));
     }
 
+    /// An error card that also offers `label`; Enter takes the offer.
+    pub(super) fn show_error_card_with_offer(&mut self, title: &str, text: &str, label: &str, id: &str) {
+        let mut card = MessageCard::new(title, text);
+        card.offer = Some(crate::widgets::message_card::Offer {
+            label: label.to_string(),
+            id: id.to_string(),
+        });
+        self.message_card = Some(card);
+    }
+
     pub(super) fn render_message_card(&self, frame: &mut Frame) {
         let Some(card) = self.message_card.as_ref() else {
             return;
@@ -50,12 +60,22 @@ impl App {
                 .map(|r| Line::from(Span::styled(r.clone(), text)))
                 .collect();
             lines.push(Line::from(""));
-            let mut keys = vec![
-                Span::styled("[Esc]", key),
-                Span::raw(" close   "),
-                Span::styled("[C]", key),
-                Span::raw("opy"),
-            ];
+            let mut keys = match &card.offer {
+                Some(offer) => vec![
+                    Span::styled("[Enter]", key),
+                    Span::raw(format!(" {}   ", offer.label)),
+                    Span::styled("[Esc]", key),
+                    Span::raw(" stay   "),
+                    Span::styled("[C]", key),
+                    Span::raw("opy"),
+                ],
+                None => vec![
+                    Span::styled("[Esc]", key),
+                    Span::raw(" close   "),
+                    Span::styled("[C]", key),
+                    Span::raw("opy"),
+                ],
+            };
             if rows.len() > shown {
                 keys.push(Span::raw(format!(
                     "   ↑↓ scroll  {}–{}/{}",
@@ -76,6 +96,13 @@ impl App {
         };
         let page = card.view.get().0.max(1) as isize;
         match key.code {
+            KeyCode::Enter if card.offer.is_some() => {
+                let offer = card.offer.take();
+                self.message_card = None;
+                if let Some(offer) = offer {
+                    self.set_navigator_model(&offer.id);
+                }
+            }
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ' | 'q') => self.message_card = None,
             KeyCode::Up | KeyCode::Char('k') => card.scroll_by(-1),
             KeyCode::Down | KeyCode::Char('j') => card.scroll_by(1),

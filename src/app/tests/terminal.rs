@@ -8836,7 +8836,7 @@ fn the_pointer_is_a_double_arrow_over_the_seams_that_resize_a_split() {
     // Editor / terminal: a horizontal line, dragged up and down.
     // The panel header's tabs and buttons sit on that seam and act on a
     // click, so they keep the arrow; the free cells between them resize.
-    let tab = app.terminal_tab_rect;
+    let tab = app.panel_hits.terminal_tab;
     assert!(tab.width > 0, "the TERMINAL tab is drawn");
     assert_eq!(app.pointer_shape_at(tab.x, tab.y), Arrow, "a panel tab");
     let free = (x..100).find(|&c| app.pointer_shape_at(c, y) == ResizeRows);
@@ -8845,7 +8845,7 @@ fn the_pointer_is_a_double_arrow_over_the_seams_that_resize_a_split() {
     // Inside the sidebar on the seam's row it is chrome again.
     assert_eq!(app.pointer_shape_at(2, y), Arrow);
     // A drag in progress keeps its arrow wherever the pointer strays.
-    app.splitter_drag = Some(SplitterDrag::Sidebar);
+    app.gesture = Some(Gesture::Splitter(SplitterDrag::Sidebar));
     assert_eq!(app.pointer_shape_at(x + 30, 3), ResizeCols);
 }
 

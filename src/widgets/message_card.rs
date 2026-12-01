@@ -12,8 +12,18 @@ pub struct MessageCard {
     pub text: String,
     /// The first visible wrapped row.
     pub scroll: usize,
+    /// An offer the card makes: Enter takes it, Esc leaves it. The id is
+    /// handed back to the app (a model to switch to, say).
+    pub offer: Option<Offer>,
     /// (visible rows, wrapped rows) as of the last paint, so keys can clamp.
     pub view: Cell<(usize, usize)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Offer {
+    /// What Enter does, for the key line ("switch to opencode/glm").
+    pub label: String,
+    pub id: String,
 }
 
 impl MessageCard {
@@ -22,6 +32,7 @@ impl MessageCard {
             title: title.into(),
             text: text.into(),
             scroll: 0,
+            offer: None,
             view: Cell::new((0, 0)),
         }
     }
