@@ -1,0 +1,1 @@
+feature: When a Navigator turn fails because the server is down, slow or refusing, the error card offers the next server/model of the seat's fallback chain (fallback in providers.toml or croft pair --fallback); Enter switches, Esc stays.

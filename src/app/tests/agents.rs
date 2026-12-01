@@ -4452,3 +4452,51 @@ fn choosing_a_model_on_another_server_moves_the_seat_there() {
     assert_eq!(record.tuning.timeout, None, "the other server's limits are dropped");
     let _ = std::fs::remove_file(crate::pair::providers::path());
 }
+
+/// A server failure offers the next server/model of the chain; Enter takes
+/// it, Esc leaves the seat alone.
+#[test]
+fn a_failed_turn_offers_the_fallback_and_enter_takes_it() {
+    let _file = crate::pair::providers::FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.pair_record_path = tmp.path().join("x.pair.json");
+    std::fs::write(
+        crate::pair::providers::path(),
+        "[fastflow]\nbase_url = \"http://127.0.0.1:52625/v1\"\n\n\
+         [opencode]\nbase_url = \"https://opencode.ai/inference/go/v1\"\nmax_tokens = 16384\n",
+    )
+    .unwrap();
+    crate::session::write_pair_record(
+        &app.pair_record_path,
+        &crate::session::PairRecord {
+            model: Some("qwen".into()),
+            name: "navigator".into(),
+            enabled: false,
+            task: None,
+            provider: Some("local".into()),
+            base_url: Some("http://127.0.0.1:52625/v1".into()),
+            context: None,
+            tuning: crate::session::PairTuning {
+                fallback: vec!["fastflow/qwen".into(), "opencode/glm-5.3-flash".into()],
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    // The seat's own entry is skipped; a model-side failure offers nothing.
+    assert!(app.next_fallback("reply truncated at 16384 tokens").is_none());
+    let (label, id) = app.next_fallback("io: Connection refused").expect("an offer");
+    assert_eq!(label, "switch to opencode/glm-5.3-flash");
+    app.show_error_card_with_offer("t", "io: Connection refused", &label, &id);
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+    let record = crate::session::read_pair_record(&app.pair_record_path).unwrap();
+    assert_eq!(record.model.as_deref(), Some("qwen"), "Esc stays");
+    app.show_error_card_with_offer("t", "io: Connection refused", &label, &id);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+    let record = crate::session::read_pair_record(&app.pair_record_path).unwrap();
+    assert_eq!(record.model.as_deref(), Some("glm-5.3-flash"));
+    assert_eq!(record.base_url.as_deref(), Some("https://opencode.ai/inference/go/v1"));
+    assert!(app.message_card.is_none());
+    let _ = std::fs::remove_file(crate::pair::providers::path());
+}

@@ -233,6 +233,11 @@ pub(crate) struct PairTuning {
     /// Total seconds one turn may take (default 600).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) timeout: Option<u64>,
+    /// Where to go when a turn fails for want of the server ("server/model",
+    /// in order; the server is a name in providers.toml). croft asks before
+    /// switching.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) fallback: Vec<String>,
 }
 
 pub(crate) fn write_pair_record(path: &Path, record: &PairRecord) -> Result<()> {
@@ -442,6 +447,7 @@ mod tests {
                 max_tokens: Some(16000),
                 reasoning: Some("low".into()),
                 timeout: Some(3600),
+                fallback: vec![String::from("b/m")],
             },
         };
         write_pair_record(&path, &record).unwrap();

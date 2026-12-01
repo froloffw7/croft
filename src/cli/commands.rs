@@ -271,6 +271,11 @@ pub enum CliCommand {
         /// Flags given alongside still win.
         #[arg(long, value_name = "NAME")]
         endpoint: Option<String>,
+        /// Where to go when a turn fails for want of the server, as
+        /// `server/model` (a server from providers.toml); repeat for a chain.
+        /// croft asks before switching. Recorded with the workspace.
+        #[arg(long, value_name = "SERVER/MODEL")]
+        fallback: Vec<String>,
         /// The local endpoint for --provider ollama (implies it); defaults
         /// to http://localhost:11434.
         #[arg(long)]

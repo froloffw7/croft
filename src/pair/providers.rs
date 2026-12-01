@@ -38,6 +38,9 @@ struct Entry {
     timeout: Option<u64>,
     #[serde(default)]
     context: Option<usize>,
+    /// "server/model" entries to offer when a turn on this server fails.
+    #[serde(default)]
+    fallback: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +87,11 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Provider>, String> {
         {
             return Err(format!("providers.toml [{name}]: api must be openai or anthropic"));
         }
+        if let Some(bad) = entry.fallback.iter().find(|f| !f.contains('/')) {
+            return Err(format!(
+                "providers.toml [{name}]: fallback {bad:?} must be \"server/model\""
+            ));
+        }
         out.push(Provider {
             name,
             base_url,
@@ -94,6 +102,7 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Provider>, String> {
                 max_tokens: entry.max_tokens,
                 reasoning: entry.reasoning,
                 timeout: entry.timeout,
+                fallback: entry.fallback,
             },
         });
     }

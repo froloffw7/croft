@@ -328,6 +328,7 @@ impl Cli {
                 task,
                 provider,
                 endpoint,
+                fallback,
                 base_url,
                 context,
                 api,
@@ -427,6 +428,15 @@ impl Cli {
                             .then(|| current.as_ref().and_then(|r| r.tuning.reasoning.clone()))
                             .flatten()
                     }),
+                    fallback: if !fallback.is_empty() {
+                        fallback
+                    } else if let Some(p) = listed.as_ref().filter(|p| !p.tuning.fallback.is_empty()) {
+                        p.tuning.fallback.clone()
+                    } else if inherit {
+                        current.as_ref().map(|r| r.tuning.fallback.clone()).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    },
                     timeout: timeout.or(listed.as_ref().and_then(|p| p.tuning.timeout)).or_else(|| {
                         inherit
                             .then(|| current.as_ref().and_then(|r| r.tuning.timeout))

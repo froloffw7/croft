@@ -69,6 +69,7 @@ static TUNING: Mutex<crate::session::PairTuning> = Mutex::new(crate::session::Pa
     max_tokens: None,
     reasoning: None,
     timeout: None,
+    fallback: Vec::new(),
 });
 
 pub(crate) fn configure(tuning: &crate::session::PairTuning) {

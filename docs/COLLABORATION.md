@@ -260,6 +260,13 @@ opencode --model glm-5.3-flash` seats the navigator on that server with its sett
 choosing one moves the seat to that server's address and limits. A server's `key_env` key goes only to that server (by
 scheme, host and port); a server without one falls back to `ANTHROPIC_AUTH_TOKEN`. Without the file nothing changes.
 
+**Fallback.** `fallback = ["opencode/glm-5.3-flash"]` in a server's entry (or `croft pair --fallback
+opencode/glm-5.3-flash`, repeated for a chain) names where to go when a turn fails for want of the server: it is
+unreachable, too slow, overloaded, or refuses the account. croft never switches by itself: the error card offers
+**Enter** to switch to the next entry (the seat's own is skipped) and **Esc** to stay. The switch reseats the navigator
+on the new server, which starts a fresh conversation, so repeat the request. A model-side failure, such as a reply cut
+at the length cap, offers nothing: another server would fail the same way.
+
 **Timeouts.** A turn has one total ceiling, ten minutes by default, plus a fixed five-second connect timeout (the model
 list lookup uses 5 s to connect and 10 s overall). `croft pair --timeout <seconds>` (or `CROFT_PAIR_TIMEOUT`, recorded
 with the workspace) changes the ceiling: raise it for a slow local model, lower it for a cloud endpoint so a dead

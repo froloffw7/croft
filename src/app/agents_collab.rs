@@ -922,6 +922,31 @@ impl App {
         self.open_list_picker(picker, "Navigator: the servers list no usable chat models");
     }
 
+    /// The next "server/model" of the seat's fallback chain after a failure
+    /// the server (not the model's answer) caused: (key-line label, picker
+    /// row id). None when there is no chain, nothing left in it, or the
+    /// failure would follow the seat to another server (a truncated reply).
+    pub(super) fn next_fallback(&self, err: &str) -> Option<(String, String)> {
+        if !is_server_failure(err) {
+            return None;
+        }
+        let record = crate::session::read_pair_record(&self.pair_record_path)?;
+        let listed = crate::pair::providers::load();
+        let here = record
+            .base_url
+            .as_deref()
+            .and_then(|b| crate::pair::providers::for_base(&listed, b))
+            .map(|p| format!("{}/{}", p.name, record.model.clone().unwrap_or_default()));
+        let next = record
+            .tuning
+            .fallback
+            .iter()
+            .find(|f| Some(f.as_str()) != here.as_deref())?;
+        let (server, model) = next.split_once('/')?;
+        crate::pair::providers::find(server)?;
+        Some((format!("switch to {next}"), format!("{server}\u{1}{model}")))
+    }
+
     /// Record `model` as the navigator's and reseat it on the new one.
     pub(super) fn set_navigator_model(&mut self, row_id: &str) {
         // A picker row is "<server>\u{1}<model>"; the server is empty
@@ -1285,7 +1310,13 @@ impl App {
                         format!("{name}: turn cancelled")
                     } else if let Some(err) = failed {
                         let short: String = err.chars().take(80).collect();
-                        self.show_error_card(&format!("{name}: turn failed"), &err);
+                        let title = format!("{name}: turn failed");
+                        match self.next_fallback(&err) {
+                            Some((label, id)) => {
+                                self.show_error_card_with_offer(&title, &err, &label, &id)
+                            }
+                            None => self.show_error_card(&title, &err),
+                        }
                         format!("{name}: turn failed: {short}")
                     } else if notes > 0 {
                         format!(
@@ -3705,5 +3736,37 @@ pub(crate) struct ServerModels {
 impl ServerModels {
     fn label(&self) -> &str {
         if self.name.is_empty() { &self.base } else { &self.name }
+    }
+}
+
+/// Whether a failed turn's message points at the server (unreachable, slow,
+/// overloaded or refusing the account) rather than at the model's reply, so
+/// that another server might do better.
+fn is_server_failure(err: &str) -> bool {
+    let e = err.to_lowercase();
+    if e.contains("truncated") {
+        return false;
+    }
+    [
+        "connection", "refused", "timed out", "timeout", "ceiling", "unreachable",
+        "dns", "overloaded", "unavailable", "busy", "rate limit", "status 429",
+        "status 500", "status 502", "status 503", "status 504", "trains on request data",
+        " 429", " 500", " 502", " 503", " 504", "io:",
+    ]
+    .iter()
+    .any(|k| e.contains(k))
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::is_server_failure;
+
+    #[test]
+    fn server_failures_are_told_from_model_failures() {
+        assert!(is_server_failure("local endpoint http://127.0.0.1:52625/v1: io: Connection refused"));
+        assert!(is_server_failure("turn exceeded the 10 minute ceiling (raise it with `croft pair --timeout <seconds>`)"));
+        assert!(is_server_failure("status 503: overloaded"));
+        assert!(!is_server_failure("reply truncated at 16384 tokens"));
+        assert!(!is_server_failure("the model answered nothing"));
     }
 }
