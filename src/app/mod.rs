@@ -3668,8 +3668,7 @@ pub struct App {
     last_pair_check: Option<std::time::Instant>,
     /// The model list a "Navigator: Choose Model" fetch is bringing back (the
     /// request runs off the UI thread; the tick opens the picker).
-    pair_models_rx:
-        Option<std::sync::mpsc::Receiver<Result<Vec<crate::pair::models::ModelInfo>, String>>>,
+    pair_models_rx: Option<std::sync::mpsc::Receiver<Vec<crate::app::agents_collab::ServerModels>>>,
     /// Per-file (0-based row, body) snapshots of the navigator's anchored
     /// notes, refreshed each tick from the host; drives the gutter ◆ marks
     /// and the note popup.
