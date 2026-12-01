@@ -837,14 +837,15 @@ impl App {
         use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
         let current = crate::session::read_pair_record(&self.pair_record_path).and_then(|r| r.model);
         let usable: Vec<_> = models.iter().filter(|m| m.usable()).collect();
+        let labels = crate::pair::models::aligned_labels(&usable);
         let rows: Vec<ListRow> = usable
             .iter()
-            .map(|m| ListRow {
+            .zip(labels)
+            .map(|(m, label)| ListRow {
                 id: m.id.clone(),
                 label: format!(
-                    "{}{}",
-                    if current.as_deref() == Some(m.id.as_str()) { "● " } else { "" },
-                    m.label()
+                    "{}{label}",
+                    if current.as_deref() == Some(m.id.as_str()) { "● " } else { "  " },
                 ),
             })
             .collect();

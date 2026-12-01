@@ -44,28 +44,68 @@ impl ModelInfo {
         self.chat && !matches!(self.wire, Some(Wire::Unsupported(_)))
     }
 
-    /// One picker row's text: the id and what the list says about it.
-    pub(crate) fn label(&self) -> String {
-        let mut parts = vec![self.id.clone()];
-        match &self.wire {
-            Some(Wire::OpenAi) => parts.push(String::from("openai")),
-            Some(Wire::Anthropic) => parts.push(String::from("anthropic")),
-            _ => {}
-        }
-        if let Some(c) = self.context {
-            parts.push(format!("ctx {}", short(c)));
-        }
-        if let Some(o) = self.output {
-            parts.push(format!("out {}", short(o)));
-        }
+    /// The row's columns: id, wire, context, output room, flags.
+    pub(crate) fn cells(&self) -> [String; 5] {
+        let wire = match &self.wire {
+            Some(Wire::OpenAi) => "openai",
+            Some(Wire::Anthropic) => "anthropic",
+            _ => "",
+        };
+        let mut flags = Vec::new();
         if self.free {
-            parts.push(String::from("free"));
+            flags.push("free");
         }
         if self.training {
-            parts.push(String::from("trains on your data"));
+            flags.push("trains on your data");
         }
-        parts.join("  ·  ")
+        [
+            self.id.clone(),
+            wire.to_string(),
+            self.context.map(short).unwrap_or_default(),
+            self.output.map(short).unwrap_or_default(),
+            flags.join(", "),
+        ]
     }
+
+    /// One picker row's text, columns joined by two spaces and a bar.
+    pub(crate) fn label(&self) -> String {
+        self.cells()
+            .iter()
+            .filter(|c| !c.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("  ·  ")
+    }
+}
+
+/// The rows' text aligned in columns: ids and flags left-aligned, the numbers
+/// right-aligned, a header-less table sized to its widest cell.
+pub(crate) fn aligned_labels(models: &[&ModelInfo]) -> Vec<String> {
+    let rows: Vec<[String; 5]> = models.iter().map(|m| m.cells()).collect();
+    let mut width = [0usize; 5];
+    for r in &rows {
+        for (w, c) in width.iter_mut().zip(r) {
+            *w = (*w).max(c.chars().count());
+        }
+    }
+    let pad = |c: &str, w: usize, right: bool| {
+        let fill = " ".repeat(w.saturating_sub(c.chars().count()));
+        if right { format!("{fill}{c}") } else { format!("{c}{fill}") }
+    };
+    rows.iter()
+        .map(|r| {
+            format!(
+                "{}  {}  {}  {}  {}",
+                pad(&r[0], width[0], false),
+                pad(&r[1], width[1], false),
+                pad(&r[2], width[2], true),
+                pad(&r[3], width[3], true),
+                r[4]
+            )
+            .trim_end()
+            .to_string()
+        })
+        .collect()
 }
 
 fn short(n: u64) -> String {

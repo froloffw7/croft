@@ -4375,6 +4375,10 @@ fn choosing_a_navigator_model_records_it_in_the_pair_record() {
     let picker = app.list_picker.as_ref().expect("picker opens");
     assert_eq!(picker.rows.len(), 2, "embeddings and unsupported wires are left out");
     assert!(picker.rows[0].label.starts_with("● old"), "{}", picker.rows[0].label);
+    assert!(picker.rows[1].label.starts_with("  new"), "{}", picker.rows[1].label);
+    // Columns line up: the context column ends at the same offset in both rows.
+    let end = |l: &str| l[..l.find("1M").unwrap()].chars().count() + 2;
+    assert_eq!(end(&picker.rows[0].label), end(&picker.rows[1].label));
     app.set_navigator_model("new");
     let record = crate::session::read_pair_record(&app.pair_record_path).unwrap();
     assert_eq!(record.model.as_deref(), Some("new"));
