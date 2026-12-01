@@ -68,6 +68,7 @@ static TUNING: Mutex<crate::session::PairTuning> = Mutex::new(crate::session::Pa
     api: None,
     max_tokens: None,
     reasoning: None,
+    timeout: None,
 });
 
 pub(crate) fn configure(tuning: &crate::session::PairTuning) {
@@ -256,7 +257,7 @@ pub(crate) fn stream_turn(
         messages,
         state,
         turn_tx,
-        std::time::Instant::now() + TURN_DEADLINE,
+        std::time::Instant::now() + turn_timeout(),
     );
 }
 
@@ -715,18 +716,33 @@ fn log_reply(base_url: &str, system: &str, asked: &str, reply: &str, failure: Op
     );
 }
 
-/// Total wall-clock ceiling for one turn, enforced by the transport's
-/// global timeout.
-const TURN_DEADLINE: Duration = Duration::from_secs(600);
+/// Default total wall-clock ceiling for one turn.
+const TURN_DEADLINE_SECS: u64 = 600;
 
-/// The ceiling failure text, derived from [`TURN_DEADLINE`] so the message
-/// can never drift from the enforced value. (A test-supplied shorter
-/// deadline reuses it; those tests assert the outcome, not the wording.)
+/// Total wall-clock ceiling for one turn, enforced by the transport's global
+/// timeout: `CROFT_PAIR_TIMEOUT` (seconds), else the workspace record's, else
+/// ten minutes. A slow local model needs more; a cloud endpoint can use less
+/// so a dead connection is given up on sooner. Clamped to 10 s ..= 24 h.
+fn turn_timeout() -> Duration {
+    let secs = std::env::var("CROFT_PAIR_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .or_else(|| TUNING.lock().ok().and_then(|t| t.timeout))
+        .unwrap_or(TURN_DEADLINE_SECS);
+    Duration::from_secs(secs.clamp(10, 86_400))
+}
+
+/// The ceiling failure text, derived from [`turn_timeout`] so the message can
+/// never drift from the enforced value. (A test-supplied shorter deadline
+/// reuses it; those tests assert the outcome, not the wording.)
 fn ceiling_msg() -> String {
-    format!(
-        "turn exceeded the {} minute ceiling",
-        TURN_DEADLINE.as_secs() / 60
-    )
+    let secs = turn_timeout().as_secs();
+    let span = if secs % 60 == 0 {
+        format!("{} minute", secs / 60)
+    } else {
+        format!("{secs} second")
+    };
+    format!("turn exceeded the {span} ceiling (raise it with `croft pair --timeout <seconds>`)")
 }
 
 /// The failure text for a transport error. HTTP statuses never land here

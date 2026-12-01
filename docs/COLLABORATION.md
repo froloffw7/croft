@@ -240,6 +240,11 @@ the model's own output room (up to 65536) so reasoning does not eat the reply. A
 (`responses`, `interactions`) is refused with a clear message. A plain OpenAI-style list (ids only) changes nothing.
 `CROFT_PAIR_MODELS=off` skips the lookup.
 
+**Timeouts.** A turn has one total ceiling, ten minutes by default, plus a fixed five-second connect timeout (the model
+list lookup uses 5 s to connect and 10 s overall). `croft pair --timeout <seconds>` (or `CROFT_PAIR_TIMEOUT`, recorded
+with the workspace) changes the ceiling: raise it for a slow local model, lower it for a cloud endpoint so a dead
+connection is given up on sooner. There is no separate idle or first-token timeout yet.
+
 **Reasoning.** `croft pair --reasoning low|high|...` (or `CROFT_PAIR_REASONING`) sends `reasoning_effort` on the OpenAI
 wire; `low` answers faster and leaves more of the reply cap for the answer. It is recorded with the workspace.
 

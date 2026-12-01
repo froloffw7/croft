@@ -332,6 +332,7 @@ impl Cli {
                 api,
                 max_tokens,
                 reasoning,
+                timeout,
                 off,
                 repl,
             }) => {
@@ -397,6 +398,11 @@ impl Cli {
                     reasoning: reasoning.or_else(|| {
                         inherit
                             .then(|| current.as_ref().and_then(|r| r.tuning.reasoning.clone()))
+                            .flatten()
+                    }),
+                    timeout: timeout.or_else(|| {
+                        inherit
+                            .then(|| current.as_ref().and_then(|r| r.tuning.timeout))
                             .flatten()
                     }),
                 };
