@@ -4576,7 +4576,7 @@ fn choosing_a_model_on_another_server_moves_the_seat_there() {
         &app.pair.record_path,
         &crate::session::PairRecord {
             model: Some("qwen".into()),
-            name: "navigator".into(),
+            name: "fastflow".into(),
             enabled: false,
             task: None,
             provider: Some("local".into()),
@@ -4627,6 +4627,7 @@ fn choosing_a_model_on_another_server_moves_the_seat_there() {
     let id = picker.rows[1].id.clone();
     app.set_navigator_model(&id);
     let record = crate::session::read_pair_record(&app.pair.record_path).unwrap();
+    assert_eq!(record.name, "opencode", "a seat named after its server follows it");
     assert_eq!(record.model.as_deref(), Some("glm-5.3-flash"));
     assert_eq!(
         record.base_url.as_deref(),

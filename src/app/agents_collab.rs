@@ -1232,6 +1232,15 @@ impl App {
             };
             // A server switch starts that server fresh: its address, limits
             // and wire, never the previous one's.
+            // A seat named after the server it was on follows it.
+            let listed = crate::pair::providers::load();
+            let was = record
+                .base_url
+                .as_deref()
+                .and_then(|b| crate::pair::providers::for_base(&listed, b));
+            if was.is_some_and(|w| w.name == record.name) {
+                record.name = p.name.clone();
+            }
             record.provider = Some(String::from("local"));
             record.base_url = Some(p.base_url);
             record.context = p.context;
