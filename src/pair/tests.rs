@@ -3774,3 +3774,123 @@ fn save_context_instruction_updates_an_existing_file() {
     let upd = save_context_instruction(Some("old notes"));
     assert!(upd.contains("UPDATE it") && upd.contains("old notes"));
 }
+
+/// Every fence of a turn counts against the snapshot: the second edit keeps
+/// its snapshot rows although the first one changed the line count.
+#[test]
+fn later_fences_keep_snapshot_coordinates() {
+    let text = "a\nb\nc\nd\ne";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    state.lock().unwrap().begin_turn("demo.txt", text, false);
+    let fence = |start: (usize, usize), end: (usize, usize), body: &str| {
+        apply_fence_event(
+            &state,
+            FenceEvent::EditStart { file: String::from("demo.txt"), start, end },
+        );
+        apply_fence_event(&state, FenceEvent::EditBody(body.to_string()));
+        apply_fence_event(&state, FenceEvent::EditEnd);
+    };
+    // "b" (row 1) becomes three rows; then "d" (row 3 of the SNAPSHOT) becomes "D".
+    fence((1, 0), (1, 1), "B1\nB2\nB3");
+    fence((3, 0), (3, 1), "D");
+    let doc = state.lock().unwrap().session.doc_text("demo.txt").unwrap().to_string();
+    assert_eq!(doc, "a\nB1\nB2\nB3\nc\nD\ne");
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+/// A fence over text an earlier fence changed is refused whole, owed to the
+/// model as a note, and the fences after it still apply.
+#[test]
+fn an_overlapping_fence_is_rejected_and_the_rest_applies() {
+    let text = "a\nb\nc\nd\ne";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    state.lock().unwrap().begin_turn("demo.txt", text, false);
+    let fence = |start: (usize, usize), end: (usize, usize), body: &str| {
+        apply_fence_event(
+            &state,
+            FenceEvent::EditStart { file: String::from("demo.txt"), start, end },
+        );
+        apply_fence_event(&state, FenceEvent::EditBody(body.to_string()));
+        apply_fence_event(&state, FenceEvent::EditEnd);
+    };
+    fence((1, 0), (2, 1), "BC");
+    fence((2, 0), (3, 1), "XX"); // cuts through "c": refused
+    fence((4, 0), (4, 1), "E");
+    let st = state.lock().unwrap();
+    assert_eq!(st.session.doc_text("demo.txt").unwrap(), "a\nBC\nd\nE");
+    let owed = st.pending_note.clone().unwrap_or_default();
+    assert!(owed.contains("rejected (overlap)"), "{owed}");
+    drop(st);
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+/// The user types above while the model is still working: its fences still
+/// land on the lines it meant, and a fence over text the user changed is stale.
+#[test]
+fn the_users_typing_shifts_fences_and_stales_the_lines_it_touches() {
+    let text = "a\nb\nc\nd";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    state.lock().unwrap().begin_turn("demo.txt", text, false);
+    assert!(wait_live(&state, "demo.txt"));
+    harness.owner.lock().unwrap().local_change("demo.txt", "X\na\nb\nc\nd");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        {
+            let st = state.lock().unwrap();
+            if st.snaps.get("demo.txt").is_some_and(|m| !m.is_untouched()) {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "the pilot never saw the typing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let fence = |start: (usize, usize), end: (usize, usize), body: &str| {
+        apply_fence_event(
+            &state,
+            FenceEvent::EditStart { file: String::from("demo.txt"), start, end },
+        );
+        apply_fence_event(&state, FenceEvent::EditBody(body.to_string()));
+        apply_fence_event(&state, FenceEvent::EditEnd);
+    };
+    fence((2, 0), (2, 1), "C"); // the snapshot's "c"
+    assert_eq!(
+        state.lock().unwrap().session.doc_text("demo.txt").unwrap(),
+        "X\na\nb\nC\nd"
+    );
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+/// A NOTE's row is the snapshot's too: after the model's own edit above it,
+/// the note still lands on the line it meant.
+#[test]
+fn a_note_row_is_counted_against_the_snapshot() {
+    let text = "a\nb\nc\nd";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    state.lock().unwrap().begin_turn("demo.txt", text, false);
+    apply_fence_event(
+        &state,
+        FenceEvent::EditStart { file: String::from("demo.txt"), start: (0, 0), end: (0, 1) },
+    );
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("A1\nA2\nA3")));
+    apply_fence_event(&state, FenceEvent::EditEnd);
+    apply_fence_event(
+        &state,
+        FenceEvent::NoteStart { file: String::from("demo.txt"), row: 2 },
+    );
+    apply_fence_event(&state, FenceEvent::NoteBody(String::from("look")));
+    apply_fence_event(&state, FenceEvent::NoteEnd);
+    let st = state.lock().unwrap();
+    let lines = st.doc_lines("demo.txt").unwrap();
+    let off = st.notes.last().unwrap().offset;
+    assert_eq!(position(&lines, off).0, 4, "snapshot row 2 (\"c\") is row 4 now: {lines:?}");
+    drop(st);
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}

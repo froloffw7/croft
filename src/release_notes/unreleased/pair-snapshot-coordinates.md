@@ -1,0 +1,1 @@
+feature: A navigator turn counts every EDIT and NOTE coordinate against the buffer it was shown, and the editor shifts them for its own earlier edits and for your typing, so the model no longer has to work out the shifts. A fence that overlaps text already changed is rejected and the model is told on its next turn.

@@ -45,6 +45,7 @@ impl PairState {
             comment_only: false,
             pending_caret: None,
             last_seen: std::collections::HashMap::new(),
+            snaps: std::collections::HashMap::new(),
         }
     }
 
@@ -77,7 +78,29 @@ impl PairState {
         self.session.request_file(file);
         // Notes deliberately survive the new turn: they are open comment
         // boxes, and only the driver closes them (Ignore / Clear All).
+        // The snapshot this turn's coordinates are counted against: the
+        // text the model is shown. When the live buffer already differs from
+        // it the two disagree on what a coordinate means, so this file keeps
+        // counting against the current buffer, as before.
+        match self.session.doc_text(file) {
+            Some(live) if live != content => {
+                self.snaps.remove(file);
+            }
+            _ => {
+                self.snaps
+                    .insert(file.to_string(), snapmap::SnapMap::new(content));
+            }
+        }
         self.last_seen.insert(file.to_string(), content.to_string())
+    }
+
+    /// Owe the model a line at the start of its next turn (a rejected fence,
+    /// say), after any note already owed.
+    pub(super) fn owe_note(&mut self, line: &str) {
+        self.pending_note = Some(match self.pending_note.take() {
+            Some(prev) => format!("{prev}\n{line}"),
+            None => line.to_string(),
+        });
     }
 
     /// Gate edits for the next turn without staging a file (a read-only ask).
