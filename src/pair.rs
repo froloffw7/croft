@@ -35,6 +35,7 @@ pub(crate) mod proactive;
 mod provider;
 mod repl;
 mod seat;
+mod snapmap;
 mod state;
 mod turns;
 mod voice;
@@ -145,6 +146,10 @@ pub(crate) struct PairState {
     /// What the navigator last saw of each file (yield turns diff against
     /// this instead of resending history).
     last_seen: std::collections::HashMap<String, String>,
+    /// Each file's snapshot of the turn in flight and what has changed
+    /// since: the model counts its fences against the snapshot, and this maps
+    /// them into the buffer as it is now (see `snapmap.rs`).
+    snaps: std::collections::HashMap<String, snapmap::SnapMap>,
 }
 
 #[cfg(test)]

@@ -275,6 +275,12 @@ connection is given up on sooner. There is no separate idle or first-token timeo
 **Reasoning.** `croft pair --reasoning low|high|...` (or `CROFT_PAIR_REASONING`) sends `reasoning_effort` on the OpenAI
 wire; `low` answers faster and leaves more of the reply cap for the answer. It is recorded with the workspace.
 
+**Coordinates.** Every EDIT and NOTE coordinate in a reply is counted against the buffer the navigator was shown at
+the start of the turn. The editor applies the fences as they stream and shifts each one for the edits already made,
+whether the navigator's own or yours, so a later fence never needs adjusting for an earlier one. A fence that overlaps
+text an earlier fence or you already changed is rejected: the Output panel says so, the other fences still apply, and the
+navigator is told at the start of its next turn.
+
 **Raw replies.** `CROFT_PAIR_LOG=/path/to/file` appends every local-model reply, exactly as streamed and before
 the fence parser sees it, preceded by the request's last user message (question plus buffer), with the endpoint
 and the turn's outcome; the system prompt is written once per run. Use it to see how a model deviates from the

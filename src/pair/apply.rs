@@ -22,6 +22,8 @@ pub(super) struct StreamRegion {
     /// restore them from these recorded deltas (`start` keeps tracking
     /// remote edits, so `start + delta` stays exact in the restored text).
     displaced: Vec<(u64, usize)>,
+    /// This edit's entry in the file's snapshot map, while it has one.
+    op: Option<u64>,
 }
 
 /// Bounded wait for a requested file's bootstrap ([`LIVE_TIMEOUT`]). True
@@ -127,8 +129,14 @@ pub(super) fn apply_fence_event(state: &Mutex<PairState>, event: FenceEvent) {
                 }
             }
             let next = anchor + delta.len();
-            if let Some(r) = st.region.as_mut() {
+            let grown = st.region.as_mut().and_then(|r| {
                 r.anchor = next;
+                r.op.map(|id| (r.file.clone(), id))
+            });
+            if let Some((f, id)) = grown
+                && let Some(map) = st.snaps.get_mut(&f)
+            {
+                map.grow(id, delta.len());
             }
             let lines: Vec<String> = new.split('\n').map(String::from).collect();
             let (row, col) = position(&lines, next);
@@ -209,7 +217,17 @@ pub(super) fn apply_fence_event(state: &Mutex<PairState>, event: FenceEvent) {
                 );
                 return;
             };
-            let offset = note_offset(&lines, row);
+            let offset = match st.snaps.get(&file) {
+                // The row is the snapshot's: find it in the buffer as it is.
+                Some(map) => {
+                    let snap_lines: Vec<String> =
+                        map.text().split('\n').map(String::from).collect();
+                    let p = note_offset(&snap_lines, row);
+                    let live: usize = lines.iter().map(|l| l.len() + 1).sum::<usize>().saturating_sub(1);
+                    map.map_point(p).min(live)
+                }
+                None => note_offset(&lines, row),
+            };
             let row_now = position(&lines, offset).0;
             // The AI is visibly "looking" where it just commented.
             st.caret_now(&file, row_now, 0);
@@ -260,8 +278,54 @@ pub(super) fn open_region(
         st.discarding = true;
         return;
     };
-    let lines: Vec<String> = doc.split('\n').map(String::from).collect();
-    let (s, e) = range_bytes(&lines, start, end);
+    // The fence's coordinates are the snapshot's: map them into the buffer as
+    // it is now, refusing a fence over text already changed.
+    if st
+        .snaps
+        .get(file)
+        .is_some_and(|m| m.is_untouched() && m.text() != doc)
+    {
+        // Nothing of this turn changed yet and the buffer is not the text the
+        // model saw (the user typed first, or the line endings differ): the
+        // snapshot would mislead, so count against the buffer.
+        st.snaps.remove(file);
+    }
+    let mut op = None;
+    let (s, e) = if let Some(map) = st.snaps.get_mut(file) {
+        let snap_lines: Vec<String> = map.text().split('\n').map(String::from).collect();
+        let (a, b) = range_bytes(&snap_lines, start, end);
+        let (a, b) = (a.min(map.text().len()), b.min(map.text().len()));
+        if a > b {
+            (1, 0)
+        } else {
+            match map.add_model(a, b) {
+                Ok((id, range)) => {
+                    op = Some(id);
+                    range
+                }
+                Err(why) => {
+                    st.discarding = true;
+                    let rows = format!("{}-{}", start.0 + 1, end.0 + 1);
+                    let line = format!(
+                        "[editor] your fence over {file} rows {rows} was rejected ({}): it overlaps \
+                         text that an earlier fence or the user already changed. The rest applied; \
+                         repeat it against the buffer shown now if it still matters.",
+                        why.name()
+                    );
+                    st.owe_note(&line);
+                    crate::output::push(
+                        "Navigator",
+                        crate::output::OutputLevel::Warn,
+                        &format!("fence over {file} rows {rows} rejected ({})", why.name()),
+                    );
+                    return;
+                }
+            }
+        }
+    } else {
+        let lines: Vec<String> = doc.split('\n').map(String::from).collect();
+        range_bytes(&lines, start, end)
+    };
     let (s, e) = (s.min(doc.len()), e.min(doc.len()));
     if s > e {
         st.discarding = true;
@@ -307,6 +371,7 @@ pub(super) fn open_region(
         anchor: s,
         original,
         displaced,
+        op,
     });
     st.discarding = false;
     let lines: Vec<String> = new.split('\n').map(String::from).collect();
@@ -351,6 +416,10 @@ pub(super) fn revert_region(st: &mut PairState) {
     let Some(r) = st.region.take() else {
         return;
     };
+    if let (Some(id), Some(map)) = (r.op, st.snaps.get_mut(&r.file)) {
+        // Undone: that stretch of the snapshot is as the model saw it.
+        map.remove(id);
+    }
     if let Some(doc) = st.session.doc_text(&r.file).map(str::to_string) {
         let start = r.start.min(doc.len());
         let anchor = r.anchor.clamp(start, doc.len());
@@ -401,6 +470,16 @@ pub(super) fn pump_session(state: &Mutex<PairState>, sink: &TurnSink, req_id: &A
                         }
                     }
                     shift_notes(&mut st.notes, &file, &spans);
+                    let active = st
+                        .region
+                        .as_ref()
+                        .filter(|r| r.file == file)
+                        .and_then(|r| r.op);
+                    if let Some(map) = st.snaps.get_mut(&file) {
+                        for span in &spans {
+                            map.user_edit(span.at, span.deleted, span.inserted.len(), active);
+                        }
+                    }
                 }
                 CollabEvent::StreamCancel => {
                     if !st.turn_active || st.cancelled {
