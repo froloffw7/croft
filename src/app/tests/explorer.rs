@@ -6,17 +6,17 @@ use super::*;
 #[test]
 fn explorer_boots_with_gradient_focus_under_the_default_theme() {
     // Regression: the explorer auto-focuses at startup, but the brand-theme
-    // gradient focus used to arm only on the first focus change because
-    // `sync_focus_flags` never ran during construction. `App::new` now syncs
-    // once before returning, so the initial focus already carries the gradient.
+    // gradient focus used to arm only on the first focus change, because the
+    // tree kept its own copy that `sync_focus_flags` filled in. The tree now
+    // draws with the frame's context, built from the app's theme and focus
+    // as they are when it draws, so the first frame has both.
     let tmp = tempfile::tempdir().unwrap();
     let app = App::new(tmp.path().to_path_buf()).unwrap();
     assert_eq!(app.theme, crate::theme::Theme::LOCH);
     assert!(app.theme.gradient(), "the default is a brand theme");
-    assert!(app.tree.focused, "explorer should boot focused");
     assert!(
-        app.tree.focus_gradient,
-        "the gradient focus must arm at startup, not just after a focus change"
+        side_view_has_keys(&app, SidebarView::Explorer),
+        "explorer should boot focused"
     );
 }
 
@@ -1266,7 +1266,7 @@ fn a_rebuild_queued_behind_a_crashed_index_build_still_runs() {
         crate::jobs::Job::spawn(
             "file-index",
             crate::jobs::Start::Now,
-            || -> Vec<crate::widgets::file_finder::FileEntry> {
+            || -> Vec<crate::file_index::FileEntry> {
                 panic!("the index build crashed (on purpose, in a test)")
             },
         )
@@ -1344,7 +1344,7 @@ fn click_on_tree_row_aligned_with_terminal_splitter_y_selects_the_row_not_the_sp
     };
     app.handle_mouse(click);
     assert!(
-        app.splitter_drag.is_none(),
+        !matches!(app.gesture, Some(Gesture::Splitter(_))),
         "click in the LEFT (tree) column must never arm a splitter drag, even when the row y lines up with the editor/terminal splitter that lives in the RIGHT column"
     );
     assert_eq!(
@@ -1648,6 +1648,129 @@ fn alt_drag_copies_instead_of_moves() {
         tmp.path().join("src.txt").exists(),
         "Alt-drag must keep the source"
     );
+}
+
+#[test]
+fn dragging_an_explorer_item_out_onto_the_editor_cancels_the_drop_and_does_not_select_text() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("src.txt");
+    std::fs::write(&f, "alpha\nbeta\ngamma\n").unwrap();
+    std::fs::create_dir(tmp.path().join("dest")).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    draw(&mut app, 120, 40);
+
+    let src_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path.ends_with("src.txt"))
+        .unwrap();
+    let dest_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path.ends_with("dest"))
+        .unwrap();
+    let col = app.tree.last_inner.x + 2;
+    let src_row = app.tree.last_inner.y + src_idx as u16;
+    let dest_row = app.tree.last_inner.y + dest_idx as u16;
+    let ed_col = app.editor.last_inner.x + app.editor.last_gutter_width + 2;
+    let ed_row = app.editor.last_inner.y + 1;
+    assert!(
+        rect_contains(app.editor.last_inner, ed_col, ed_row)
+            && !rect_contains(app.tree.last_area, ed_col, ed_row),
+        "precondition: editor drop point must sit inside the editor and outside the tree"
+    );
+
+    // Start dragging `src.txt` over `dest/`.
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, src_row));
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        col,
+        dest_row,
+    ));
+    assert_eq!(
+        app.tree.drag_target,
+        Some(dest_idx),
+        "precondition: hovering dest/ highlights it as drop target"
+    );
+
+    // Drag out of Explorer into the editor and release there.
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        ed_col,
+        ed_row,
+    ));
+    assert_eq!(
+        app.tree.drag_target, None,
+        "leaving Explorer onto the editor must clear the drop target"
+    );
+    assert!(
+        app.editor.selection.is_none_or(|s| !s.has_area()),
+        "dragging an Explorer item over the editor must not start an editor selection"
+    );
+
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), ed_col, ed_row));
+    assert!(
+        tmp.path().join("src.txt").exists() && !tmp.path().join("dest/src.txt").exists(),
+        "dropping over the editor must cancel instead of moving into the last hovered folder"
+    );
+    assert_eq!(app.status, "Drop cancelled");
+    assert!(app.gesture.is_none());
+}
+
+#[test]
+fn a_lost_release_on_an_explorer_drag_is_abandoned_by_a_new_press_without_moving_files() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("src.txt");
+    std::fs::write(&f, "alpha\nbeta\n").unwrap();
+    std::fs::create_dir(tmp.path().join("dest")).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    draw(&mut app, 120, 40);
+
+    let src_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path.ends_with("src.txt"))
+        .unwrap();
+    let dest_idx = app
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path.ends_with("dest"))
+        .unwrap();
+    let col = app.tree.last_inner.x + 2;
+    let src_row = app.tree.last_inner.y + src_idx as u16;
+    let dest_row = app.tree.last_inner.y + dest_idx as u16;
+
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, src_row));
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        col,
+        dest_row,
+    ));
+    assert_eq!(app.tree.drag_target, Some(dest_idx));
+
+    // Lost release: next press lands on the sidebar splitter instead.
+    let seam = app.sidebar_splitter_x.expect("sidebar splitter drawn");
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), seam, 5));
+    assert_eq!(
+        app.tree.drag_target, None,
+        "a new press abandons the Explorer drag and clears its target highlight"
+    );
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Sidebar)));
+
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), seam, 5));
+    assert!(
+        tmp.path().join("src.txt").exists() && !tmp.path().join("dest/src.txt").exists(),
+        "releasing the replacement gesture must not drop the abandoned Explorer drag"
+    );
+    assert!(app.gesture.is_none());
 }
 
 #[test]
@@ -2127,7 +2250,8 @@ fn left_pad_app() -> (tempfile::TempDir, App) {
 fn dependencies_text(app: &mut App) -> String {
     let area = ratatui::layout::Rect::new(0, 0, 40, 6);
     let mut buf = ratatui::buffer::Buffer::empty(area);
-    ratatui::widgets::Widget::render(&mut app.dependencies, area, &mut buf);
+    let cx = app.view_cx(app.focus == Pane::Tree && app.sidebar_view == SidebarView::Explorer);
+    app.dependencies.draw(&cx, area, &mut buf);
     (0..area.height)
         .map(|y| {
             (0..area.width)
@@ -2148,7 +2272,7 @@ fn a_dependency_lookup_whose_thread_crashed_says_it_could_not_list() {
         crate::jobs::Job::spawn(
             "dependencies",
             crate::jobs::Start::Now,
-            || -> Vec<crate::widgets::dependencies::Dependency> {
+            || -> Vec<crate::dependencies::Dependency> {
                 panic!("the lookup crashed (on purpose, in a test)")
             },
         )
@@ -2175,10 +2299,10 @@ fn a_lookup_for_the_folder_just_left_never_lands_in_the_new_one() {
     let (_tmp, mut app) = left_pad_app();
     // The folder just left still has its lookup out, and it has answered.
     app.deps_fetch = Some(crate::jobs::Job::finished(vec![
-        crate::widgets::dependencies::Dependency {
+        crate::dependencies::Dependency {
             name: "serde".into(),
             version: "1.0.0".into(),
-            ecosystem: crate::widgets::dependencies::Ecosystem::Rust,
+            ecosystem: crate::dependencies::Ecosystem::Rust,
         },
     ]));
     // The re-root that left it.
@@ -2213,7 +2337,8 @@ fn seed_timeline_app() -> (tempfile::TempDir, App, PathBuf) {
 fn timeline_text(app: &mut App) -> String {
     let area = ratatui::layout::Rect::new(0, 0, 40, 8);
     let mut buf = ratatui::buffer::Buffer::empty(area);
-    ratatui::widgets::Widget::render(&mut app.timeline, area, &mut buf);
+    let cx = app.view_cx(app.focus == Pane::Tree && app.sidebar_view == SidebarView::Explorer);
+    app.timeline.draw(&cx, area, &mut buf);
     (0..area.height)
         .map(|y| {
             (0..area.width)

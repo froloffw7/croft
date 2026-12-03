@@ -12,18 +12,27 @@ impl App {
     /// built-in key and token rules leave or rejoin the trigger set; the
     /// user's own `redact` rows in triggers.json are unaffected.
     pub fn toggle_secret_redaction(&mut self) {
-        self.secret_redaction = !self.secret_redaction;
-        self.triggers = load_trigger_set(self.secret_redaction);
+        self.set_secret_redaction(!self.secret_redaction);
         self.status = String::from(if self.secret_redaction {
             "Secret redaction: on"
         } else {
             "Secret redaction: off"
         });
-        if !cfg!(test) {
-            self.report_unsaved_setting(crate::prefs::save_disable_secret_redaction(
-                !self.secret_redaction,
-            ));
-        }
+        let off = !self.secret_redaction;
+        let saved = if cfg!(test) {
+            Ok(())
+        } else {
+            crate::prefs::save_disable_secret_redaction(off)
+        };
+        self.note_saved_setting(saved, |s| s.disable_secret_redaction = off);
+    }
+
+    /// Turn secret redaction on or off: the toggle, and a settings reload
+    /// that changed it (#2907). The trigger set is rebuilt with or without
+    /// the built-in redactions.
+    pub(super) fn set_secret_redaction(&mut self, on: bool) {
+        self.secret_redaction = on;
+        self.triggers = load_trigger_set(on);
     }
 
     /// Palette "Terminal: Reveal Redacted Secrets for 10s": every mask on
@@ -136,19 +145,20 @@ impl App {
         };
     }
 
-    /// Terminal: Run Selected Text in Active Terminal (#1292): send the
+    /// Send Selection/Line to Terminal (#1292, #2340), `Alt+X`: send the
     /// editor's selection, or with none the caret's line, to the active
     /// pane, then Enter. A block goes as one paste, bracketed when the
     /// program in the pane asked for it, and Enter follows outside the
-    /// brackets so it runs. Without a selection the caret steps to the next
-    /// non-blank line, so repeated runs walk through a script. Focus stays
-    /// in the editor.
+    /// brackets so it runs. With several carets every selection is sent, in
+    /// buffer order and one per line, so a multi-caret edit runs the way it
+    /// reads. Without a selection the caret steps to the next non-blank line,
+    /// so repeated runs walk through a script. Focus stays in the editor.
     pub(super) fn run_selected_text_in_terminal(&mut self) {
         if !self.editor_is_text() {
             self.status = String::from("Run Selected Text works on text tabs");
             return;
         }
-        let selected = self.editor.selection_text();
+        let selected = self.editor.selections_text();
         let stepping = selected.is_empty();
         let text = if stepping {
             self.editor
@@ -783,8 +793,15 @@ impl App {
     /// and re-pins the selection head to the new edge. Returns true when a
     /// scroll happened so the caller knows it owes a redraw.
     pub fn tick_terminal_autoscroll(&mut self) -> bool {
-        let Some(state) = self.terminal_select_autoscroll else {
-            return false;
+        let (state, forwarded) = match self.gesture {
+            Some(Gesture::TerminalForwarded {
+                fp,
+                autoscroll: Some(state),
+            }) => (state, Some(fp)),
+            Some(Gesture::TerminalSelect {
+                autoscroll: Some(state),
+            }) => (state, None),
+            _ => return false,
         };
         if state.last.elapsed() < std::time::Duration::from_millis(30) {
             return false;
@@ -797,13 +814,12 @@ impl App {
         // the parked pointer sends nothing to re-arm, so cycling back to the
         // origin pane must resume the scroll on its own (and the untouched
         // `last` stamp makes that first tick fire at once).
-        if let Some(fp) = self.terminal_pointer_forwarded {
+        if let Some(fp) = forwarded {
             let Some(idx) = self.forwarded_pane_index(fp) else {
                 // The origin pane is gone (closed by its button while the
                 // pointer was parked): nothing can ever resume this, so
                 // drop the gesture rather than hold it to the release.
-                self.terminal_pointer_forwarded = None;
-                self.terminal_select_autoscroll = None;
+                self.gesture = None;
                 return false;
             };
             if idx != self.active_terminal {
@@ -811,10 +827,15 @@ impl App {
             }
         }
         self.terminal_mut().autoscroll_select(state.dir, state.col);
-        self.terminal_select_autoscroll = Some(TerminalSelectAutoScroll {
+        let next = Some(TerminalSelectAutoScroll {
             last: std::time::Instant::now(),
             ..state
         });
+        match self.gesture.as_mut() {
+            Some(Gesture::TerminalForwarded { autoscroll, .. })
+            | Some(Gesture::TerminalSelect { autoscroll }) => *autoscroll = next,
+            _ => {}
+        }
         true
     }
 
@@ -925,7 +946,7 @@ impl App {
         let header = match d.duration {
             Some(dur) => format!(
                 "exit {code} in {}",
-                crate::widgets::terminal::human_duration(dur)
+                crate::command_history::human_duration(dur)
             ),
             None => format!("exit {code}"),
         };
@@ -1267,10 +1288,7 @@ impl App {
         };
         let lines = find_texts(self.terminal().find_lines());
         let mut state = crate::widgets::editor_find::EditorFind::new(initial.clone(), opts);
-        state.set_match_count(
-            crate::widgets::editor_find::count_matches(&lines, &initial, opts),
-            false,
-        );
+        state.set_match_count(crate::find::count_matches(&lines, &initial, opts), false);
         self.terminal_find = Some(state);
         self.terminal_find_pane = self.active_terminal;
         self.terminal_find_match = None;
@@ -1343,7 +1361,7 @@ impl App {
     pub(super) fn terminal_find_set_query(&mut self, new_query: String) {
         let opts = self.search.opts;
         let lines = find_texts(self.terminal().find_lines());
-        let count = crate::widgets::editor_find::count_matches(&lines, &new_query, opts);
+        let count = crate::find::count_matches(&lines, &new_query, opts);
         if let Some(state) = self.terminal_find.as_mut() {
             state.query = new_query.clone();
             state.set_caret(new_query.chars().count());
@@ -1396,23 +1414,9 @@ impl App {
         };
         let skip_current = anchor.is_some();
         let m = if forward {
-            crate::widgets::editor_find::find_next_match(
-                &lines,
-                &needle,
-                opts,
-                from_row,
-                from_col,
-                skip_current,
-            )
+            crate::find::find_next_match(&lines, &needle, opts, from_row, from_col, skip_current)
         } else {
-            crate::widgets::editor_find::find_prev_match(
-                &lines,
-                &needle,
-                opts,
-                from_row,
-                from_col,
-                skip_current,
-            )
+            crate::find::find_prev_match(&lines, &needle, opts, from_row, from_col, skip_current)
         };
         let Some(m) = m else {
             return;
@@ -1423,8 +1427,7 @@ impl App {
             .set_current_match(Some((abs_line, m.col_chars, m.len_chars)), now);
         self.terminal_mut()
             .scroll_to_line(find_lines[m.row].line_of(m.col_chars));
-        let idx =
-            crate::widgets::editor_find::match_index_at(&lines, &needle, opts, m.row, m.col_chars);
+        let idx = crate::find::match_index_at(&lines, &needle, opts, m.row, m.col_chars);
         if let Some(state) = self.terminal_find.as_mut() {
             state.match_index = idx;
         }

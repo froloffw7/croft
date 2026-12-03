@@ -1528,7 +1528,7 @@ fn clicking_the_output_tab_switches_the_panel_view() {
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let r = app.output_tab_rect;
+    let r = app.panel_hits.output_tab;
     assert!(r.width > 0, "the OUTPUT tab must have a hit rect");
     left_click(&mut app, r.x, r.y);
     assert_eq!(
@@ -1710,7 +1710,7 @@ fn one_tab_speaks_for_a_file_to_the_language_server() {
     let mut seen = Vec::new();
     for _ in 0..3 {
         app.sync_lsp();
-        seen.push(app.lsp_last_seen.get(&path).copied());
+        seen.push(app.lsp.last_seen.get(&path).copied());
     }
     let active = Some(app.editor.edit_seq);
     assert_eq!(seen, vec![active, active, active], "no tick resends");
@@ -1825,11 +1825,16 @@ fn a_rename_keeps_the_unsaved_edits_of_a_file_open_in_the_other_split_group() {
     assert_eq!(app.editor.path.as_deref(), Some(main_py.as_path()));
     let seq = app.editor_layout.inactive_groups().next().unwrap().edit_seq;
     assert_eq!(
-        app.lsp_last_seen.get(&store),
+        app.lsp.last_seen.get(&store),
         Some(&seq),
         "the other group's file stays open on the server"
     );
-    let held = app.lsp.as_ref().unwrap().synced_text_for_test(&store);
+    let held = app
+        .lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .synced_text_for_test(&store);
     assert_eq!(
         held.as_deref(),
         Some(unsaved.as_str()),
@@ -2604,8 +2609,11 @@ fn go_to_line_accepts_a_column() {
 }
 
 /// A wheel burst over a PDF in a background split steps one page, as it does
-/// in the focused group: every step is a synchronous rasterise, and without
-/// the cooldown a flick froze the UI for one render per queued event.
+/// in the focused group: without the cooldown a flick raced through a page
+/// per queued event. A flick's ticks arrive before the first page is drawn
+/// (drawing is a background job, #2824), so the burst is sent back to back:
+/// waiting for the drawing between its ticks would let the cooldown run out
+/// on a slow machine and turn the second tick into a fresh step (#2892).
 #[test]
 fn a_wheel_burst_over_a_background_split_pdf_steps_one_page() {
     require_pdf_backend();
@@ -2627,7 +2635,8 @@ fn a_wheel_burst_over_a_background_split_pdf_steps_one_page() {
         .next()
         .unwrap()
         .last_full_area = area;
-    let page = |app: &App| {
+    let page = |app: &mut App| {
+        settle_pdf(app);
         app.editor_layout
             .inactive_groups()
             .next()
@@ -2638,15 +2647,17 @@ fn a_wheel_burst_over_a_background_split_pdf_steps_one_page() {
             .expect("the background group shows the PDF")
             .current_page
     };
-    assert_eq!(page(&app), 1);
+    assert_eq!(page(&mut app), 1);
     // The mouse handlers pass three text lines per wheel tick.
     assert!(app.scroll_inactive_group_at(10, 10, 3));
-    assert_eq!(page(&app), 2, "one tick steps one page, not three");
-    assert!(app.scroll_inactive_group_at(10, 10, 3));
-    assert_eq!(page(&app), 2, "a same-direction burst steps one page");
-    // A reversal is deliberate and always passes.
+    assert_eq!(page(&mut app), 2, "one tick steps one page, not three");
+    // A reversal is deliberate and always passes, however soon it comes.
     assert!(app.scroll_inactive_group_at(10, 10, -3));
-    assert_eq!(page(&app), 1);
+    assert_eq!(page(&mut app), 1, "a reversal turns back a page");
+    // A flick: two same-direction ticks before the first page is drawn.
+    assert!(app.scroll_inactive_group_at(10, 10, 3));
+    assert!(app.scroll_inactive_group_at(10, 10, 3));
+    assert_eq!(page(&mut app), 2, "a same-direction burst steps one page");
 }
 
 /// With a submenu open, the wheel over the parent panel drives the parent:

@@ -1202,10 +1202,10 @@ fn the_profile_picker_anchors_under_the_pane_that_owns_the_caret() {
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
 
-    let caret = app.terminal_profile_buttons[2];
+    let caret = app.panel_hits.profile_buttons[2];
     assert!(caret.width > 0, "the maximized pane paints a profile caret");
     assert_eq!(
-        app.terminal_profile_buttons[0],
+        app.panel_hits.profile_buttons[0],
         ratatui::layout::Rect::default(),
         "the hidden pane holds a placeholder, which is what `.first()` found"
     );
@@ -1219,9 +1219,9 @@ fn the_profile_picker_anchors_under_the_pane_that_owns_the_caret() {
     // live one would hang every pane's dropdown under the leftmost.
     app.terminal_pane_maximized = false;
     term.draw(|f| app.render(f)).unwrap();
-    let rightmost = app.terminal_profile_buttons[2];
+    let rightmost = app.panel_hits.profile_buttons[2];
     assert!(
-        rightmost.x > app.terminal_profile_buttons[0].x,
+        rightmost.x > app.panel_hits.profile_buttons[0].x,
         "the panes must really be side by side for this to prove anything"
     );
     assert_eq!(
@@ -1794,7 +1794,7 @@ fn palette_go_to_symbol_in_workspace_opens_the_picker() {
 fn typing_in_the_picker_without_a_language_server_reports_unsupported() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "a.rs", "fn main() {}");
-    app.lsp = None;
+    app.lsp.manager = None;
     app.open_workspace_symbols("");
     app.handle_key(key(KeyCode::Char('m'), KeyModifiers::NONE))
         .unwrap();
@@ -1925,7 +1925,7 @@ fn palette_carries_the_navigator_commands() {
     let file = tmp.path().join("f.txt");
     std::fs::write(&file, "a\nb").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair_record_path = tmp.path().join("x.pair.json");
+    app.pair.record_path = tmp.path().join("x.pair.json");
     app.open_file_at_launch(&file);
 
     app.run_command(crate::widgets::command_palette::Command::AskNavigator);
@@ -1933,7 +1933,8 @@ fn palette_carries_the_navigator_commands() {
     app.run_command(crate::widgets::command_palette::Command::YieldToNavigator);
     assert!(app.status.to_lowercase().contains("not active"));
 
-    app.navigator_notes
+    app.pair
+        .navigator_notes
         .insert("f.txt".into(), vec![(1, 0, "n".into())]);
     app.editor.comment_focus = Some(crate::widgets::editor::CommentFocus {
         id: 1,
@@ -1941,15 +1942,15 @@ fn palette_carries_the_navigator_commands() {
         cursor: 0,
     });
     app.run_command(crate::widgets::command_palette::Command::ClearNavigatorNotes);
-    assert!(app.navigator_notes.is_empty());
+    assert!(app.pair.navigator_notes.is_empty());
     assert!(app.editor.comment_focus.is_none());
 
     app.run_command(crate::widgets::command_palette::Command::ToggleNavigator);
     let record =
-        crate::session::read_pair_record(&app.pair_record_path).expect("toggle writes the record");
+        crate::session::read_pair_record(&app.pair.record_path).expect("toggle writes the record");
     assert!(record.enabled);
     app.run_command(crate::widgets::command_palette::Command::ToggleNavigator);
-    let record = crate::session::read_pair_record(&app.pair_record_path).unwrap();
+    let record = crate::session::read_pair_record(&app.pair.record_path).unwrap();
     assert!(!record.enabled);
 }
 
@@ -2662,6 +2663,43 @@ fn the_bookmark_picker_reads_closed_files_as_the_editor_does() {
     assert_eq!(labels, ["a.txt:2  b\u{e9}ta"]);
 }
 
+/// A stale closed bookmark pointing at a FIFO with no writer must be skipped
+/// without blocking the UI thread, while regular files still list normally.
+#[cfg(unix)]
+#[test]
+fn bookmark_picker_skips_a_fifo_without_blocking() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    std::fs::write(&a, "alpha\n").unwrap();
+    let fifo = tmp.path().join("pipe.txt");
+    let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `c_fifo` is a valid NUL-terminated path in a private tempdir.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let root = tmp.path().to_path_buf();
+    let a_clone = a.clone();
+    let fifo_clone = fifo.clone();
+    std::thread::spawn(move || {
+        let mut app = App::new(root).unwrap();
+        app.closed_bookmarks
+            .insert(a_clone, [1].into_iter().collect());
+        app.closed_bookmarks
+            .insert(fifo_clone, [1].into_iter().collect());
+        app.run_command(Command::ViewAllBookmarks);
+        let labels: Vec<String> = app
+            .list_picker
+            .as_ref()
+            .map(|p| p.rows.iter().map(|r| r.label.clone()).collect())
+            .unwrap_or_default();
+        let _ = tx.send(labels);
+    });
+    let labels = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("ViewAllBookmarks must not block on a FIFO without a writer");
+    assert_eq!(labels, ["a.txt:1  alpha"]);
+}
+
 /// Cmd+K Shift+B opens View All Bookmarks whichever case the terminal
 /// reports the letter in (CSI-u sends `b` with SHIFT).
 #[test]
@@ -2673,7 +2711,7 @@ fn cmd_k_shift_b_opens_all_bookmarks_in_either_case() {
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
         app.closed_bookmarks
             .insert(a.clone(), [1].into_iter().collect());
-        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL))
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
             .unwrap();
         app.handle_key(key(KeyCode::Char(c), KeyModifiers::SHIFT))
             .unwrap();

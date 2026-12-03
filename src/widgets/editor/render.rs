@@ -460,7 +460,15 @@ impl Widget for &mut Editor {
                 crate::iterm2_inline::detect_inline_image_protocol(),
                 self.theme,
             );
-            render_image_placeholder(image, self.path.as_deref(), inner, buf, ibg, self.theme);
+            render_image_placeholder(
+                image,
+                self.pdf_jobs.rendering(),
+                self.path.as_deref(),
+                inner,
+                buf,
+                ibg,
+                self.theme,
+            );
             if self.cell_images {
                 let area = Rect {
                     y: inner.y + 1,
@@ -763,9 +771,17 @@ impl Widget for &mut Editor {
         let content_cols = self.content_cols(text_width as usize);
         let max_scroll_col = content_cols.saturating_sub(text_width as usize);
         // The caret's own scroll may exceed the text's extent by the cell
-        // after the last character; manual scrolling may not.
-        let caret_scroll = self.caret_scroll_col.unwrap_or(0);
-        self.scroll_col = self.scroll_col.min(max_scroll_col.max(caret_scroll));
+        // after the last character, recomputed for the current width so
+        // widening the pane drops stale offset; manual scrolling may not.
+        let limit = if !self.wrap_enabled()
+            && self.caret_scroll_allowed
+            && self.scroll_col > max_scroll_col
+        {
+            max_scroll_col.max(self.caret_scroll_for_width(text_width as usize, 0))
+        } else {
+            max_scroll_col
+        };
+        self.scroll_col = self.scroll_col.min(limit);
         let hbar_metrics = scrollbar::horizontal_metrics(
             Rect {
                 x: text_x,
@@ -1281,7 +1297,7 @@ impl Editor {
         if first_row && self.is_foldable(line_idx) {
             let collapsed = self.folded.contains(&line_idx);
             let glyph = if collapsed {
-                let ink = crate::widgets::surface::tones(self.theme)
+                let ink = crate::theme::tones(self.theme)
                     .map_or_else(|| self.theme.ui(Color::Gray), |t| t.muted());
                 Some(("▸", ink))
             } else if !frame.surfaces || frame.gutter_hovered || self.is_caret_line(line_idx) {
@@ -1524,15 +1540,21 @@ impl Editor {
         // bracket colorization so a color literal's own brackets (e.g.
         // `rgb(...)`) still read against the tint, and before the
         // overlays below (selection, search) so those still win over it.
+        // A buffer past the scan cap keeps no table; its visible row slices
+        // are scanned here with a bounded window so a big wrapped line's
+        // literals are tinted without scanning the whole line per row.
         let scanned;
         let hits = match self.color_swatches.get(line_idx) {
-            Some(h) => Some(h),
+            Some(hits) => Some(hits.as_slice()),
             None if self.show_color_swatches => {
-                scanned = scan_color_swatches(
-                    std::slice::from_ref(&self.lines[line_idx]),
+                scanned = scan_color_swatches_in_window(
+                    raw,
+                    byte_start,
+                    byte_end,
+                    row_start,
                     self.swatch_decimal_short(),
                 );
-                scanned.first()
+                Some(scanned.as_slice())
             }
             None => None,
         };
@@ -2432,7 +2454,7 @@ pub(super) fn paint_search_highlight(
     text_width: u16,
     raw_line: &str,
     needle: &str,
-    opts: crate::widgets::search::SearchOpts,
+    opts: crate::search::SearchOpts,
     row: &RowCells,
     active_match_on_line: Option<(usize, usize)>,
     cells: Option<&crate::cell_map::CellMap>,
@@ -2446,7 +2468,7 @@ pub(super) fn paint_search_highlight(
     // Croft Loch tints each matched cell's own background amber and keeps
     // its syntax ink where it stays legible ([`surface::match_style`]); a
     // boxed theme stamps the solid find style over it.
-    let tones = crate::widgets::surface::tones(theme);
+    let tones = crate::theme::tones(theme);
     let restyle = |active: bool| {
         move |s: Style| match tones {
             Some(t) => crate::widgets::surface::match_style(s, t, theme, active),
@@ -2454,7 +2476,7 @@ pub(super) fn paint_search_highlight(
             None => inactive_style,
         }
     };
-    let segments = crate::widgets::search::split_for_highlight(raw_line, needle, opts);
+    let segments = crate::search::split_for_highlight(raw_line, needle, opts);
     // `abs_col` tracks the absolute character index in the original line.
     // Columns before the row's start are scrolled out; the rest map
     // through the row's geometry and are painted inside `text_width`.
@@ -2547,7 +2569,7 @@ pub(super) fn paint_block_cursor(
     let cell = &mut buf[(text_x + col as u16, y)];
     // The glyph under the block takes the canvas on a `surfaces` theme
     // rather than the host palette's named black.
-    let fg = crate::widgets::surface::tones(theme).map_or(Color::Black, |t| t.canvas());
+    let fg = crate::theme::tones(theme).map_or(Color::Black, |t| t.canvas());
     cell.set_style(
         Style::default()
             .fg(fg)

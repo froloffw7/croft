@@ -148,7 +148,7 @@ pub(super) fn the_minimap_menu() {
     app.cell_pixel = None;
     app.editor.open(&path).unwrap();
     draw(&mut app, 160, H);
-    let strip = app.minimap_img_rect;
+    let strip = app.minimap.img_rect;
     assert!(strip.width > 0, "the minimap is drawn");
     right_click(&mut app, strip.x + 1, strip.y + 2);
     check(
@@ -169,9 +169,7 @@ fn the_commit_menu() {
     app.show_tree = true;
     app.source_control.status.in_repo = true;
     app.commit_graph
-        .set_rows(crate::widgets::commit_graph::layout_graph(
-            crate::git::commit_graph(p, 100),
-        ));
+        .set_rows(crate::git::layout_graph(crate::git::commit_graph(p, 100)));
     draw(&mut app, W, H);
     let area = app.commit_graph.last_area;
     let y = row_where(area, |y| {
@@ -212,7 +210,7 @@ fn the_problem_menu() {
             origin: None,
         }],
     );
-    app.lsp_diagnostics.insert(file.clone(), by_server);
+    app.lsp.diagnostics.insert(file.clone(), by_server);
     app.rebuild_problems();
     app.bottom_panel_tab = BottomPanelTab::Problems;
     app.focus_pane(Pane::Editor);
@@ -411,7 +409,7 @@ fn the_terminal_menus() {
     app.toggle_terminal_collapse(0);
     app.context_menu = None;
     draw(&mut app, 160, 30);
-    let strip = app.terminal_strip_rects[0];
+    let strip = app.panel_hits.collapsed_strips[0];
     right_click(&mut app, strip.x, strip.y + 1);
     text.push_str(&written(&app, "a folded terminal's strip"));
     writeln!(text, "active pane {}", app.active_terminal).unwrap();
@@ -678,9 +676,7 @@ fn shift_f10_in_commits_opens_the_picked_commits_menu() {
     app.show_tree = true;
     app.source_control.status.in_repo = true;
     app.commit_graph
-        .set_rows(crate::widgets::commit_graph::layout_graph(
-            crate::git::commit_graph(p, 100),
-        ));
+        .set_rows(crate::git::layout_graph(crate::git::commit_graph(p, 100)));
     app.focus_pane(Pane::Tree);
     app.source_control.keys = crate::widgets::source_control::KeyStop::Commits;
     app.commit_graph.select(1);
@@ -772,7 +768,7 @@ fn shift_f10_in_problems_opens_the_first_problems_menu() {
             warning(2, "`f2` is never used"),
         ],
     );
-    app.lsp_diagnostics.insert(file.clone(), by_server);
+    app.lsp.diagnostics.insert(file.clone(), by_server);
     app.rebuild_problems();
     app.bottom_panel_tab = BottomPanelTab::Problems;
     app.focus_pane(Pane::Terminal);

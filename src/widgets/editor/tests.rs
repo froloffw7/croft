@@ -2157,7 +2157,7 @@ fn a_surfaces_gutter_numbers_in_the_themes_inks() {
     let mut e = ten_lines();
     e.cursor_row = 4;
     let (_, styles) = gutter_column(&mut e, 10);
-    let t = crate::widgets::surface::tones(e.theme).expect("Loch is the default");
+    let t = crate::theme::tones(e.theme).expect("Loch is the default");
     assert_eq!(styles[3].fg, Some(t.faint()));
     assert_eq!(styles[4].fg, Some(t.text()));
     let mut e = ten_lines();
@@ -2577,6 +2577,7 @@ fn the_svg_header_shows_the_drawings_size_not_the_rasters() {
     let mut buf = ratatui::buffer::Buffer::empty(area);
     render_image_placeholder(
         img,
+        false,
         Some(&p),
         area,
         &mut buf,
@@ -3487,6 +3488,14 @@ fn extensionless_pdf_and_plain_zip_never_dead_end() {
         e.image.as_ref().is_some_and(|i| i.pdf.is_some()) || e.hex.is_some(),
         "a sniffed PDF opens in the reader or falls to hex, never errors"
     );
+    // Its first page renders on a job (#2827): one that will not render
+    // lands in hex then, saying why.
+    settle_pdf_jobs(&mut e);
+    assert!(
+        e.pdf_page_shown() || e.hex.is_some(),
+        "a sniffed PDF that would not render falls to hex; status: {}",
+        e.status
+    );
 
     // A zip that is NOT a workbook: the xlsx attempt fails, the hex
     // fallback catches it.
@@ -3506,6 +3515,68 @@ fn extensionless_pdf_and_plain_zip_never_dead_end() {
         "a non-workbook zip lands in the archive browser (#179)"
     );
     assert!(e.sheet.is_none() && e.hex.is_none());
+}
+
+/// A file sniffed as a PDF whose first page will not render goes to the hex
+/// viewer saying why (#2827): the render is on a job now, and its failure
+/// lands where the open's used to.
+#[test]
+fn a_sniffed_pdf_that_will_not_render_lands_in_hex_saying_why() {
+    if crate::pdf::detect_backend().is_none() {
+        eprintln!("skipping: no PDF rasteriser installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let pdf = tmp.path().join("notes");
+    std::fs::write(&pdf, b"%PDF-1.4\nnot really a pdf\n\x00\x01").unwrap();
+    let mut e = Editor::new();
+    e.open(&pdf).unwrap();
+    settle_pdf_jobs(&mut e);
+    assert!(e.hex.is_some(), "status: {}", e.status);
+    assert!(
+        e.hex_routed_because()
+            .is_some_and(|why| why.contains("PDF viewer could not render")),
+        "{:?}",
+        e.hex_routed_because()
+    );
+}
+
+/// A render that ran to its end but left nothing readable is a failed
+/// render, as the open that waited for it said, not a page that shows
+/// nothing for good (#2829 review).
+#[test]
+fn a_render_that_left_nothing_readable_is_a_failed_render() {
+    assert!(super::viewers::readable_page(Vec::new()).is_err());
+    assert!(super::viewers::readable_page(b"not a picture".to_vec()).is_err());
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    assert_eq!(super::viewers::readable_page(png.clone()), Ok(png));
+}
+
+/// A `.pdf` whose first page will not render keeps its tab, which says the
+/// page is not rendered, and asking for a page asks again (#2827).
+#[test]
+fn a_pdf_whose_first_page_will_not_render_keeps_its_tab_and_asks_again() {
+    if crate::pdf::detect_backend().is_none() {
+        eprintln!("skipping: no PDF rasteriser installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let pdf = tmp.path().join("half-written.pdf");
+    std::fs::write(&pdf, b"%PDF-1.4\nnot really a pdf\n").unwrap();
+    let mut e = Editor::new();
+    e.open(&pdf).unwrap();
+    settle_pdf_jobs(&mut e);
+    assert!(e.image.as_ref().is_some_and(|i| i.pdf.is_some()));
+    assert!(!e.pdf_page_shown());
+    assert!(e.status.contains("failed"), "{}", e.status);
+    e.set_pdf_page(1);
+    assert!(
+        e.pdf_jobs.rendering(),
+        "page 1 is asked for again, though it is the current page"
+    );
 }
 
 fn gzip_to(path: &Path, data: &[u8]) {
@@ -6193,6 +6264,140 @@ fn multi_backspace_deletes_at_every_caret() {
     assert_eq!(e.lines, vec!["  ".to_string()]);
 }
 
+/// With the persistence pref on, a Down moves every caret one row of its
+/// own and clamps each to its own line's length.
+#[test]
+fn multi_move_down_steps_every_caret_and_clamps_to_its_own_line() {
+    let mut e = editor_with("abcd\nx\npqrs\ntail");
+    e.cursor_row = 0;
+    e.cursor_col = 3;
+    e.carets = vec![EditorSelection::new(2, 3)];
+    e.multi_move(CaretMotion::Down, false);
+    assert_eq!(e.caret_places(), vec![(1, 1), (3, 3)], "row 1 is one char");
+}
+
+/// Each caret keeps its own vertical goal column: moving the first caret onto
+/// a short line that matches the second caret's starting cell must not hand
+/// the first caret's goal column to the second caret.
+#[test]
+fn multi_move_down_keeps_each_carets_vertical_goal_separate() {
+    let mut e = editor_with("abcdefgh\nx\nabcdefgh\nabcdefgh");
+    e.cursor_row = 0;
+    e.cursor_col = 6;
+    e.carets = vec![EditorSelection::new(1, 1)];
+    e.multi_move(CaretMotion::Down, false);
+    assert_eq!(
+        e.caret_places(),
+        vec![(1, 1), (2, 1)],
+        "second caret keeps column 1 instead of inheriting the first caret's goal 6"
+    );
+    e.multi_move(CaretMotion::Down, false);
+    assert_eq!(
+        e.caret_places(),
+        vec![(2, 6), (3, 1)],
+        "first caret still restores its own goal 6 while second stays at column 1"
+    );
+}
+
+/// Two Downs on three carets over three lines keep all three, one row on.
+#[test]
+fn multi_move_down_keeps_three_carets_moving_together() {
+    let mut e = editor_with("one\ntwoooo\nthree\nfour\nfive");
+    e.cursor_row = 0;
+    e.cursor_col = 1;
+    e.carets = vec![EditorSelection::new(1, 3), EditorSelection::new(2, 4)];
+    e.multi_move(CaretMotion::Down, false);
+    e.multi_move(CaretMotion::Down, false);
+    assert_eq!(e.caret_places(), vec![(2, 1), (3, 3), (4, 4)]);
+}
+
+/// A Right at a line's end steps onto the next line, as one caret's does,
+/// while the caret below moves on its own line.
+#[test]
+fn multi_move_right_walks_off_a_line_end_like_one_caret_does() {
+    let mut e = editor_with("ab\ncd");
+    e.cursor_col = 2;
+    e.carets = vec![EditorSelection::new(1, 1)];
+    e.multi_move(CaretMotion::Right, false);
+    assert_eq!(e.caret_places(), vec![(1, 0), (1, 2)]);
+}
+
+/// Word-wise and line-end motions run at every caret.
+#[test]
+fn multi_move_word_and_line_ends_apply_at_every_caret() {
+    let mut e = editor_with("one two\nthree four");
+    e.cursor_col = 0;
+    e.carets = vec![EditorSelection::new(1, 0)];
+    e.multi_move(CaretMotion::WordRight, false);
+    assert_eq!(e.caret_places(), vec![(0, 3), (1, 5)]);
+    e.multi_move(CaretMotion::End, false);
+    assert_eq!(e.caret_places(), vec![(0, 7), (1, 10)]);
+    e.multi_move(CaretMotion::Home, false);
+    assert_eq!(e.caret_places(), vec![(0, 0), (1, 0)]);
+}
+
+/// `extend` grows a selection at every caret instead of moving the carets.
+#[test]
+fn multi_move_with_extend_selects_at_every_caret() {
+    let mut e = editor_with("abcd\nwxyz");
+    e.cursor_col = 0;
+    e.carets = vec![EditorSelection::new(1, 0)];
+    e.multi_move(CaretMotion::Right, true);
+    e.multi_move(CaretMotion::Right, true);
+    assert_eq!(e.selection.unwrap().normalised(), ((0, 0), (0, 2)));
+    assert_eq!(e.carets[0].normalised(), ((1, 0), (1, 2)));
+}
+
+/// Enter splits the line under every caret in one undo step.
+#[test]
+fn multi_newline_splits_the_line_at_every_caret() {
+    let mut e = editor_with("abc\ndef\nghi");
+    e.cursor_row = 0;
+    e.cursor_col = 1;
+    e.carets = vec![EditorSelection::new(1, 2), EditorSelection::new(2, 3)];
+    e.multi_newline();
+    assert_eq!(e.lines, ["a", "bc", "de", "f", "ghi", ""]);
+    assert_eq!(e.caret_places(), vec![(1, 0), (3, 0), (5, 0)]);
+    assert!(e.undo());
+    assert_eq!(e.lines, ["abc", "def", "ghi"], "one step");
+}
+
+/// Overlapping selections describe the same text once: Enter splits their
+/// line once, not once per caret, and no caret is left misplaced.
+#[test]
+fn multi_newline_ignores_a_caret_inside_another_selection() {
+    let mut e = editor_with("abcd");
+    e.cursor_row = 0;
+    e.cursor_col = 4;
+    e.selection = Some(EditorSelection {
+        anchor: (0, 0),
+        head: (0, 4),
+    });
+    e.carets = vec![EditorSelection::new(0, 2)];
+    e.multi_newline();
+    assert_eq!(e.lines, ["", ""], "the selection is replaced once");
+    assert!(!e.has_multi_cursor(), "the covered caret added no split");
+}
+
+/// Alt-clicking at the start of a selection leaves a bare caret and the
+/// selection sharing one start, and the caret can come first: the selection
+/// still owns the text, so Enter replaces it once instead of splitting in
+/// front of it and leaving `abcd` behind.
+#[test]
+fn multi_newline_ignores_a_caret_at_the_start_of_a_selection() {
+    let mut e = editor_with("abcd");
+    e.cursor_row = 0;
+    e.cursor_col = 0;
+    e.selection = None;
+    e.carets = vec![EditorSelection {
+        anchor: (0, 0),
+        head: (0, 4),
+    }];
+    e.multi_newline();
+    assert_eq!(e.lines, ["", ""], "the selection is replaced once");
+    assert!(!e.has_multi_cursor(), "the bare caret added no split");
+}
+
 fn three_foos() -> Editor {
     editor_with("foo = 1\nfoo = 2\nfoo = 3")
 }
@@ -6349,183 +6554,6 @@ fn collapse_carets_drops_secondary_cursors() {
     e.collapse_carets();
     assert!(!e.has_multi_cursor());
     assert!(e.carets.is_empty());
-}
-
-#[test]
-fn apply_span_edits_applies_bottom_to_top() {
-    let mut lines = vec!["foo bar foo".to_string()];
-    let edits = vec![
-        TextSpanEdit {
-            start: (0, 0),
-            end: (0, 3),
-            new_text: "baz".to_string(),
-            utf16: false,
-        },
-        TextSpanEdit {
-            start: (0, 8),
-            end: (0, 11),
-            new_text: "baz".to_string(),
-            utf16: false,
-        },
-    ];
-    assert_eq!(apply_span_edits_to_lines(&mut lines, &edits), 2);
-    assert_eq!(lines, vec!["baz bar baz".to_string()]);
-}
-
-/// An insert of `text` at `(row, col)`, in UTF-16 columns as a
-/// language server sends it.
-fn lsp_insert(row: usize, col: usize, text: &str) -> TextSpanEdit {
-    TextSpanEdit {
-        start: (row, col),
-        end: (row, col),
-        new_text: text.to_string(),
-        utf16: true,
-    }
-}
-
-/// vtsls 0.3.0's Format Document reply for
-/// `export function f(a: number) {if(a>1){return  0;}`, captured with a
-/// minimal LSP client (#1633). The first two edits share a position.
-fn vtsls_format_reply() -> Vec<TextSpanEdit> {
-    let mut edits = vec![
-        lsp_insert(0, 30, "\n"),
-        lsp_insert(0, 30, "  "),
-        lsp_insert(0, 32, " "),
-        lsp_insert(0, 34, " "),
-        lsp_insert(0, 35, " "),
-        lsp_insert(0, 37, " "),
-        lsp_insert(0, 38, " "),
-    ];
-    edits.push(TextSpanEdit {
-        start: (0, 44),
-        end: (0, 46),
-        new_text: " ".to_string(),
-        utf16: true,
-    });
-    edits.push(lsp_insert(0, 48, " "));
-    edits
-}
-
-/// #1633: edits that start at one position land in the order the server
-/// sent them, as the LSP spec says.
-#[test]
-fn inserts_at_one_position_land_in_the_order_sent() {
-    let mut lines = vec!["ab".to_string()];
-    let edits = vec![lsp_insert(0, 1, "\n"), lsp_insert(0, 1, "  ")];
-    assert_eq!(apply_span_edits_to_lines(&mut lines, &edits), 2);
-    assert_eq!(lines, vec!["a".to_string(), "  b".to_string()]);
-    // An insert sent before a replacement of the text after it.
-    let mut lines = vec!["foobar".to_string()];
-    let edits = vec![
-        lsp_insert(0, 0, "X"),
-        TextSpanEdit {
-            start: (0, 0),
-            end: (0, 3),
-            new_text: String::new(),
-            utf16: true,
-        },
-    ];
-    assert_eq!(apply_span_edits_to_lines(&mut lines, &edits), 2);
-    assert_eq!(lines, vec!["Xbar".to_string()]);
-}
-
-/// #1633: the issue's TypeScript sample formats to an indented line with
-/// no trailing spaces.
-#[test]
-fn a_vtsls_format_reply_indents_the_line_it_breaks() {
-    let mut lines: Vec<String> = [
-        "export function f(a: number) {if(a>1){return  0;}",
-        "  return a;",
-        "}",
-    ]
-    .map(String::from)
-    .to_vec();
-    assert_eq!(
-        apply_span_edits_to_lines(&mut lines, &vtsls_format_reply()),
-        9
-    );
-    assert_eq!(
-        lines,
-        [
-            "export function f(a: number) {",
-            "  if (a > 1) { return 0; }",
-            "  return a;",
-            "}"
-        ]
-        .map(String::from)
-        .to_vec()
-    );
-}
-
-/// #1633 negative: edits at different positions, and a replacement sent
-/// before an insert at its start, keep their meaning.
-#[test]
-fn edits_at_different_positions_keep_their_places() {
-    let mut lines = vec!["a b c".to_string()];
-    let edits = vec![
-        lsp_insert(0, 4, "Z"),
-        lsp_insert(0, 0, "X"),
-        lsp_insert(0, 2, "Y"),
-    ];
-    assert_eq!(apply_span_edits_to_lines(&mut lines, &edits), 3);
-    assert_eq!(lines, vec!["Xa Yb Zc".to_string()]);
-    let mut lines = vec!["foobar".to_string()];
-    let edits = vec![
-        TextSpanEdit {
-            start: (0, 0),
-            end: (0, 3),
-            new_text: String::new(),
-            utf16: true,
-        },
-        lsp_insert(0, 0, "X"),
-    ];
-    assert_eq!(apply_span_edits_to_lines(&mut lines, &edits), 2);
-    assert_eq!(lines, vec!["Xbar".to_string()]);
-}
-
-#[test]
-fn apply_span_edits_splits_multiline_new_text_into_separate_lines() {
-    // Ruff's "Organize Imports" returns ONE edit whose new_text spans several
-    // lines. The result must become several Vec entries, not one line with
-    // embedded '\n' (the bug that mashed the imports onto a single line).
-    let mut lines = vec![
-        "import typing".to_string(),
-        "import pandas".to_string(),
-        "import logging".to_string(),
-        "import re".to_string(),
-    ];
-    let edits = vec![TextSpanEdit {
-        start: (0, 0),
-        end: (3, 9),
-        new_text: "import logging\nimport re\nimport typing\n\nimport pandas".to_string(),
-        utf16: false,
-    }];
-    assert_eq!(apply_span_edits_to_lines(&mut lines, &edits), 1);
-    assert_eq!(
-        lines,
-        vec![
-            "import logging".to_string(),
-            "import re".to_string(),
-            "import typing".to_string(),
-            String::new(),
-            "import pandas".to_string(),
-        ]
-    );
-}
-
-#[test]
-fn apply_span_edits_single_line_range_with_multiline_new_text() {
-    // A same-line range whose new_text introduces a newline must split the
-    // line in two, keeping the untouched prefix and suffix.
-    let mut lines = vec!["abXYef".to_string()];
-    let edits = vec![TextSpanEdit {
-        start: (0, 2),
-        end: (0, 4),
-        new_text: "C\nD".to_string(),
-        utf16: false,
-    }];
-    assert_eq!(apply_span_edits_to_lines(&mut lines, &edits), 1);
-    assert_eq!(lines, vec!["abC".to_string(), "Def".to_string()]);
 }
 
 /// An insert of `text` at the end of row 0, as a remote span.
@@ -8801,18 +8829,6 @@ fn kill_to_bol_at_col_zero_is_noop() {
     assert_eq!(e.lines, vec!["hello", "next"]);
 }
 
-/// #1577: the columns of each row a find in a range highlights.
-#[test]
-fn find_window_covers_the_range_rows_only() {
-    let range = Some(((2, 4), (4, 3)));
-    assert_eq!(find_window(None, 9), None, "no range: the whole line");
-    assert_eq!(find_window(range, 1), Some((0, 0)), "above");
-    assert_eq!(find_window(range, 2), Some((4, usize::MAX)));
-    assert_eq!(find_window(range, 3), Some((0, usize::MAX)));
-    assert_eq!(find_window(range, 4), Some((0, 3)));
-    assert_eq!(find_window(range, 5), Some((0, 0)), "below");
-}
-
 #[test]
 fn open_line_below_inserts_empty_line_after_current() {
     let mut e = editor_with("alpha\nbeta");
@@ -10334,22 +10350,6 @@ fn an_edit_made_while_a_save_was_elsewhere_stays_dirty() {
 }
 
 #[test]
-fn a_language_servers_utf16_columns_land_after_an_emoji() {
-    let mut lines = vec![String::from("let s = \"😀\"; x + 1")];
-    let n = apply_span_edits_to_lines(
-        &mut lines,
-        &[TextSpanEdit {
-            start: (0, 14),
-            end: (0, 15),
-            new_text: String::from("renamed"),
-            utf16: true,
-        }],
-    );
-    assert_eq!(n, 1);
-    assert_eq!(lines[0], "let s = \"😀\"; renamed + 1");
-}
-
-#[test]
 fn save_round_trips_content() {
     let tmp = NamedTempFile::new().unwrap();
     let mut e = Editor::new();
@@ -11421,6 +11421,7 @@ fn open_pdf_tab_keeps_last_good_page_through_a_mid_write_sweep() {
     std::fs::write(&path, one_page_pdf).unwrap();
     let mut tabs = EditorTabs::new();
     tabs.open_pinned(&path).unwrap();
+    settle_pdf_jobs(&mut tabs);
     let good_bytes = {
         let tab = tabs.iter_tabs().next().unwrap();
         tab.image
@@ -11441,6 +11442,19 @@ fn open_pdf_tab_keeps_last_good_page_through_a_mid_write_sweep() {
         report.conflicts.is_empty(),
         "a clean tab is never a conflict"
     );
+    settle_pdf_jobs(&mut tabs);
+    assert_eq!(
+        tabs.take_landed_reloads().failed,
+        vec![path.clone()],
+        "the failed rebuild is said once it lands (#2827)"
+    );
+    // A sweep with nothing new on disk tries again, quietly.
+    tabs.reload_externally_changed_tabs(&|_| false);
+    settle_pdf_jobs(&mut tabs);
+    assert!(
+        tabs.take_landed_reloads().is_empty(),
+        "the same failed version is said only once"
+    );
     let tab = tabs.iter_tabs().next().unwrap();
     assert_eq!(
         tab.image
@@ -11453,10 +11467,73 @@ fn open_pdf_tab_keeps_last_good_page_through_a_mid_write_sweep() {
     // The write completes; the next sweep picks it up.
     std::fs::write(&path, one_page_pdf).unwrap();
     bump_mtime(&path, 4);
-    let report = tabs.reload_externally_changed_tabs(&|_| false);
-    assert_eq!(report.reloaded, vec![path.clone()]);
+    tabs.reload_externally_changed_tabs(&|_| false);
+    settle_pdf_jobs(&mut tabs);
+    assert_eq!(tabs.take_landed_reloads().reloaded, vec![path.clone()]);
     let tab = tabs.iter_tabs().next().unwrap();
     assert!(tab.image.is_some(), "completed write renders again");
+}
+
+/// Let a PDF tab's work that runs off the UI thread land (#2824).
+fn settle_pdf_jobs(ed: &mut Editor) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while ed.pdf_jobs.busy() {
+        ed.poll_pdf_jobs();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the PDF work must land; status: {}",
+            ed.status
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// A page that lands after its tab moved on to another file is dropped
+/// (#2824): it must never replace the picture now on screen.
+#[test]
+fn a_pdf_page_landing_after_the_tab_moved_on_is_dropped() {
+    if crate::pdf::detect_backend().is_none() {
+        eprintln!("skipping: no PDF rasteriser installed");
+        return;
+    }
+    let two_page_pdf = concat!(
+        "%PDF-1.4\n",
+        "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n",
+        "2 0 obj<</Type/Pages/Kids[3 0 R 5 0 R]/Count 2>>endobj\n",
+        "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R>>endobj\n",
+        "4 0 obj<</Length 27>>stream\n0 0 1 rg 10 10 100 100 re f\nendstream endobj\n",
+        "5 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 6 0 R>>endobj\n",
+        "6 0 obj<</Length 27>>stream\n1 0 0 rg 10 10 100 100 re f\nendstream endobj\n",
+        "trailer<</Root 1 0 R/Size 7>>\n%%EOF\n",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("deck.pdf");
+    std::fs::write(&pdf, two_page_pdf).unwrap();
+    let png = dir.path().join("shot.png");
+    let mut bytes = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    std::fs::write(&png, &bytes).unwrap();
+    let mut e = Editor::new();
+    e.open(&pdf).unwrap();
+    settle_pdf_jobs(&mut e);
+    e.change_pdf_page(1);
+    assert!(e.pdf_jobs.busy(), "page 2 renders on a job");
+    e.open(&png).unwrap();
+    let shown = e.image.as_ref().unwrap().bytes.clone();
+    // Whatever is still running lands now (none is, once the view is
+    // cleared).
+    settle_pdf_jobs(&mut e);
+    assert!(
+        e.image
+            .as_ref()
+            .is_some_and(|i| i.pdf.is_none() && i.bytes == shown),
+        "the picture now on screen must stay"
+    );
 }
 
 /// Reading page 2 of a deck while pdflatex rebuilds the file: the
@@ -11483,7 +11560,9 @@ fn pdf_reload_keeps_the_current_page() {
     std::fs::write(&path, two_page_pdf).unwrap();
     let mut tabs = EditorTabs::new();
     tabs.open_pinned(&path).unwrap();
-    assert!(tabs.change_pdf_page(1), "two pages, so page 2 renders");
+    settle_pdf_jobs(&mut tabs);
+    tabs.change_pdf_page(1);
+    settle_pdf_jobs(&mut tabs);
     assert_eq!(tabs.pdf_page(), Some(2));
     // pdflatex rewrites the file (same content is enough; only the
     // disk stamp needs to move).
@@ -11495,14 +11574,112 @@ fn pdf_reload_keeps_the_current_page() {
         .unwrap()
         .set_modified(newer)
         .unwrap();
+    let shown = tabs
+        .iter_tabs()
+        .next()
+        .unwrap()
+        .image
+        .as_ref()
+        .unwrap()
+        .generation;
     let report = tabs.reload_externally_changed_tabs(&|_| false);
-    assert_eq!(report.reloaded, vec![path.clone()]);
+    // The rebuild renders on a job (#2827): the sweep returns at once, with
+    // the page on screen as it was, and the reload is said when it lands.
+    assert!(
+        report.reloaded.is_empty(),
+        "the sweep must not wait for the render"
+    );
+    assert_eq!(
+        tabs.iter_tabs()
+            .next()
+            .unwrap()
+            .image
+            .as_ref()
+            .unwrap()
+            .generation,
+        shown,
+        "the page on screen stays until the rebuild lands"
+    );
+    settle_pdf_jobs(&mut tabs);
+    assert_eq!(tabs.take_landed_reloads().reloaded, vec![path.clone()]);
+    assert_ne!(
+        tabs.iter_tabs()
+            .next()
+            .unwrap()
+            .image
+            .as_ref()
+            .unwrap()
+            .generation,
+        shown,
+        "the rebuild is shown once it lands"
+    );
     assert_eq!(
         tabs.pdf_page(),
         Some(2),
         "an external rebuild must not move the reader back to page 1; status: {:?}",
         tabs.iter_tabs().next().unwrap().status
     );
+}
+
+/// A PDF rebuilt again while its last rebuild still renders waits for it
+/// (#2827): one reload renders at a time, and the sweep after it lands
+/// renders the newer file, instead of a renderer per write piling up. A
+/// rebuild that fails after the file has moved on is not said: the newer
+/// one renders next.
+#[test]
+fn a_pdf_rebuilt_again_mid_reload_waits_for_the_reload_rendering() {
+    if crate::pdf::detect_backend().is_none() {
+        eprintln!("skipping: no PDF rasteriser installed");
+        return;
+    }
+    let one_page_pdf = concat!(
+        "%PDF-1.4\n",
+        "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n",
+        "2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n",
+        "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R>>endobj\n",
+        "4 0 obj<</Length 27>>stream\n0 0 1 rg 10 10 100 100 re f\nendstream endobj\n",
+        "trailer<</Root 1 0 R/Size 5>>\n%%EOF\n",
+    );
+    let rewrite = |path: &Path, secs: u64| {
+        std::fs::write(path, one_page_pdf).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(secs))
+            .unwrap();
+        Editor::disk_stamp_of(path)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deck.pdf");
+    std::fs::write(&path, one_page_pdf).unwrap();
+    let mut tabs = EditorTabs::new();
+    tabs.open_pinned(&path).unwrap();
+    settle_pdf_jobs(&mut tabs);
+    let first = rewrite(&path, 2);
+    *crate::pdf::FAIL_RASTERIZE_ONCE_FOR_TEST.lock().unwrap() = Some((path.clone(), 1));
+    tabs.reload_externally_changed_tabs(&|_| false);
+    assert!(tabs.pdf_jobs.reloading());
+    let second = rewrite(&path, 4);
+    assert_ne!(first, second);
+    tabs.reload_externally_changed_tabs(&|_| false);
+    assert_eq!(
+        tabs.disk_stamp, first,
+        "the second rebuild waits: the reload rendering is still the first"
+    );
+    settle_pdf_jobs(&mut tabs);
+    assert!(
+        tabs.take_landed_reloads().is_empty(),
+        "a rebuild that failed after the file moved on is not said"
+    );
+    tabs.reload_externally_changed_tabs(&|_| false);
+    assert!(
+        tabs.pdf_jobs.reloading(),
+        "the sweep after it lands renders the newer file"
+    );
+    assert_eq!(tabs.disk_stamp, second);
+    settle_pdf_jobs(&mut tabs);
+    assert_eq!(tabs.take_landed_reloads().reloaded, vec![path.clone()]);
 }
 
 /// The transient arm of the rebuild race (#72): the reader is on page 2,
@@ -11540,7 +11717,8 @@ fn a_transient_page_render_failure_during_reload_keeps_the_readers_place() {
     std::fs::write(&path, two_page_pdf).unwrap();
     let mut tabs = EditorTabs::new();
     tabs.open_pinned(&path).unwrap();
-    assert!(tabs.change_pdf_page(1), "two pages, so page 2 renders");
+    tabs.change_pdf_page(1);
+    settle_pdf_jobs(&mut tabs);
     let good_bytes = tabs
         .iter_tabs()
         .next()
@@ -11554,10 +11732,13 @@ fn a_transient_page_render_failure_during_reload_keeps_the_readers_place() {
     bump_mtime(&path, 2);
     *crate::pdf::FAIL_RASTERIZE_ONCE_FOR_TEST.lock().unwrap() = Some((path.clone(), 2));
     let report = tabs.reload_externally_changed_tabs(&|_| false);
+    assert!(report.reloaded.is_empty());
+    settle_pdf_jobs(&mut tabs);
+    let landed = tabs.take_landed_reloads();
     assert!(
-        report.reloaded.is_empty(),
+        landed.reloaded.is_empty() && landed.failed == vec![path.clone()],
         "a reload that cannot restore the reader's page is a failed \
-             reload, not a successful one that lost their place"
+             reload, not a successful one that lost their place: {landed:?}"
     );
     assert_eq!(
         tabs.pdf_page(),
@@ -11579,8 +11760,9 @@ fn a_transient_page_render_failure_during_reload_keeps_the_readers_place() {
     // The failure was transient: the next sweep reloads and the reader
     // is still on their page.
     bump_mtime(&path, 4);
-    let report = tabs.reload_externally_changed_tabs(&|_| false);
-    assert_eq!(report.reloaded, vec![path.clone()]);
+    tabs.reload_externally_changed_tabs(&|_| false);
+    settle_pdf_jobs(&mut tabs);
+    assert_eq!(tabs.take_landed_reloads().reloaded, vec![path.clone()]);
     assert_eq!(
         tabs.pdf_page(),
         Some(2),
@@ -11916,6 +12098,24 @@ fn selection_text_single_line() {
     e.cursor_col = 11;
     e.extend_selection_to_cursor();
     assert_eq!(e.selection_text(), "world");
+}
+
+/// Several carets: the terminal run gets every selection, in buffer order
+/// even when the carets were added bottom-up, one per line.
+#[test]
+fn selections_text_joins_every_caret_in_buffer_order() {
+    let e = with_carets(
+        &["let a = run();", "let b = run();", "let c = run();"],
+        &[((2, 8), (2, 13)), ((0, 8), (0, 13)), ((1, 8), (1, 13))],
+    );
+    assert_eq!(e.selections_text(), "run()\nrun()\nrun()");
+    // A caret with no area adds nothing, so a stray caret cannot inject a
+    // blank line into a run.
+    let e = with_carets(&["aa", "bb"], &[((0, 0), (0, 1)), ((1, 1), (1, 1))]);
+    assert_eq!(e.selections_text(), "a");
+    // No selections at all: empty, so the caller falls back to the line.
+    let e = with_carets(&["aa"], &[((0, 1), (0, 1))]);
+    assert_eq!(e.selections_text(), "");
 }
 
 #[test]
@@ -12818,7 +13018,7 @@ fn croft_loch_tints_find_matches_amber_and_the_current_one_stronger() {
     use crate::widgets::surface;
     use ratatui::buffer::Buffer;
     let mut e = editor_with("alpha needle bravo needle zulu");
-    let t = surface::tones(e.theme).expect("the default theme is Croft Loch");
+    let t = crate::theme::tones(e.theme).expect("the default theme is Croft Loch");
     e.set_search_highlight(Some(String::from("needle")));
     e.active_search_match = Some((0, 19, 6));
     e.focused = true;
@@ -13507,7 +13707,7 @@ fn render_diff_in(
 #[test]
 fn croft_loch_diff_header_sits_on_chrome() {
     let theme = crate::theme::Theme::LOCH;
-    let t = crate::widgets::surface::tones(theme).unwrap();
+    let t = crate::theme::tones(theme).unwrap();
     let (buf, inner, (prev, next)) = render_diff_in(theme, None);
     for x in inner.x..inner.right() {
         assert_eq!(buf[(x, inner.y)].bg, t.chrome(), "({x}) header on chrome");
@@ -13543,7 +13743,7 @@ fn croft_loch_diff_header_sits_on_chrome() {
 #[test]
 fn croft_loch_diff_rows_are_soft_tints() {
     let theme = crate::theme::Theme::LOCH;
-    let t = crate::widgets::surface::tones(theme).unwrap();
+    let t = crate::theme::tones(theme).unwrap();
     let inks = diff_inks(theme);
     let tint = |c: Color, k: f32| {
         let Color::Rgb(r, g, b) = c else {
@@ -13613,7 +13813,7 @@ fn croft_loch_diff_tints_are_plain_at_a_glance() {
         other => panic!("an RGB colour, not {other:?}"),
     };
     let theme = crate::theme::Theme::LOCH;
-    let t = crate::widgets::surface::tones(theme).unwrap();
+    let t = crate::theme::tones(theme).unwrap();
     let inks = diff_inks(theme);
     for (side, row, change) in [
         ("removed", inks.removed_bg, inks.intraline_removed),
@@ -13673,7 +13873,7 @@ fn croft_loch_diff_lifts_code_that_would_not_read_on_a_tint() {
     let mut buf = ratatui::buffer::Buffer::empty(area);
     ratatui::widgets::Widget::render(&mut t.editors[idx], area, &mut buf);
     let ed = &t.editors[idx];
-    let tones = crate::widgets::surface::tones(ed.theme).unwrap();
+    let tones = crate::theme::tones(ed.theme).unwrap();
     let inner = ed.last_inner;
     let seam_x = inner.x + inner.width / 2;
     let r_text_x = seam_x + 1 + 2 + 2;
@@ -13745,7 +13945,7 @@ fn a_boxed_diff_keeps_its_bands_and_saturated_rows() {
 #[test]
 fn croft_loch_deleted_file_diff_is_calm() {
     let theme = crate::theme::Theme::LOCH;
-    let t = crate::widgets::surface::tones(theme).unwrap();
+    let t = crate::theme::tones(theme).unwrap();
     let inks = diff_inks(theme);
     let mut diff = crate::widgets::diff::DiffData::build_unified_deletion(
         std::path::PathBuf::from("gone.txt"),
@@ -13878,7 +14078,7 @@ fn editor_tabs_search_highlight_survives_close_then_open_via_preview() {
     t.open_pinned(f1.path()).unwrap();
     t.set_search_highlight(
         Some(String::from("needle")),
-        crate::widgets::search::SearchOpts::default(),
+        crate::search::SearchOpts::default(),
     );
     // Close the first (and only non-blank) tab — leaves the blank
     // initial tab.
@@ -13916,7 +14116,7 @@ fn editor_tabs_search_highlight_survives_open_pinned_after_close() {
     t.open_pinned(f2.path()).unwrap();
     t.set_search_highlight(
         Some(String::from("needle")),
-        crate::widgets::search::SearchOpts::default(),
+        crate::search::SearchOpts::default(),
     );
     // Close f1; both should still be highlighted, and now a fresh open
     // of a third file should inherit too.
@@ -13948,12 +14148,12 @@ fn editor_tabs_set_search_highlight_propagates_to_every_tab() {
     t.open_pinned(f2.path()).unwrap();
     t.set_search_highlight(
         Some(String::from("term")),
-        crate::widgets::search::SearchOpts::default(),
+        crate::search::SearchOpts::default(),
     );
     for ed in &t.editors {
         assert_eq!(ed.search_highlight.as_deref(), Some("term"));
     }
-    t.set_search_highlight(None, crate::widgets::search::SearchOpts::default());
+    t.set_search_highlight(None, crate::search::SearchOpts::default());
     for ed in &t.editors {
         assert!(ed.search_highlight.is_none());
     }
@@ -14219,6 +14419,7 @@ fn non_iterm2_canvases_paint_the_theme_background_not_reset() {
     let mut buf = ratatui::buffer::Buffer::empty(area);
     render_image_placeholder(
         e.image.as_ref().unwrap(),
+        false,
         None,
         area,
         &mut buf,
@@ -14286,6 +14487,7 @@ fn the_kitty_image_canvas_keeps_the_default_bg_so_the_deep_z_preview_shows() {
     let mut buf = ratatui::buffer::Buffer::empty(area);
     render_image_placeholder(
         &image,
+        false,
         None,
         area,
         &mut buf,
@@ -14738,7 +14940,7 @@ fn hovering_the_close_cross_paints_a_pill_on_that_cell() {
     );
     // Croft Loch inks the glyph on its neutral pill in the strong grey,
     // not bold white.
-    let t = crate::widgets::surface::tones(theme).expect("Loch is the default");
+    let t = crate::theme::tones(theme).expect("Loch is the default");
     assert_eq!(buf[(cx, area.y)].fg, t.strong());
     assert!(!buf[(cx, area.y)].modifier.contains(Modifier::BOLD));
     assert_eq!(
@@ -14991,7 +15193,7 @@ fn loch_tab_pair(focused: bool) -> (EditorTabs, Buffer) {
 #[test]
 fn a_loch_tab_leads_with_its_icon_and_marks_the_focused_active_tab() {
     let (t, buf) = loch_tab_pair(true);
-    let s = crate::widgets::surface::tones(crate::theme::Theme::default()).unwrap();
+    let s = crate::theme::tones(crate::theme::Theme::default()).unwrap();
     let (x0, w0) = t.tab_screen_x(0).unwrap();
     let (x1, _) = t.tab_screen_x(1).unwrap();
     assert_eq!(w0, 6 + 6, "pad, icon, gap, label, gap, close, pad");
@@ -15020,7 +15222,7 @@ fn a_loch_tab_leads_with_its_icon_and_marks_the_focused_active_tab() {
 /// group takes the underline but leaves the tab its strong ink.
 #[test]
 fn a_loch_tab_wears_the_accent_only_while_its_group_has_the_keyboard() {
-    let s = crate::widgets::surface::tones(crate::theme::Theme::default()).unwrap();
+    let s = crate::theme::tones(crate::theme::Theme::default()).unwrap();
     let (t, buf) = loch_tab_pair(false);
     let label = &buf[(t.tab_screen_x(1).unwrap().0 + 3, 0)];
     assert_eq!(label.fg, s.text());
@@ -15102,7 +15304,7 @@ fn a_loch_dirty_pinned_tab_keeps_its_dot_beside_the_pin() {
 #[test]
 fn a_loch_hover_is_a_neutral_lift() {
     let theme = crate::theme::Theme::default();
-    let s = crate::widgets::surface::tones(theme).unwrap();
+    let s = crate::theme::tones(theme).unwrap();
     assert_eq!(theme.tab_hover_bg(), s.hover_on(s.chrome));
     assert_ne!(theme.tab_close_pill_bg(), theme.tab_hover_bg());
     assert_ne!(theme.tab_close_pill_bg(), theme.tab_active_bg());
@@ -15126,7 +15328,7 @@ fn a_loch_hover_is_a_neutral_lift() {
 /// its label without joining the label's hit range.
 #[test]
 fn loch_breadcrumbs_lead_to_the_last_crumb_with_icons_outside_the_hit_range() {
-    let s = crate::widgets::surface::tones(crate::theme::Theme::default()).unwrap();
+    let s = crate::theme::tones(crate::theme::Theme::default()).unwrap();
     let mut tabs = EditorTabs::new();
     tabs.breadcrumbs = vec![
         Crumb {
@@ -15189,7 +15391,7 @@ fn loch_breadcrumbs_lead_to_the_last_crumb_with_icons_outside_the_hit_range() {
 #[test]
 fn a_loch_editor_always_draws_its_top_seam_and_lights_it_with_the_keyboard() {
     let theme = crate::theme::Theme::default();
-    let s = crate::widgets::surface::tones(theme).unwrap();
+    let s = crate::theme::tones(theme).unwrap();
     let area = Rect::new(0, 0, 30, 6);
     let top = |e: &mut Editor| {
         let mut buf = Buffer::empty(area);
@@ -15211,7 +15413,7 @@ fn a_loch_editor_always_draws_its_top_seam_and_lights_it_with_the_keyboard() {
 /// collapsed fold's chevron always shows, in the muted ink.
 #[test]
 fn loch_fold_chevrons_wait_for_the_caret_or_the_pointer() {
-    let s = crate::widgets::surface::tones(crate::theme::Theme::default()).unwrap();
+    let s = crate::theme::tones(crate::theme::Theme::default()).unwrap();
     let mut e = editor_with("fn a() {\n    x\n}\nfn b() {\n    y\n}");
     e.cursor_row = 1;
     let area = Rect::new(0, 0, 30, 10);
@@ -20095,6 +20297,90 @@ fn a_big_buffer_still_tints_the_literals_it_draws() {
 }
 
 #[test]
+fn scan_color_swatches_in_window_bounds_scan_and_handles_split_utf8_and_boundaries() {
+    // Multi-byte UTF-8 prefix before the window + a literal split across the
+    // visible slice edge + a far off-screen literal past 1 MB + an unclosed
+    // constructor that must not scan past the window end.
+    let prefix = "é".repeat(200); // 400 bytes, 200 chars
+    let visible = "x = Color::Rgb(0xff, 0x00, 0x00); Color::Rgb(";
+    let line = format!(
+        "{prefix}{visible}{} #00ff00",
+        "z".repeat(COLOR_SWATCH_SCAN_MAX_BYTES)
+    );
+    let prefix_bytes = prefix.len();
+    let prefix_chars = 200;
+    // Slice right through the middle of `Color::Rgb(0xff, 0x00, 0x00)`:
+    // first half ends inside the call, second half starts inside it.
+    let split = prefix_bytes + "x = Color::Rgb(".len();
+    let first_half = scan_color_swatches_in_window(&line, prefix_bytes, split, prefix_chars, false);
+    assert_eq!(first_half.len(), 1, "first half sees the split literal");
+    assert_eq!(first_half[0].0, prefix_chars + 4);
+    assert_eq!(
+        first_half[0].1,
+        prefix_chars + "x = Color::Rgb(0xff, 0x00, 0x00)".len()
+    );
+    assert_eq!(first_half[0].2, Color::Rgb(255, 0, 0));
+
+    let second_half = scan_color_swatches_in_window(
+        &line,
+        split,
+        prefix_bytes + visible.len(),
+        prefix_chars + "x = Color::Rgb(".len(),
+        false,
+    );
+    assert_eq!(
+        second_half, first_half,
+        "second half sees the exact same char span and ignores off-screen #00ff00"
+    );
+
+    // Empty visible slice returns nothing.
+    assert!(scan_color_swatches_in_window(&line, split, split, prefix_chars, false).is_empty());
+
+    // Negative check: window slicing keeps left-boundary rejection intact
+    // (`x::Rgb(...)` and `foo#aabbcc` right at the window start stay rejected).
+    let glued = format!("{}x::Rgb(1, 2, 3) foo#aabbcc", "a".repeat(200));
+    let glued_start = 200 + 3; // right at `Rgb(`
+    assert!(
+        scan_color_swatches_in_window(&glued, glued_start, glued.len(), glued_start, false)
+            .is_empty(),
+        "left-glued constructors and hex fragments must stay rejected across a window boundary"
+    );
+}
+
+#[test]
+fn a_big_wrapped_single_line_tints_split_swatch_on_both_rows() {
+    let mut e = editor_with("");
+    // One >1 MB line with a literal wider than the wrapped text column so it
+    // splits across row 0 and row 1.
+    let tail = "z".repeat(COLOR_SWATCH_SCAN_MAX_BYTES + 1024);
+    e.lines = vec![format!("Color::Rgb(0xff, 0, 0) {tail}")];
+    e.wrap_override = Some(true);
+    e.recompute_highlights();
+    assert!(e.color_swatches.is_empty(), "no whole-buffer table");
+    let buf = guide_buf(&mut e, 24, 8);
+    let text_x = e.last_inner.x + e.last_gutter_width + 1;
+    let y0 = e.last_inner.y;
+    let y1 = y0 + 1;
+    let tinted_on_row = |y: u16| {
+        (text_x..e.last_inner.x + e.last_inner.width)
+            .filter(|&x| buf[(x, y)].bg == Color::Rgb(255, 0, 0))
+            .count()
+    };
+    let r0 = tinted_on_row(y0);
+    let r1 = tinted_on_row(y1);
+    assert!(
+        r0 > 0 && r1 > 0,
+        "split swatch must tint on both wrapped rows (row0={r0}, row1={r1})"
+    );
+    assert_eq!(
+        r0 + r1,
+        "Color::Rgb(0xff, 0, 0)".len(),
+        "every character of the split literal is tinted exactly once"
+    );
+}
+
+#[test]
+
 fn render_colors_brackets_by_nesting_depth() {
     let mut e = editor_with("a(b[c{d}e]f)g");
     e.recompute_highlights();
@@ -23300,6 +23586,466 @@ fn a_viewer_forgets_the_new_file_it_replaced() {
         assert_eq!(e.views_filled(), [view]);
         assert!(!e.disk_expect_absent, "{view} must forget the new file");
     }
+}
+
+// ---- Align Cursors (Alt+A, Alt+F, Ctrl+Alt+A, Ctrl+Alt+L) ----
+
+/// One caret, as the `(anchor, head)` pair `with_carets` takes.
+type CaretPair = ((usize, usize), (usize, usize));
+
+/// An editor over `lines` with a selection at each `(anchor, head)` pair, the
+/// first of them the primary.
+fn with_carets(lines: &[&str], sels: &[CaretPair]) -> Editor {
+    let mut e = editor_with(&lines.join("\n"));
+    let all: Vec<EditorSelection> = sels
+        .iter()
+        .map(|&(anchor, head)| EditorSelection { anchor, head })
+        .collect();
+    e.set_selections(&all);
+    e
+}
+
+/// A caret sitting inside another caret's selection must not split the line
+/// twice. Alt-clicking between the letters of a selected word is one gesture
+/// that does exactly this: the interior caret gives way, so the selection is
+/// replaced by a single line break — exactly what Enter does with one
+/// selection — and a caret on another line still splits that line.
+#[test]
+fn a_caret_inside_a_selection_does_not_split_the_line_twice() {
+    let mut e = with_carets(
+        &["abcd", "xy"],
+        &[((0, 0), (0, 4)), ((0, 2), (0, 2)), ((1, 1), (1, 1))],
+    );
+    e.multi_newline();
+    assert_eq!(e.lines, ["", "", "x", "y"]);
+}
+
+/// Three selections over one another — starts at 3, 5 and 9, lengths 2, 4 and
+/// 1 — are one column, and every start comes out in column 9 with every
+/// selection four long.
+#[test]
+fn align_cursors_pads_every_selection_into_one_column() {
+    let mut e = with_carets(
+        &["abcdefghijklm", "abcdefghijklm", "abcdefghijklm"],
+        &[((0, 3), (0, 5)), ((1, 5), (1, 9)), ((2, 9), (2, 10))],
+    );
+    e.align_cursors();
+    assert_eq!(e.lines[0], "abc      de  fghijklm", "6 in front, 2 behind");
+    assert_eq!(e.lines[1], "abcde    fghijklm", "4 in front, none behind");
+    assert_eq!(e.lines[2], "abcdefghij   klm", "nothing in front, 3 behind");
+    for row in 0..3 {
+        let aligned: String = e.lines[row].chars().skip(9).take(4).collect();
+        assert_eq!(
+            aligned.trim_end(),
+            ["de", "fghi", "j"][row],
+            "selection {row} starts in column 9"
+        );
+        assert_eq!(aligned.chars().count(), 4, "and is as long as the longest");
+    }
+    // The carets end up at the end of their padded selections, crouched on
+    // the same column, with multi-cursor still on.
+    let heads: Vec<(usize, usize)> = e.caret_places();
+    assert_eq!(heads, [(0, 13), (1, 13), (2, 13)]);
+    assert_eq!(e.caret_selections().len(), 3);
+}
+
+#[test]
+fn align_cursors_pad_front_right_aligns_the_text() {
+    let mut e = with_carets(
+        &["abcdefghijklm", "abcdefghijklm", "abcdefghijklm"],
+        &[((0, 3), (0, 5)), ((1, 5), (1, 9)), ((2, 9), (2, 10))],
+    );
+    e.align_cursors_pad_front();
+    assert_eq!(e.lines[0], "abc        defghijklm");
+    assert_eq!(e.lines[1], "abcde    fghijklm");
+    assert_eq!(e.lines[2], "abcdefghi   jklm");
+    for (row, text) in ["de", "fghi", "j"].iter().enumerate() {
+        let line: Vec<char> = e.lines[row].chars().collect();
+        let end = 13;
+        let start = end - text.chars().count();
+        let selected: String = line[start..end].iter().collect();
+        assert_eq!(&selected, text, "the text ends in column 13 on row {row}");
+    }
+}
+
+#[test]
+fn align_cursors_using_tabs_snaps_to_tab_stops() {
+    let mut e = with_carets(
+        &["abcdefghijklm", "abcdefghijklm", "abcdefghijklm"],
+        &[((0, 3), (0, 5)), ((1, 5), (1, 9)), ((2, 9), (2, 10))],
+    );
+    e.align_cursors_using_tabs(4);
+    // Starts at 3, 5 and 9 all move to the 12 stop (a tab cannot stand still,
+    // so the right-most start goes up to the next stop and the others follow
+    // it), then end padding takes each selection to 16, a selection already
+    // four wide included — it needs none.
+    assert_eq!(e.lines[0], "abc\t\t\tde\tfghijklm");
+    assert_eq!(e.lines[1], "abcde\t\tfghijklm");
+    assert_eq!(e.lines[2], "abcdefghi\tj\tklm");
+    for (row, prefix, tabs) in [(0, "abc", 3), (1, "abcde", 2), (2, "abcdefghi", 1)] {
+        assert!(
+            e.lines[row].starts_with(&format!("{prefix}{}", "\t".repeat(tabs))),
+            "row {row} snaps its start onto a stop: {:?}",
+            e.lines[row]
+        );
+    }
+}
+
+/// A tab already in the line moves the selection on screen, so columns are
+/// counted in cells, not characters: the two `foo`s below start at cells 4
+/// and 5 and only one space is needed.
+#[test]
+fn align_cursors_measures_existing_tabs_in_columns() {
+    let mut e = with_carets(&["\tfoo", "\t foo"], &[((0, 1), (0, 4)), ((1, 2), (1, 5))]);
+    e.align_cursors();
+    assert_eq!(e.lines[0], "\t foo", "one column of padding, not two");
+    assert_eq!(e.lines[1], "\t foo");
+    for row in 0..2 {
+        let line: Vec<char> = e.lines[row].chars().collect();
+        assert_eq!(line[2..5].iter().collect::<String>(), "foo");
+    }
+}
+
+/// Wide glyphs take the cells the renderer gives them, so a `界` before a
+/// selection moves it one cell further than its code-point count suggests.
+/// These two `foo`s already start in the same column, so nothing is padded —
+/// counting code points would push the first line a cell out of line.
+#[test]
+fn align_cursors_measures_wide_glyphs_in_cells() {
+    let mut e = with_carets(
+        &["界  foo", "ab  foo"],
+        &[((0, 3), (0, 6)), ((1, 4), (1, 7))],
+    );
+    e.align_cursors();
+    assert_eq!(
+        e.lines,
+        ["界  foo", "ab  foo"],
+        "same column already, nothing to pad"
+    );
+    let cell = |row: usize, col: usize| {
+        let prefix: String = e.lines[row].chars().take(col).collect();
+        unicode_width::UnicodeWidthStr::width(prefix.as_str())
+    };
+    let places = e.caret_places();
+    assert_eq!(
+        cell(places[0].0, places[0].1),
+        cell(places[1].0, places[1].1),
+        "both selections end in one screen column"
+    );
+}
+
+/// Align Line Last Cursors inserts at column 0, as the extension does. On a
+/// tab-indented line the tab then jumps to the same stop and swallows the
+/// space, so the line does not move — the extension's own known limitation
+/// (yo1dog/vscode-cursor-align#14), kept here rather than quietly diverging.
+#[test]
+fn align_line_last_cursors_inserts_at_column_zero_as_the_extension_does() {
+    let mut e = with_carets(&["\tx", "\txy"], &[((0, 2), (0, 2)), ((1, 3), (1, 3))]);
+    e.align_line_last_cursors();
+    assert_eq!(e.lines[0], " \tx", "the space lands before the tab");
+    assert_eq!(e.lines[1], "\txy");
+}
+
+/// The extension's signature case: two selections on one line are two columns,
+/// and each column is padded on its own — the first column's width feeds the
+/// second's start, so the second one lines up too.
+#[test]
+fn align_cursors_treats_two_selections_on_a_line_as_two_columns() {
+    let mut e = with_carets(
+        &["aaa  bbb", "aa  bb"],
+        &[
+            ((0, 0), (0, 3)),
+            ((0, 5), (0, 8)),
+            ((1, 0), (1, 2)),
+            ((1, 4), (1, 6)),
+        ],
+    );
+    e.align_cursors();
+    assert_eq!(e.lines[0], "aaa  bbb", "already the widest in both columns");
+    assert_eq!(
+        e.lines[1], "aa   bb ",
+        "one column of padding in each column"
+    );
+}
+
+/// Two groups on one row: the second is aligned against where its selections
+/// stand after the first group's padding, not against the original columns.
+#[test]
+fn align_cursors_counts_a_later_groups_earlier_padding() {
+    let mut e = with_carets(
+        &["a----b", "abc--d"],
+        &[
+            ((0, 0), (0, 1)),
+            ((0, 5), (0, 6)),
+            ((1, 0), (1, 3)),
+            ((1, 5), (1, 6)),
+        ],
+    );
+    e.align_cursors();
+    assert_eq!(e.lines[0], "a  ----b");
+    assert_eq!(e.lines[1], "abc--  d");
+}
+
+/// A caret at the end of a selection shares its address with the next
+/// column front padding. It stays in front of that padding, as an end caret
+/// should, instead of being carried along past it on one row only.
+#[test]
+fn align_cursors_keeps_an_end_caret_before_the_next_columns_padding() {
+    let mut e = with_carets(
+        &["ab", "x---y"],
+        &[
+            ((0, 0), (0, 1)),
+            ((0, 1), (0, 2)),
+            ((1, 0), (1, 1)),
+            ((1, 4), (1, 5)),
+        ],
+    );
+    e.align_cursors();
+    assert_eq!(e.lines[0], "a   b", "three cells of front padding");
+    assert_eq!(e.lines[1], "x---y", "nothing to pad");
+    assert_eq!(
+        e.caret_places(),
+        [(0, 1), (0, 5), (1, 1), (1, 5)],
+        "both end carets of the first column stay in column 1"
+    );
+}
+
+/// A bare caret has no selection end of its own, so front padding inserted
+/// exactly at it is its own and has to carry it into the column instead of
+/// being left behind.
+#[test]
+fn align_cursors_carries_a_bare_caret_into_the_column() {
+    let mut e = with_carets(&["ab", "abcd"], &[((0, 1), (0, 1)), ((1, 4), (1, 4))]);
+    e.align_cursors();
+    assert_eq!(e.lines[0], "a   b", "three cells of front padding");
+    assert_eq!(
+        e.caret_places(),
+        [(0, 4), (1, 4)],
+        "both bare carets end up in column 4"
+    );
+}
+
+/// Tabs cannot stop short of a stop, so the end they are padded to is the
+/// next stop at or after the longest selection: both selections end in the
+/// same cell instead of one running past the other.
+#[test]
+fn align_cursors_using_tabs_ends_every_selection_on_the_same_stop() {
+    let mut e = with_carets(&["abcdef", "abcdef"], &[((0, 1), (0, 3)), ((1, 2), (1, 3))]);
+    e.align_cursors_using_tabs(4);
+    assert_eq!(e.lines[0], "a\tbc\tdef");
+    assert_eq!(e.lines[1], "ab\tc\tdef");
+    for (row, want) in [(0usize, 8usize), (1, 8)] {
+        let mut cell = 0;
+        for c in e.lines[row].chars() {
+            if cell >= want {
+                break;
+            }
+            cell += if c == '\t' { 4 - cell % 4 } else { 1 };
+        }
+        assert!(cell >= want, "row {row} reaches cell {want}");
+    }
+}
+
+#[test]
+fn align_cursors_using_tabs_follows_the_buffers_own_tab_width() {
+    // The same carets on an 8-wide grid reach the next stop instead: 3, 5 and
+    // 9 all land on 16, and the end padding on 24.
+    let mut e = with_carets(
+        &["abcdefghijklm", "abcdefghijklm", "abcdefghijklm"],
+        &[((0, 3), (0, 5)), ((1, 5), (1, 9)), ((2, 9), (2, 10))],
+    );
+    e.align_cursors_using_tabs(8);
+    // Starts 3, 5 and 9 all move to the 16 stop; every end then reaches the
+    // 24 stop, the one at or after the longest selection, so the ends line up
+    // on a stop too.
+    assert_eq!(e.lines[0], "abc\t\tde\tfghijklm");
+    assert_eq!(e.lines[1], "abcde\t\tfghi\tjklm");
+    assert_eq!(e.lines[2], "abcdefghi\tj\tklm");
+}
+
+#[test]
+fn align_line_last_cursors_lines_up_the_line_ends() {
+    let mut e = with_carets(
+        &["abcdefg", "abcdefghi", "abc"],
+        &[((0, 3), (0, 5)), ((1, 0), (1, 9)), ((2, 0), (2, 2))],
+    );
+    e.align_line_last_cursors();
+    assert_eq!(e.lines[0], "    abcdefg", "5 out of 9: 4 spaces in front");
+    assert_eq!(e.lines[1], "abcdefghi", "already the right-most");
+    // The end that lines up is the selection's, not the line's: row 2's
+    // selection stops at column 2, so it moves 7 columns, not 6.
+    assert_eq!(e.lines[2], "       abc", "2 out of 9: 7 spaces in front");
+}
+
+#[test]
+fn align_cursors_leaves_already_aligned_selections_alone() {
+    let lines = ["ab   cd", "ef   gh"];
+    let mut e = with_carets(&lines, &[((0, 5), (0, 7)), ((1, 5), (1, 7))]);
+    let steps = e.undo_history_size().0;
+    e.align_cursors();
+    assert_eq!(e.lines, lines);
+    assert_eq!(
+        e.undo_history_size().0,
+        steps,
+        "nothing to pad, no undo step"
+    );
+}
+
+#[test]
+fn every_align_command_is_a_noop_with_fewer_than_two_carets() {
+    let mut e = editor_with("abcdef\nghijkl");
+    e.selection = Some(EditorSelection {
+        anchor: (0, 2),
+        head: (0, 4),
+    });
+    e.cursor_row = 0;
+    e.cursor_col = 4;
+    let steps = e.undo_history_size().0;
+    e.align_cursors();
+    e.align_cursors_pad_front();
+    e.align_cursors_using_tabs(4);
+    e.align_line_last_cursors();
+    assert_eq!(e.lines, ["abcdef", "ghijkl"]);
+    assert_eq!(
+        e.undo_history_size().0,
+        steps,
+        "no command adds an undo step"
+    );
+    assert!(e.carets.is_empty());
+}
+
+#[test]
+fn each_align_command_is_one_undo_step() {
+    let lines = ["abcdefghijklm", "abcdefghijklm", "abcdefghijklm"];
+    for command in 0..4 {
+        let mut e = with_carets(
+            &lines,
+            &[((0, 3), (0, 5)), ((1, 5), (1, 9)), ((2, 9), (2, 10))],
+        );
+        let steps = e.undo_history_size().0;
+        let applied = match command {
+            0 => e.align_cursors(),
+            1 => e.align_cursors_pad_front(),
+            2 => e.align_cursors_using_tabs(4),
+            _ => e.align_line_last_cursors(),
+        };
+        assert!(applied, "command {command} had something to align");
+        assert_eq!(
+            e.undo_history_size().0,
+            steps + 1,
+            "command {command} is one step"
+        );
+        assert!(e.undo());
+        assert_eq!(e.lines, lines, "command {command} undoes in one press");
+    }
+}
+
+/// Grouping follows the columns on screen, not the char indices: once a tab
+/// has pushed a line right, `xx` at cells 4..6 and `yy` at 5..6 are one
+/// column even though their char starts are 1 and 5. Measured in chars they
+/// look like two groups, and the command would pad neither.
+#[test]
+fn align_cursors_groups_selections_by_display_cells() {
+    let mut e = with_carets(&["\txx!", "abcdey?"], &[((0, 1), (0, 3)), ((1, 5), (1, 6))]);
+    e.align_cursors();
+    assert_eq!(
+        e.lines[0], "\t xx!",
+        "one space past the tab, to reach cell 5"
+    );
+    assert_eq!(e.lines[1], "abcdey ?", "none in front, one behind");
+    // Both carets end in one cell on screen, the tab in front counted.
+    let places = e.caret_places();
+    let cell = |&(row, col): &(usize, usize)| {
+        e.lines[row]
+            .chars()
+            .take(col)
+            .fold(0, |c, ch| c + if ch == '\t' { 4 - c % 4 } else { 1 })
+    };
+    assert_eq!(
+        cell(&places[0]),
+        cell(&places[1]),
+        "both selections end in one column"
+    );
+}
+
+#[test]
+fn widening_the_pane_recomputes_the_caret_scroll_allowance() {
+    let mut e = editor_with(&"a".repeat(100));
+    render_at(&mut e, 30, 6);
+    e.goto_visual_col(101);
+    render_at(&mut e, 30, 6);
+    let narrow_w = (e.last_inner.width - e.last_gutter_width - 2) as usize;
+    assert_eq!(
+        e.scroll_col,
+        100 - narrow_w + 1,
+        "narrow pane keeps one extra column for the end-of-line caret"
+    );
+
+    // Widen past the line length: the whole line and caret fit, so scroll_col
+    // must clamp back to 0 instead of keeping the stale narrow offset.
+    render_at(&mut e, 140, 6);
+    assert_eq!(
+        e.scroll_col, 0,
+        "widening the pane must drop the stale caret scroll offset"
+    );
+
+    // Negative check: widening partially recomputes the allowance for the new width.
+    render_at(&mut e, 30, 6);
+    e.goto_visual_col(101);
+    render_at(&mut e, 30, 6);
+    render_at(&mut e, 70, 6);
+    let mid_w = (e.last_inner.width - e.last_gutter_width - 2) as usize;
+    assert_eq!(
+        e.scroll_col,
+        100 - mid_w + 1,
+        "partial widen recomputes the end-of-line caret allowance for the new width"
+    );
+}
+
+#[test]
+fn wrapped_page_down_and_up_carry_the_column_while_wheel_scroll_clears_it() {
+    let long = "abcdefghijklmnopqrstuvwxyz";
+    // Viewport height 4 text rows (height 6 with borders), width 40 so each
+    // line is one wrapped segment and Page Down steps 4 rows at a time.
+    let mut e = editor_with(&format!(
+        "{long}\na\na\n{long}\nab\na\na\na\n{long}\na\na\na\n"
+    ));
+    e.wrap_override = Some(true);
+    render_at(&mut e, 40, 6);
+    assert_eq!(e.page_size(), 4);
+    e.cursor_col = 15;
+
+    e.page_down_one_screen();
+    assert_eq!((e.cursor_row, e.cursor_col), (4, 2));
+    e.page_down_one_screen();
+    assert_eq!(
+        (e.cursor_row, e.cursor_col),
+        (8, 15),
+        "wrapped Page Down must keep the carried column across a short line"
+    );
+    e.page_up_one_screen();
+    assert_eq!((e.cursor_row, e.cursor_col), (7, 1));
+    e.page_up_one_screen();
+    assert_eq!(
+        (e.cursor_row, e.cursor_col),
+        (3, 15),
+        "wrapped Page Up must keep the carried column across a short line"
+    );
+
+    // Negative check: wheel scrolling drops the carried column.
+    let mut e2 = editor_with(&format!("{long}\na\n{long}\na\na\na\n"));
+    e2.wrap_override = Some(true);
+    render_at(&mut e2, 40, 6);
+    e2.cursor_col = 15;
+    e2.move_down();
+    assert_eq!((e2.cursor_row, e2.cursor_col), (1, 1));
+    e2.scroll_down(1);
+    e2.move_down();
+    assert_eq!(
+        (e2.cursor_row, e2.cursor_col),
+        (2, 1),
+        "wheel scroll must clear the carried column"
+    );
 }
 
 /// Wheeling through a box taller than the window moves the view one row per

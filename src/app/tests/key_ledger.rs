@@ -631,9 +631,9 @@ fn explorer(tree: &crate::widgets::file_tree::FileTree, root: &Path) -> String {
 /// is while it is focused, the text selected in the query or another field,
 /// the replace and file fields while shown, the options on, and the hits
 /// with the one selected.
-fn search_view(s: &crate::widgets::search::SearchPanel) -> String {
+fn search_view(s: &crate::widgets::search::SearchPanel, focused: bool) -> String {
     let mut out = format!("{:?}", s.query);
-    if s.focused {
+    if focused {
         out.push_str(&format!(" @{:?}:{}", s.field, s.caret()));
     }
     // A selection is what the next copy or typed key acts on.
@@ -666,9 +666,9 @@ fn search_view(s: &crate::widgets::search::SearchPanel) -> String {
 
 /// The Source Control view: the commit message and its caret, what has
 /// focus, the selected changes and every change listed.
-fn scm_view(sc: &crate::widgets::source_control::SourceControlPanel) -> String {
+fn scm_view(sc: &crate::widgets::source_control::SourceControlPanel, focused: bool) -> String {
     let mut out = format!("{:?}@{}", sc.message, sc.message_cursor);
-    if sc.focused {
+    if focused {
         out.push_str(" +focus");
     }
     match sc.keys {
@@ -737,8 +737,14 @@ fn fingerprint(app: &App, root: &Path) -> Seen {
     // Read from the disk and git once: they are the same for both passes.
     let read = [
         explorer(&app.tree, root),
-        search_view(&app.search),
-        scm_view(&app.source_control),
+        search_view(
+            &app.search,
+            app.focus == Pane::Tree && app.sidebar_view == SidebarView::Search,
+        ),
+        scm_view(
+            &app.source_control,
+            app.focus == Pane::Tree && app.sidebar_view == SidebarView::SourceControl,
+        ),
         git_state(root),
         files_digest(root),
     ];
@@ -876,10 +882,10 @@ fn fields(app: &App, root: &Path, read: &[String; 5], hide_ids: bool) -> Fields 
         vec![
             ("quit", on(app.quit)),
             ("drop_to_local", on(app.drop_to_local)),
-            ("minimap", on(app.minimap_visible)),
-            ("minimap_left", on(app.minimap_side == MinimapSide::Left)),
+            ("minimap", on(app.minimap.visible)),
+            ("minimap_left", on(app.minimap.side == MinimapSide::Left)),
             ("wrap", on(ed.wrap_enabled())),
-            ("zen", on(app.zen_mode)),
+            ("zen", on(app.zen_mode())),
             ("aux", on(app.secondary_side_bar_visible)),
             ("activity_bar", on(app.activity_bar_visible)),
             ("status_bar", on(app.status_bar_visible)),
@@ -993,10 +999,10 @@ fn fields(app: &App, root: &Path, read: &[String; 5], hide_ids: bool) -> Fields 
                     .as_ref()
                     .map(|(refs, i)| format!("{i}/{}", refs.len())),
             ),
-            ("hover", on(app.hover_popup.is_some())),
+            ("hover", on(app.hover.popup.is_some())),
             (
                 "completion",
-                app.completion_popup.as_ref().map(|c| {
+                app.completion.popup.as_ref().map(|c| {
                     let row = c.items.get(c.selected).map_or("", |r| &r.label);
                     format!("{} > {}", quote(&c.prefix), quote(row))
                 }),
@@ -1004,10 +1010,22 @@ fn fields(app: &App, root: &Path, read: &[String; 5], hide_ids: bool) -> Fields 
             ("signature", on(app.signature_help_popup.is_some())),
             ("comment", on(ed.comment_focus.is_some())),
             ("leader", on(app.cmd_k_leader.is_some())),
-            ("recording_shortcut", on(app.recording_shortcut.is_some())),
-            ("confirm_shortcut", on(app.confirming_shortcut.is_some())),
-            ("scrubber", on(app.scrubber.is_some())),
-            ("scrub_view", on(app.scrub_view.is_some())),
+            (
+                "recording_shortcut",
+                on(matches!(
+                    app.shortcut_capture,
+                    Some(ShortcutCapture::Recording { .. })
+                )),
+            ),
+            (
+                "confirm_shortcut",
+                on(matches!(
+                    app.shortcut_capture,
+                    Some(ShortcutCapture::Confirming { .. })
+                )),
+            ),
+            ("scrubber", on(app.scrub.scrubber.is_some())),
+            ("scrub_view", on(app.scrub.view.is_some())),
             ("tour", on(app.tour.is_some())),
             ("unsaved", on(app.pending_unsaved.is_some())),
             ("lossy_save", on(app.pending_lossy_save.is_some())),
@@ -1192,9 +1210,18 @@ fn a_keys_effects_name_the_text_selected_in_the_search_view() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "main.rs", "fn main() {}\n");
     app.search.query = String::from("total");
-    assert!(!search_view(&app.search).contains("sel="));
+    assert!(
+        !search_view(
+            &app.search,
+            app.focus == Pane::Tree && app.sidebar_view == SidebarView::Search
+        )
+        .contains("sel=")
+    );
     app.search.select_all_query();
-    let view = search_view(&app.search);
+    let view = search_view(
+        &app.search,
+        app.focus == Pane::Tree && app.sidebar_view == SidebarView::Search,
+    );
     assert!(view.contains(" sel=0-5"), "what a copy takes: {view}");
 }
 
@@ -1458,7 +1485,7 @@ fn build(ctx: &Context) -> Built {
     let cache = crate::session_state::CacheDirForThisTestThread::set(&tmp.path().join("cache"));
     let mut app = App::new(root.clone()).unwrap();
     super::golden::without_user_files(&mut app, &tmp.path().join("config"));
-    app.lsp = None;
+    app.lsp.manager = None;
     app.is_remote = false;
     app.selected_debug_config = Some(String::from("Ledger"));
     let quiet = PtyTerminal::new_running(
@@ -2197,6 +2224,7 @@ const A_KEY_IN_THE_DIFF_VIEW: &str =
 /// cannot press where it does its work, by id, with why. One that becomes
 /// proven fails the test until it is taken off, so the list only shrinks.
 const UNPROVEN: &[(&str, &str)] = &[
+    ("navigator_ignore_comment", "Cmd/Ctrl+F4 is read by the editor and review key paths; app::tests::review presses it"),
     ("merge_accept_current", OPENS_THE_MERGE_PICKER),
     ("merge_accept_incoming", OPENS_THE_MERGE_PICKER),
     ("merge_accept_both", OPENS_THE_MERGE_PICKER),

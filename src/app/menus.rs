@@ -127,6 +127,9 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         // Convert Indentation to Spaces / Tabs carry.
         MenuAction::ConvertIndentation(true) => Some("⌥⇧⌘S"),
         MenuAction::ConvertIndentation(false) => Some("⌥⇧⌘T"),
+        // A user-menu row runs a command whose own chord is looked up
+        // through `menu_action_command`, not named here.
+        MenuAction::RunCommand(_) => None,
         // Each row below runs on the value it was picked with (a viewer, a
         // breadcrumb entry, a resolved location, a theme, a code lens, a
         // shell profile, a commit, an Explorer view, a minimap edge, or a
@@ -191,6 +194,7 @@ pub(super) fn menu_action_command(
         MenuAction::MoveIntoNewWindow(_) => Cmd::MoveEditorToNewWindow,
         MenuAction::CopyIntoNewWindow(_) => Cmd::CopyEditorToNewWindow,
         MenuAction::RevealInExplorer(_) => Cmd::RevealActiveFileInExplorer,
+        MenuAction::RunCommand(cmd) => *cmd,
         _ => return None,
     })
 }
@@ -689,7 +693,7 @@ impl App {
         let grad = self.popup_gradient();
         // The top-level panel; the open submenu's parent row stays highlighted.
         let top = menu.scroll_for(clipped.height.saturating_sub(2) as usize);
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         if let Some(t) = tones {
             // The keyboard is in the submenu while one is open, so its
             // parent row keeps an unfocused band without the accent bar.
@@ -756,7 +760,7 @@ impl App {
         selected: usize,
         top: usize,
         focused: bool,
-        t: crate::widgets::surface::Tones,
+        t: crate::theme::Tones,
     ) {
         use crate::widgets::surface;
         let rect = rect.intersection(frame.area());

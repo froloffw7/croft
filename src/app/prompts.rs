@@ -70,7 +70,7 @@ impl App {
         // A `surfaces` theme: the title in the strong ink on the card (no
         // chip), the caret and the prompt mark in the accent (the field has
         // the keyboard), the value in body text and the hint muted.
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         let cursor_fg = match tones {
             Some(t) => t.accent(),
             None if grad => rgb_color(GRAD_TL),
@@ -275,7 +275,7 @@ impl App {
 
     pub(super) fn close_list_picker(&mut self) {
         // A server question closed without a pick is answered "no action".
-        self.lsp_question = None;
+        self.lsp.question = None;
         if self.list_picker.take().is_some() {
             self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
@@ -786,7 +786,7 @@ impl App {
                 // gone or gone busy while the user typed) keeps the box open
                 // with the draft intact for a retry, like a failed comment
                 // reply keeps its draft.
-                let Some(host) = &self.pair_host else {
+                let Some(host) = &self.pair.host else {
                     self.status = String::from("Navigator is not active");
                     return;
                 };
@@ -799,7 +799,7 @@ impl App {
                         Ok(()) => {
                             self.close_input_prompt();
                             self.status = format!("Asked {name} about {file}:{}", range.0 + 1);
-                            self.pair_turn_origin = None;
+                            self.pair.turn_origin = None;
                         }
                         Err(e) => self.status = format!("Ask Navigator failed: {e}"),
                     }
@@ -823,8 +823,8 @@ impl App {
                         self.close_input_prompt();
                         self.status = format!("Asked {name} about {file}:{}", range.0 + 1);
                         // Anchor the turn's prose commentary where it was asked.
-                        self.pair_turn_origin = Some((file, range.0));
-                        self.pair_ask_text = Some(value.trim().to_string());
+                        self.pair.turn_origin = Some((file, range.0));
+                        self.pair.ask_text = Some(value.trim().to_string());
                     }
                     Err(e) => self.status = format!("Ask Navigator failed: {e}"),
                 }
@@ -843,7 +843,7 @@ impl App {
         };
         let purpose = picker.purpose;
         let selected = picker.selected;
-        let question = self.lsp_question.take();
+        let question = self.lsp.question.take();
         self.close_list_picker();
         let index = row.id.parse::<usize>().unwrap_or(0);
         match purpose {
@@ -1036,7 +1036,7 @@ impl App {
                 }
             }
             ListPurpose::DebugConfigType => {
-                self.debug_config_draft = Some(crate::dap::configs::ConfigDraft::new(
+                self.debug.config_draft = Some(crate::dap::configs::ConfigDraft::new(
                     &row.id,
                     crate::dap::configs::RequestKind::Launch,
                 ));
@@ -1069,7 +1069,7 @@ impl App {
                 }
             }
             ListPurpose::DebugConfigRequest => {
-                if let Some(draft) = self.debug_config_draft.as_mut() {
+                if let Some(draft) = self.debug.config_draft.as_mut() {
                     draft.request = if row.id == "attach" {
                         crate::dap::configs::RequestKind::Attach
                     } else {
@@ -1089,7 +1089,7 @@ impl App {
                     let found = idx
                         .parse::<usize>()
                         .ok()
-                        .and_then(|i| self.debug_compounds.get(i));
+                        .and_then(|i| self.debug.compounds.get(i));
                     if let Some(compound) = found.cloned() {
                         self.selected_debug_config = None;
                         self.selected_debug_compound = Some(compound.name.clone());
@@ -1107,7 +1107,7 @@ impl App {
                     .id
                     .parse::<usize>()
                     .ok()
-                    .and_then(|i| self.debug_configs.get(i))
+                    .and_then(|i| self.debug.configs.get(i))
                     .cloned()
                 {
                     self.selected_debug_config = Some(cfg.name.clone());
@@ -1137,7 +1137,7 @@ impl App {
             }
             ListPurpose::ReviewVerdict => {
                 use crate::review_threads::ReviewEvent;
-                self.review_verdict = Some(match row.id.as_str() {
+                self.review.verdict = Some(match row.id.as_str() {
                     "APPROVE" => ReviewEvent::Approve,
                     "REQUEST_CHANGES" => ReviewEvent::RequestChanges,
                     _ => ReviewEvent::Comment,
@@ -1197,7 +1197,10 @@ impl App {
                     .strip_prefix("kb:")
                     .and_then(crate::widgets::command_palette::Command::from_id)
                 {
-                    self.recording_shortcut = Some((cmd, std::time::Instant::now()));
+                    self.shortcut_capture = Some(ShortcutCapture::Recording {
+                        cmd,
+                        since: std::time::Instant::now(),
+                    });
                     self.status = format!(
                         "Press the new shortcut for \u{201c}{}\u{201d} (a function key or a chord with Cmd/Ctrl/Alt; Esc cancels)",
                         cmd.title()
@@ -1262,6 +1265,7 @@ impl App {
                     "toggle:render_whitespace" => self.toggle_render_whitespace(),
                     "toggle:line_numbers" => self.cycle_line_numbers(),
                     "toggle:vim_mode" => self.toggle_vim_mode(),
+                    "toggle:multi_cursor_persist" => self.toggle_multi_cursor_persist(),
                     "toggle:inline_values" => self.toggle_inline_values(),
                     "toggle:inlay_hints" => self.toggle_inlay_hints(),
                     "toggle:copy_on_select" => self.toggle_copy_on_select(),
@@ -1695,7 +1699,7 @@ impl App {
                 // The prompt captured buffer coordinates; the server wants
                 // UTF-16, so convert here rather than casting the char column.
                 let (line, character) = self.editor.pos_to_utf16(row, col);
-                let Some(lsp) = self.lsp.as_mut() else {
+                let Some(lsp) = self.lsp.manager.as_mut() else {
                     if let Some(p) = self.prompt.as_mut() {
                         p.error = Some("No language server for this file".to_string());
                     }

@@ -146,7 +146,12 @@ impl App {
             text.chars().for_each(|c| dialog.push_input_char(c));
             return true;
         }
-        if self.shortcuts_modal.is_some() {
+        if let Some(modal) = self.shortcuts_modal.as_mut() {
+            if modal.editing {
+                let mut f = modal.filter.clone();
+                f.push_str(&text);
+                modal.set_filter(f);
+            }
             return true;
         }
         if self.input_prompt.is_none()
@@ -261,7 +266,7 @@ impl App {
             self.status = String::from("vim mode on");
         } else {
             self.editor
-                .set_search_highlight(None, crate::widgets::search::SearchOpts::default());
+                .set_search_highlight(None, crate::search::SearchOpts::default());
             self.status = String::from("vim mode off");
         }
         // Saved as the mode the next launch starts in (#1286). Under test
@@ -290,8 +295,30 @@ impl App {
             self.end_vim_undo_groups();
             if !on {
                 self.editor
-                    .set_search_highlight(None, crate::widgets::search::SearchOpts::default());
+                    .set_search_highlight(None, crate::search::SearchOpts::default());
             }
+        }
+    }
+
+    /// Flip `multi_cursor_persist`: whether every caret survives ordinary
+    /// movement and Enter instead of collapsing to one. Saved as the mode
+    /// the next launch starts in, like Vim mode; under test it only writes a
+    /// config dir the test chose.
+    pub(super) fn toggle_multi_cursor_persist(&mut self) {
+        self.multi_cursor_persist = !self.multi_cursor_persist;
+        self.status = format!(
+            "Multi-Cursor Persistence: {}",
+            if self.multi_cursor_persist {
+                "on"
+            } else {
+                "off"
+            }
+        );
+        if !cfg!(test) || self.config_dir != crate::paths::config_dir() {
+            self.report_unsaved_setting(crate::prefs::save_multi_cursor_persist_in(
+                &self.config_dir,
+                self.multi_cursor_persist,
+            ));
         }
     }
 
@@ -584,6 +611,22 @@ impl App {
             }
             return;
         }
+        // Cursor Align (Alt+A / Alt+F / Ctrl+Alt+A / Ctrl+Alt+L) pads
+        // every caret's selection into one column. It needs a real text
+        // buffer, so a diff, sheet or image tab swallows the chord untouched,
+        // as the comment and wrap chords above do.
+        if let Some(cmd) = align_command_for(key) {
+            if self.editor_is_text() {
+                self.run_command(cmd);
+            }
+            return;
+        }
+        // Alt+X: Send Selection/Line to Terminal — send the selection, or the
+        // caret's line, to the terminal pane and run it.
+        if is_run_selected_text_key(key) {
+            self.run_selected_text_in_terminal();
+            return;
+        }
         // Alt+O: C/C++: Switch Header/Source (#1360), as VS Code's clangd
         // extension binds it. Other files keep the chord.
         if is_switch_header_source_key(key)
@@ -832,11 +875,44 @@ impl App {
             self.editor.column_select(rows, cols);
             return;
         }
+        // Add Cursor Above / Below (Cmd+Opt+Up / Down, Ctrl+Alt+Up / Down):
+        // ahead of the multi-cursor collapse below so repeating the chord adds
+        // another caret instead of collapsing the existing extra carets first.
+        if self.editor.has_multi_cursor()
+            && !key.modifiers.contains(KeyModifiers::SHIFT)
+            && key.modifiers.contains(KeyModifiers::ALT)
+            && (key.modifiers.contains(KeyModifiers::SUPER)
+                || key.modifiers.contains(KeyModifiers::CONTROL))
+            && matches!(key.code, KeyCode::Up | KeyCode::Down)
+        {
+            match key.code {
+                KeyCode::Up => self.editor.add_cursor_above(),
+                KeyCode::Down => self.editor.add_cursor_below(),
+                _ => unreachable!(),
+            }
+            return;
+        }
         // While multi-cursor mode is live, printable typing / backspace /
         // delete fan out to every caret and Esc collapses back to one cursor.
         // Any other key collapses the carets and falls through to normal
         // single-cursor handling (e.g. an arrow moves just the primary).
+        // With `multi_cursor_persist` on, movement and Enter act on every
+        // caret instead; Esc and a mouse click still collapse.
         if self.editor.has_multi_cursor() {
+            // Vim Normal and Visual modes own their keys (Enter included), so
+            // the preference never reaches into them.
+            if self.multi_cursor_persist
+                && !(self.vim.enabled && self.vim.mode() != crate::vim::VimMode::Insert)
+            {
+                if let Some((motion, extend)) = multi_caret_motion(key) {
+                    self.editor.multi_move(motion, extend);
+                    return;
+                }
+                if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                    self.editor.multi_newline();
+                    return;
+                }
+            }
             match key.code {
                 KeyCode::Esc => {
                     self.editor.collapse_carets();
@@ -1318,14 +1394,27 @@ impl App {
         }
     }
 
+    /// Close any open vim undo group while keeping the active editor's carried
+    /// vertical column when no group was open (for vertical Vim motions).
+    fn end_vim_undo_groups_keeping_goal(&mut self) {
+        self.editor.end_undo_group_keeping_goal();
+        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
+            group.end_open_undo_groups();
+        }
+    }
+
     /// Apply one resolved vim intent to the editor. The vim state machine has
     /// already advanced its own mode; this only mutates the buffer/cursor.
     pub(super) fn apply_vim_action(&mut self, action: crate::vim::VimAction) {
-        use crate::vim::{Op, Target, VimAction};
+        use crate::vim::{Motion, Op, Target, VimAction};
         // A change runs from the command that enters Insert to the next vim
         // command, the `Esc` that leaves it: the operator's delete, the line
         // `o` opens and the typed text undo as one step, as in Vim (#934).
-        self.end_vim_undo_groups();
+        if matches!(action, VimAction::Move(Motion::Up | Motion::Down, _)) {
+            self.end_vim_undo_groups_keeping_goal();
+        } else {
+            self.end_vim_undo_groups();
+        }
         if matches!(
             action,
             VimAction::Insert(_)
@@ -1970,10 +2059,8 @@ impl App {
     }
 
     pub(super) fn vim_search(&mut self, dir: crate::vim::SearchDir, term: &str) {
-        self.editor.set_search_highlight(
-            Some(term.to_string()),
-            crate::widgets::search::SearchOpts::default(),
-        );
+        self.editor
+            .set_search_highlight(Some(term.to_string()), crate::search::SearchOpts::default());
         match self.vim_find_match(dir, term) {
             Some((row, col)) => {
                 self.editor.cursor_row = row;
@@ -2375,6 +2462,7 @@ impl App {
     /// replaying, and only when the editor had focus before and after and
     /// the text went into it (#1464). Before, the replay silently left the pasted text out.
     pub(super) fn handle_paste(&mut self, s: &str) {
+        let _turn = crate::proc::UiTurn::enter();
         if self.screencast.is_on() {
             self.screencast.pasted(std::time::Instant::now());
         }
@@ -3200,4 +3288,47 @@ pub(super) fn is_plain_letter(key: KeyEvent, letter: char) -> bool {
     !(key.modifiers.contains(KeyModifiers::CONTROL)
         || key.modifiers.contains(KeyModifiers::SUPER)
         || key.modifiers.contains(KeyModifiers::ALT))
+}
+
+/// The multi-caret motion `key` asks for when `multi_cursor_persist` is on,
+/// and whether Shift extends the selection: arrows, PageUp/PageDown,
+/// Alt/Ctrl+Left/Right word-wise (Alt is the word modifier on macOS and Linux,
+/// as in the single-caret path), Home and End. Chords that mean something else
+/// on the way in — Alt+Up/Down moves a line, Cmd+Alt adds a caret,
+/// Shift+Alt+Left/Right grows a selection, Cmd+Home/End jumps to the file's
+/// ends — are left to their own handlers, so the preference only ever takes
+/// plain movement.
+fn multi_caret_motion(key: KeyEvent) -> Option<(crate::widgets::editor::CaretMotion, bool)> {
+    use crate::widgets::editor::CaretMotion;
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if key.modifiers.contains(KeyModifiers::SUPER) {
+        return None;
+    }
+    match key.code {
+        KeyCode::Up if !ctrl && !alt => Some((CaretMotion::Up, shift)),
+        KeyCode::Down if !ctrl && !alt => Some((CaretMotion::Down, shift)),
+        KeyCode::PageUp if !ctrl && !alt => Some((CaretMotion::PageUp, shift)),
+        KeyCode::PageDown if !ctrl && !alt => Some((CaretMotion::PageDown, shift)),
+        KeyCode::Left if !(alt && shift) => Some((
+            if alt || ctrl {
+                CaretMotion::WordLeft
+            } else {
+                CaretMotion::Left
+            },
+            shift,
+        )),
+        KeyCode::Right if !(alt && shift) => Some((
+            if alt || ctrl {
+                CaretMotion::WordRight
+            } else {
+                CaretMotion::Right
+            },
+            shift,
+        )),
+        KeyCode::Home if !ctrl && !alt => Some((CaretMotion::Home, shift)),
+        KeyCode::End if !ctrl && !alt => Some((CaretMotion::End, shift)),
+        _ => None,
+    }
 }

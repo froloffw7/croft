@@ -437,6 +437,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
+                keys: "Cmd/Ctrl+K Shift+K",
+                description: "Toggle multi-cursor persistence (keep every caret through arrows and Enter)",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Cmd/Ctrl+D",
                 description: "Add Selection to Next Find Match (multi-cursor on repeats)",
                 handler: "is_select_next_occurrence_key",
@@ -460,6 +465,36 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 keys: "Shift+Alt+A",
                 description: "Toggle block comment around the selection",
                 handler: "is_toggle_block_comment_key",
+            },
+            ShortcutEntry {
+                keys: "Alt+a",
+                description: "Align Cursors: pad every caret's selection into one column",
+                handler: "is_align_cursors_key",
+            },
+            ShortcutEntry {
+                keys: "Alt+f",
+                description: "Align Cursors (Pad Front): right-align every caret's selection",
+                handler: "is_align_cursors_pad_front_key",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+Alt+a",
+                description: "Align Cursors Using Tabs: align every caret's selection with tabs",
+                handler: "is_align_cursors_using_tabs_key",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+Alt+u",
+                description: "Align Cursors Using Indentation Settings: align with spaces or tabs per the file's indent",
+                handler: "is_align_cursors_using_auto_key",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+Alt+l",
+                description: "Align Line Last Cursors: line up the end of every affected line",
+                handler: "is_align_line_last_cursors_key",
+            },
+            ShortcutEntry {
+                keys: "Alt+x",
+                description: "Run the selection, or the caret's line, in the terminal pane",
+                handler: "is_run_selected_text_key",
             },
             ShortcutEntry {
                 keys: "Alt+Z",
@@ -1513,7 +1548,7 @@ impl ShortcutsModal {
         // strong over a faint rule (the accent is for focus, not headings),
         // the keys in body ink and what they do muted, so the eye scans
         // down the keys column.
-        let (title, rule, keys, what) = match crate::widgets::surface::tones(theme) {
+        let (title, rule, keys, what) = match crate::theme::tones(theme) {
             Some(t) => (
                 Style::default().fg(t.strong()).add_modifier(Modifier::BOLD),
                 Style::default().fg(t.faint()),
@@ -1629,9 +1664,19 @@ impl ShortcutsModal {
     pub fn spoken_row(&self) -> Option<String> {
         let top = usize::from(self.scroll);
         let mut line = 0usize;
-        for (i, group) in SHORTCUT_GROUPS.iter().enumerate() {
-            line += usize::from(i > 0) + 2;
-            for entry in group.entries {
+        let mut shown = 0usize;
+        for group in SHORTCUT_GROUPS.iter() {
+            let mut entries = group
+                .entries
+                .iter()
+                .filter(|e| self.entry_matches(group, e))
+                .peekable();
+            if entries.peek().is_none() {
+                continue;
+            }
+            line += usize::from(shown > 0) + 2;
+            shown += 1;
+            for entry in entries {
                 if line >= top {
                     return Some(format!(
                         "{}: {}, {}",
@@ -1780,7 +1825,8 @@ pub fn render_shortcuts_modal(
     // Black theme: gradient border over the solid one, then re-stamp the title.
     if theme.framed_overlays() {
         crate::widgets::surface::paint_overlay_frame(buf, rect, theme);
-        buf.set_span(rect.x + 1, rect.y, &title, title.width() as u16);
+        let max_w = (title.width() as u16).min(rect.width.saturating_sub(2));
+        buf.set_span(rect.x + 1, rect.y, &title, max_w);
     }
 
     // Wrapped here, not by the paragraph, so a long description stays in its
@@ -2087,5 +2133,47 @@ mod filter_tests {
         assert!(flat(&m, 100).contains("No shortcuts match"));
         m.set_filter(String::new());
         assert_eq!(m.match_count(), all);
+    }
+
+    #[test]
+    fn spoken_row_respects_active_filter() {
+        let mut m = ShortcutsModal::default();
+        m.set_filter("TERMINAL".into());
+        let spoken = m.spoken_row().expect("a matching terminal shortcut exists");
+        assert!(
+            spoken.to_lowercase().contains("terminal"),
+            "spoken_row must read a filtered match, got {spoken:?}"
+        );
+        m.set_filter("terminal zzzzqqq".into());
+        assert_eq!(
+            m.spoken_row(),
+            None,
+            "spoken_row returns None when no shortcuts match"
+        );
+    }
+
+    #[test]
+    fn long_filter_title_clamps_inside_framed_overlay_border() {
+        let mut m = ShortcutsModal {
+            editing: true,
+            ..Default::default()
+        };
+        m.set_filter("x".repeat(120));
+        let area = Rect::new(0, 0, 50, 16);
+        let mut buf = Buffer::empty(area);
+        render_shortcuts_modal(&mut m, area, &mut buf, crate::theme::Theme::BLACK);
+        let r = m.last_rect;
+        assert_ne!(
+            buf[(r.x + r.width - 1, r.y)].symbol(),
+            "x",
+            "title must not overwrite the right corner border"
+        );
+        if r.x + r.width < area.width {
+            assert_eq!(
+                buf[(r.x + r.width, r.y)].symbol(),
+                " ",
+                "title must not spill outside the modal rect"
+            );
+        }
     }
 }

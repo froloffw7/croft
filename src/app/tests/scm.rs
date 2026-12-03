@@ -136,6 +136,58 @@ fn clicking_an_scm_entry_below_a_stale_tree_last_area_still_selects_and_opens() 
     );
 }
 
+/// #2860: Source Control's change list draws a scrollbar once its rows
+/// outgrow the panel, and the bar answers the mouse as every other one
+/// does: a press on the track jumps the list there, and dragging the thumb
+/// keeps it under the pointer.
+#[test]
+fn pressing_and_dragging_the_change_list_scrollbar_scrolls_the_list() {
+    use crate::git::{ChangeEntry, ChangeKind};
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.show_tree = true;
+    app.set_sidebar_view(SidebarView::SourceControl);
+    // After set_sidebar_view, whose refresh reads the (empty) live status.
+    app.source_control.status.in_repo = true;
+    app.source_control.status.branch = Some("main".into());
+    app.source_control.entries = (0..80)
+        .map(|i| ChangeEntry {
+            path: format!("file{i:02}.py"),
+            kind: ChangeKind::Untracked,
+            ..Default::default()
+        })
+        .collect();
+    let backend = ratatui::backend::TestBackend::new(80, 30);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let bar = app.source_control.last_scrollbar;
+    assert!(
+        bar.width > 0 && bar.height > 2,
+        "80 changes in a 30-row window must draw a scrollbar"
+    );
+    assert_eq!(app.source_control.scroll, 0, "the list starts at the top");
+
+    // A press near the track's foot jumps the list toward its end.
+    let foot = bar.y + bar.height - 1;
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), bar.x, foot));
+    term.draw(|f| app.render(f)).unwrap();
+    let jumped = app.source_control.scroll;
+    assert!(
+        jumped > 20,
+        "a press on the scrollbar's foot must jump the list down, but it scrolled {jumped} rows"
+    );
+
+    // Dragging the thumb back to the top follows the pointer up.
+    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), bar.x, bar.y));
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(
+        app.source_control.scroll, 0,
+        "dragging the thumb to the track's top must bring the first rows back"
+    );
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), bar.x, bar.y));
+}
+
 #[test]
 fn click_on_a_deleted_source_control_entry_opens_unified_diff_with_head_lines_all_removed() {
     // A file that's tracked in HEAD but missing from the working
@@ -179,7 +231,7 @@ fn click_on_a_deleted_source_control_entry_opens_unified_diff_with_head_lines_al
     assert!(
         diff.rows
             .iter()
-            .all(|r| matches!(r, crate::widgets::diff::DiffRow::Removed { .. })),
+            .all(|r| matches!(r, crate::diff::DiffRow::Removed { .. })),
         "every visible row must be Removed so the whole pane paints red"
     );
 }
@@ -705,8 +757,7 @@ fn mouse_wheel_over_the_commits_graph_scrolls_it() {
             age_secs: 0,
         })
         .collect();
-    app.commit_graph
-        .set_rows(crate::widgets::commit_graph::layout_graph(commits));
+    app.commit_graph.set_rows(crate::git::layout_graph(commits));
 
     let backend = ratatui::backend::TestBackend::new(100, 40);
     let mut term = ratatui::Terminal::new(backend).unwrap();
@@ -817,7 +868,7 @@ fn a_commit_graph_fetch_whose_thread_crashed_lets_the_next_one_run() {
             || -> (
                 std::path::PathBuf,
                 Option<String>,
-                Vec<crate::widgets::commit_graph::GraphRow>,
+                Vec<crate::git::GraphRow>,
             ) { panic!("the fetch crashed (on purpose, in a test)") },
         )
         .unwrap(),
@@ -860,8 +911,7 @@ fn commits_graph_scrollbar_thumb_drag_follows_the_pointer() {
             age_secs: 0,
         })
         .collect();
-    app.commit_graph
-        .set_rows(crate::widgets::commit_graph::layout_graph(commits));
+    app.commit_graph.set_rows(crate::git::layout_graph(commits));
 
     let backend = ratatui::backend::TestBackend::new(100, 40);
     let mut term = ratatui::Terminal::new(backend).unwrap();
@@ -1104,6 +1154,127 @@ fn change_workspace_root_into_a_git_subdir_flips_source_control_into_repo_state(
         app.source_control.status,
     );
     assert_eq!(app.source_control.status.branch.as_deref(), Some("main"));
+}
+
+/// #2901: the line under the commit box describes the repository the
+/// panel shows, so a workspace switch empties it: kept, it showed the last
+/// push or commit of the repository left behind.
+#[test]
+fn a_workspace_switch_empties_the_line_under_the_commit_box() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let mut app = App::new(a).unwrap();
+    app.finish_push(Err(String::from("rejected")));
+    assert_eq!(
+        app.source_control.commit_feedback.as_deref(),
+        Some("push failed: rejected")
+    );
+    assert!(app.source_control.commit_feedback_is_error);
+
+    app.change_workspace_root(b);
+    assert_eq!(app.source_control.commit_feedback, None);
+    assert!(!app.source_control.commit_feedback_is_error);
+}
+
+/// #2901: a push started in the workspace left behind still says how it
+/// went in the status bar when it lands after the switch, but not under
+/// the new workspace's commit box.
+#[test]
+fn a_push_that_lands_after_a_workspace_switch_leaves_the_commit_box_line_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let mut app = App::new(a).unwrap();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    app.spawn_git_net("push", move || {
+        let _ = wait.recv();
+        Box::new(|app: &mut App| app.finish_push(Ok(String::new())))
+    });
+    assert!(app.git_net_job.is_some(), "the push is in flight");
+
+    app.change_workspace_root(b);
+    go.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.drain_git_net() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the push never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.status, "Pushed");
+    assert_eq!(app.source_control.commit_feedback, None);
+    assert!(!app.source_control.commit_feedback_is_error);
+}
+
+/// #2901 negative: a push that lands in the workspace it started in says
+/// how it went under the commit box, as before.
+#[test]
+fn a_push_that_lands_where_it_started_reports_under_the_commit_box() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.spawn_git_net("push", || {
+        Box::new(|app: &mut App| app.finish_push(Ok(String::new())))
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.drain_git_net() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the push never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.status, "Pushed");
+    assert_eq!(
+        app.source_control.commit_feedback.as_deref(),
+        Some("pushed")
+    );
+}
+
+/// #2901 review: in a workspace of two folders, showing the other folder's
+/// repository empties the line under the commit box, which describes the
+/// repository shown: kept, the first repository's push result sat under
+/// the second's commit box.
+#[test]
+fn showing_another_repository_empties_the_line_under_the_commit_box() {
+    let (_tmp, mut app, _a, b) = scm_with_two_repositories();
+    app.finish_push(Err(String::from("rejected")));
+    assert_eq!(
+        app.source_control.commit_feedback.as_deref(),
+        Some("push failed: rejected")
+    );
+    app.pin_scm_repository(b);
+    assert_eq!(app.source_control.commit_feedback, None);
+    assert!(!app.source_control.commit_feedback_is_error);
+}
+
+/// #2901 review: a push started for one folder's repository that lands
+/// after Source Control moved to the other folder's says how it went in the
+/// status bar, but not under the other repository's commit box.
+#[test]
+fn a_push_that_lands_after_source_control_shows_another_repository_leaves_its_line_alone() {
+    let (_tmp, mut app, _a, b) = scm_with_two_repositories();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    app.spawn_git_net("push", move || {
+        let _ = wait.recv();
+        Box::new(|app: &mut App| app.finish_push(Ok(String::new())))
+    });
+    app.pin_scm_repository(b);
+    go.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.drain_git_net() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the push never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.status, "Pushed");
+    assert_eq!(app.source_control.commit_feedback, None);
+    assert!(!app.source_control.commit_feedback_is_error);
 }
 
 #[test]
@@ -1785,7 +1956,7 @@ fn a_rebase_names_the_branch_being_rebased() {
         panel.set_status(st, Vec::new());
         let area = ratatui::layout::Rect::new(0, 0, 60, 12);
         let mut buf = ratatui::buffer::Buffer::empty(area);
-        ratatui::widgets::Widget::render(&mut panel, area, &mut buf);
+        panel.draw(&crate::widgets::view_cx::ViewCx::default(), area, &mut buf);
         let panel_text: String = (0..area.height)
             .flat_map(|y| (0..area.width).map(move |x| (x, y)))
             .map(|xy| buf[xy].symbol())
@@ -3348,11 +3519,11 @@ fn tab_steps_through_source_control_message_list_and_commits() {
     // One stop has the keys at a time: the message box shows no caret
     // while COMMITS has them.
     draw(&mut app, 120, 40);
-    assert_eq!(app.source_control.cursor_screen_pos(), None);
+    assert_eq!(app.source_control.cursor_screen_pos(true), None);
     press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert_eq!(at(&app), "message");
     draw(&mut app, 120, 40);
-    assert!(app.source_control.cursor_screen_pos().is_some());
+    assert!(app.source_control.cursor_screen_pos(true).is_some());
     press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
     assert_eq!(at(&app), "commits");
     press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
@@ -4299,7 +4470,7 @@ fn focused_source_control_input_drives_a_visible_caret_at_the_message_cursor() {
     );
     let (cx, cy) = app
         .source_control
-        .cursor_screen_pos()
+        .cursor_screen_pos(true)
         .expect("focused SC panel must expose a caret cell");
     let r = app.source_control.last_input_area;
     assert!(
@@ -4558,8 +4729,8 @@ fn a_stale_commit_graph_scrollbar_rect_cannot_deaden_the_splitter() {
         modifiers: KeyModifiers::NONE,
     });
     assert_eq!(
-        app.splitter_drag,
-        Some(SplitterDrag::Sidebar),
+        app.gesture,
+        Some(Gesture::Splitter(SplitterDrag::Sidebar)),
         "a stale graph scrollbar rect must not deaden the seam outside Source Control"
     );
     app.handle_mouse(crossterm::event::MouseEvent {
@@ -4577,7 +4748,7 @@ fn a_stale_commit_graph_scrollbar_rect_cannot_deaden_the_splitter() {
         modifiers: KeyModifiers::NONE,
     });
     assert!(
-        app.splitter_drag.is_none(),
+        !matches!(app.gesture, Some(Gesture::Splitter(_))),
         "the live graph scrollbar keeps its exemption from the grab zone"
     );
 }
@@ -5005,10 +5176,10 @@ fn hovering_the_inline_blame_shows_its_commits_whole_message() {
         "the commit's card",
         || {
             app.drain_blame_hover();
-            app.hover_popup.is_some()
+            app.hover.popup.is_some()
         },
     );
-    let card = app.hover_popup.as_ref().unwrap().lines.join("\n");
+    let card = app.hover.popup.as_ref().unwrap().lines.join("\n");
     assert!(card.starts_with("Bo Chen <bo@example.com>\n"), "{card}");
     assert!(
         card.contains("Raise b to 20\n\nThe old limit overflowed."),
@@ -5016,11 +5187,11 @@ fn hovering_the_inline_blame_shows_its_commits_whole_message() {
     );
     app.handle_mouse(mouse(MouseEventKind::Moved, col + 3, row));
     assert!(
-        app.hover_popup.is_some(),
+        app.hover.popup.is_some(),
         "the card stays along the annotation"
     );
     app.handle_mouse(mouse(MouseEventKind::Moved, col, row - 1));
-    assert!(app.hover_popup.is_none(), "and goes off it");
+    assert!(app.hover.popup.is_none(), "and goes off it");
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
     crate::test_budget::await_spawned(
         std::time::Duration::from_millis(500),
@@ -5066,18 +5237,18 @@ fn a_blame_card_for_a_commit_no_longer_under_the_pointer_is_dropped() {
     );
     crate::test_budget::await_spawned(std::time::Duration::from_millis(500), "f.py's card", || {
         app.drain_blame_hover();
-        app.blame_hover.is_none() || app.hover_popup.is_some()
+        app.blame_hover.is_none() || app.hover.popup.is_some()
     });
     assert!(
-        app.hover_popup.is_none(),
+        app.hover.popup.is_none(),
         "f.py's card shows over g.py's blame"
     );
     app.hover_at_cell(col, row);
     crate::test_budget::await_spawned(std::time::Duration::from_millis(500), "g.py's card", || {
         app.drain_blame_hover();
-        app.hover_popup.is_some()
+        app.hover.popup.is_some()
     });
-    let card = app.hover_popup.as_ref().unwrap().lines.join("\n");
+    let card = app.hover.popup.as_ref().unwrap().lines.join("\n");
     assert!(card.starts_with("Ann Lee <ann@example.com>\n"), "{card}");
 }
 
@@ -5113,9 +5284,7 @@ fn commit_graph_app(p: &std::path::Path) -> App {
     app.show_tree = true;
     app.source_control.status.in_repo = true;
     app.commit_graph
-        .set_rows(crate::widgets::commit_graph::layout_graph(
-            crate::git::commit_graph(p, 100),
-        ));
+        .set_rows(crate::git::layout_graph(crate::git::commit_graph(p, 100)));
     draw(&mut app, 110, 44);
     app
 }
@@ -5938,7 +6107,7 @@ fn the_scrubber_consumes_its_own_keys_and_no_others() {
         author: String::from("t"),
         age_secs: 0,
     };
-    app.scrubber = Some(crate::scrubber::Scrubber::new(vec![
+    app.scrub.scrubber = Some(crate::scrubber::Scrubber::new(vec![
         fake("aaaaaaa1", "newest"),
         fake("bbbbbbb2", "older"),
     ]));
@@ -5946,7 +6115,7 @@ fn the_scrubber_consumes_its_own_keys_and_no_others() {
     // Left steps back and lands on HEAD, not past it.
     assert!(app.handle_scrubber_key(KeyCode::Left));
     assert_eq!(
-        app.scrubber.as_ref().unwrap().position(),
+        app.scrub.scrubber.as_ref().unwrap().position(),
         crate::scrubber::Position::At(0)
     );
     assert!(app.status.contains("aaaaaaa"), "status: {}", app.status);
@@ -5960,7 +6129,7 @@ fn the_scrubber_consumes_its_own_keys_and_no_others() {
     assert!(app.handle_scrubber_key(KeyCode::Left));
     assert!(app.handle_scrubber_key(KeyCode::Home));
     assert_eq!(
-        app.scrubber.as_ref().unwrap().position(),
+        app.scrub.scrubber.as_ref().unwrap().position(),
         crate::scrubber::Position::Working
     );
 
@@ -5970,12 +6139,15 @@ fn the_scrubber_consumes_its_own_keys_and_no_others() {
         !app.handle_scrubber_key(KeyCode::Char('x')),
         "an unrelated key must pass through"
     );
-    assert!(app.scrubber.is_some(), "and must not close the scrubber");
+    assert!(
+        app.scrub.scrubber.is_some(),
+        "and must not close the scrubber"
+    );
 
     // Esc closes, and the live buffer is simply what is there — the
     // scrubber never replaced it, so closing cannot lose unsaved work.
     assert!(app.handle_scrubber_key(KeyCode::Esc));
-    assert!(app.scrubber.is_none());
+    assert!(app.scrub.scrubber.is_none());
     // With no scrubber open, its keys are not consumed either.
     assert!(!app.handle_scrubber_key(KeyCode::Left));
 }
@@ -6312,7 +6484,7 @@ fn the_sequence_editor_command_quotes_the_binary_path() {
 /// replace the plain stand-in (#371); the builder runs on its own thread.
 fn settle_scrub_view(app: &mut App) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !matches!(app.scrub_view_key, Some((_, true))) {
+    while !matches!(app.scrub.view_key, Some((_, true))) {
         assert!(
             std::time::Instant::now() < deadline,
             "the scrubber's view was never built"
@@ -6336,18 +6508,18 @@ fn stepping_back_to_a_finished_scrub_view_reuses_it() {
     settle_scrub_view(&mut app);
     assert!(app.handle_scrubber_key(KeyCode::Right), "back to HEAD");
     assert!(
-        matches!(app.scrub_view_key, Some((_, true))),
+        matches!(app.scrub.view_key, Some((_, true))),
         "HEAD's finished view was kept"
     );
     assert_eq!(
-        app.scrub_view.as_ref().unwrap().lines,
+        app.scrub.view.as_ref().unwrap().lines,
         vec!["v1", "v2", "v3"]
     );
     // Home drops the view; Esc drops the kept ones with the builder.
     assert!(app.handle_scrubber_key(KeyCode::Home));
-    assert!(app.scrub_view.is_none() && app.scrub_view_key.is_none());
+    assert!(app.scrub.view.is_none() && app.scrub.view_key.is_none());
     assert!(app.handle_scrubber_key(KeyCode::Esc));
-    assert!(app.scrub_views.is_empty() && app.scrub_builder.is_none());
+    assert!(app.scrub.views.is_empty() && app.scrub.builder.is_none());
 }
 
 #[test]
@@ -6360,7 +6532,7 @@ fn scrubbing_shows_the_file_at_each_commit_and_its_changes() {
     app.scrub_history();
     assert!(app.handle_scrubber_key(KeyCode::Left), "to HEAD");
     settle_scrub_view(&mut app);
-    let view = app.scrub_view.as_mut().expect("a historical view at HEAD");
+    let view = app.scrub.view.as_mut().expect("a historical view at HEAD");
     assert_eq!(view.lines, vec!["v1", "v2", "v3"]);
     assert_eq!(
         view.git_mark_at(2),
@@ -6369,7 +6541,7 @@ fn scrubbing_shows_the_file_at_each_commit_and_its_changes() {
     assert_eq!(view.git_mark_at(1), None, "unchanged in that commit");
     assert!(app.handle_scrubber_key(KeyCode::Left), "one older");
     settle_scrub_view(&mut app);
-    let view = app.scrub_view.as_mut().unwrap();
+    let view = app.scrub.view.as_mut().unwrap();
     assert_eq!(view.lines, vec!["v1", "v2"]);
     assert_eq!(
         view.git_mark_at(1),
@@ -6377,7 +6549,7 @@ fn scrubbing_shows_the_file_at_each_commit_and_its_changes() {
     );
     assert!(app.handle_scrubber_key(KeyCode::Left), "the root commit");
     settle_scrub_view(&mut app);
-    let view = app.scrub_view.as_mut().unwrap();
+    let view = app.scrub.view.as_mut().unwrap();
     assert_eq!(view.lines, vec!["v1"]);
     assert_eq!(
         view.git_mark_at(0),
@@ -6444,7 +6616,7 @@ fn scrubbing_follows_a_renamed_file_back_past_the_rename() {
     fn step(app: &mut App) -> &mut crate::widgets::editor::Editor {
         assert!(app.handle_scrubber_key(KeyCode::Left));
         settle_scrub_view(app);
-        app.scrub_view.as_mut().unwrap()
+        app.scrub.view.as_mut().unwrap()
     }
     assert_eq!(step(&mut app).lines, lines_of(texts[2]), "v3");
     assert_eq!(step(&mut app).lines, lines_of(texts[1]), "unrelated");
@@ -6479,7 +6651,7 @@ fn the_scrub_bar_names_the_file_as_it_was_called_before_a_rename() {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
         term.draw(|f| app.render(f)).unwrap();
         let buf = term.backend().buffer();
-        let y = app.scrub_slider.y;
+        let y = app.scrub.slider.y;
         (0..buf.area.width)
             .map(|x| buf[(x, y)].symbol().to_string())
             .collect::<String>()
@@ -6506,7 +6678,7 @@ fn a_file_added_later_still_did_not_exist_before_it() {
         assert!(app.handle_scrubber_key(KeyCode::Left));
     }
     settle_scrub_view(&mut app);
-    let view = app.scrub_view.as_ref().unwrap();
+    let view = app.scrub.view.as_ref().unwrap();
     assert_eq!(view.lines.len(), 1, "{:?}", view.lines);
     assert!(
         view.lines[0].starts_with("(notes.txt did not exist at "),
@@ -6533,7 +6705,7 @@ fn leaving_the_scrubber_restores_the_live_buffer_with_its_unsaved_edits() {
     assert_eq!(app.editor.lines, live, "the live buffer took no keystroke");
     assert!(app.status.contains("history"), "{}", app.status);
     app.handle_scrubber_key(KeyCode::Esc);
-    assert!(app.scrub_view.is_none(), "the historical view is gone");
+    assert!(app.scrub.view.is_none(), "the historical view is gone");
     assert_eq!(app.editor.lines, live);
     assert!(app.editor.dirty, "dirty state untouched");
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
@@ -6632,6 +6804,7 @@ fn the_scrubber_opens_a_commits_version_here_or_diffs_it_to_the_working_tree() {
     assert!(app.handle_scrubber_key(KeyCode::Left), "to HEAD");
     assert!(app.handle_scrubber_key(KeyCode::Left), "to v2");
     let short = app
+        .scrub
         .scrubber
         .as_ref()
         .unwrap()
@@ -6641,7 +6814,7 @@ fn the_scrubber_opens_a_commits_version_here_or_diffs_it_to_the_working_tree() {
         .clone();
 
     assert!(app.handle_scrubber_key(KeyCode::Enter));
-    assert!(app.scrubber.is_none() && app.scrub_view.is_none());
+    assert!(app.scrub.scrubber.is_none() && app.scrub.view.is_none());
     assert_eq!(
         app.editor.path.as_deref(),
         Some(Path::new(&format!("a.txt @ {short}")))
@@ -6656,7 +6829,7 @@ fn the_scrubber_opens_a_commits_version_here_or_diffs_it_to_the_working_tree() {
     assert!(app.handle_scrubber_key(KeyCode::Left));
     assert!(app.handle_scrubber_key(KeyCode::Left));
     app.run_command(crate::widgets::command_palette::Command::ScrubDiffToWorkingTree);
-    assert!(app.scrubber.is_none());
+    assert!(app.scrub.scrubber.is_none());
     let diff = app.editor.diff.as_ref().expect("a diff tab");
     assert_eq!(diff.left_lines, vec!["v1", "v2"]);
     assert_eq!(
@@ -6681,13 +6854,13 @@ fn switching_files_while_scrubbing_shows_the_new_files_history() {
     app.scrub_history();
     assert!(app.handle_scrubber_key(KeyCode::Left), "to HEAD");
     assert_eq!(
-        app.scrub_view.as_ref().unwrap().lines,
+        app.scrub.view.as_ref().unwrap().lines,
         vec!["v1", "v2", "v3"]
     );
     app.editor.open(&repo.path().join("new.txt")).unwrap();
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let view = app.scrub_view.as_ref().expect("still scrubbing");
+    let view = app.scrub.view.as_ref().expect("still scrubbing");
     assert!(
         view.lines[0].contains("new.txt did not exist"),
         "{:?}",
@@ -6706,7 +6879,7 @@ fn the_scrubber_slider_seeks_on_click_and_drag() {
     app.scrub_history();
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let track = app.scrub_slider;
+    let track = app.scrub.slider;
     assert!(track.width > 10, "the slider lays out: {track:?}");
     let row: String = (0..120)
         .map(|x| term.backend().buffer()[(x, track.y)].symbol().to_string())
@@ -6726,7 +6899,7 @@ fn the_scrubber_slider_seeks_on_click_and_drag() {
         track.x,
     );
     assert_eq!(
-        app.scrub_view.as_ref().unwrap().lines,
+        app.scrub.view.as_ref().unwrap().lines,
         vec!["v1"],
         "the oldest commit"
     );
@@ -6742,14 +6915,14 @@ fn the_scrubber_slider_seeks_on_click_and_drag() {
         crossterm::event::MouseEventKind::Drag(MouseButton::Left),
         track.x + track.width + 5,
     );
-    assert!(app.scrub_view.is_none(), "back at the working tree");
+    assert!(app.scrub.view.is_none(), "back at the working tree");
     mouse(
         &mut app,
         crossterm::event::MouseEventKind::Up(MouseButton::Left),
         0,
     );
-    assert!(!app.scrub_dragging);
-    assert!(app.scrubber.is_some(), "the scrubber stays open");
+    assert_ne!(app.gesture, Some(Gesture::Scrub));
+    assert!(app.scrub.scrubber.is_some(), "the scrubber stays open");
 }
 
 /// #371's criterion, measured: after a warm-up pass, holding an arrow key
@@ -6777,7 +6950,7 @@ fn scrubbing_the_biggest_file_stays_under_a_frame_per_step() {
     let mut app = App::new(root.clone()).unwrap();
     app.editor.open(&biggest).unwrap();
     app.scrub_history();
-    let steps = app.scrubber.as_ref().map_or(0, |s| s.len()).min(200);
+    let steps = app.scrub.scrubber.as_ref().map_or(0, |s| s.len()).min(200);
     assert!(steps > 20, "only {steps} commits to scrub");
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 50)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
@@ -7973,7 +8146,7 @@ fn a_windows_1252_file_opens_its_source_control_diff() {
     let changed = diff
         .rows
         .iter()
-        .filter(|r| !matches!(r, crate::widgets::diff::DiffRow::Equal { .. }))
+        .filter(|r| !matches!(r, crate::diff::DiffRow::Equal { .. }))
         .count();
     assert_eq!(changed, 1, "only the added line differs");
 }

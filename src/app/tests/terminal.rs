@@ -613,7 +613,7 @@ fn terminal_decoration_dot_click_is_not_hijacked_by_the_sidebar_splitter() {
     );
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
     assert!(
-        app.splitter_drag.is_none(),
+        !matches!(app.gesture, Some(Gesture::Splitter(_))),
         "pressing a decoration dot must not start a sidebar resize"
     );
     assert!(
@@ -3121,7 +3121,7 @@ fn dragging_terminal_splitter_resizes_terminal() {
         row: 15,
         modifiers: KeyModifiers::NONE,
     });
-    assert_eq!(app.splitter_drag, Some(SplitterDrag::Terminal));
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Terminal)));
     // Drag the splitter up to row 10: terminal height = 20 - 10 = 10.
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
@@ -3149,7 +3149,7 @@ fn terminal_drag_grabs_one_row_above_seam() {
         row: 14,
         modifiers: KeyModifiers::NONE,
     });
-    assert_eq!(app.splitter_drag, Some(SplitterDrag::Terminal));
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Terminal)));
 }
 
 #[test]
@@ -3188,22 +3188,104 @@ fn each_terminal_paints_its_own_add_close_buttons_when_multiple_open() {
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
     assert_eq!(
-        app.terminal_add_buttons.len(),
+        app.panel_hits.add_buttons.len(),
         3,
         "each terminal pane must record its own [+] hit rect"
     );
     assert_eq!(
-        app.terminal_close_buttons.len(),
+        app.panel_hits.close_buttons.len(),
         3,
         "each terminal pane must record its own [-] hit rect when more than one is open"
     );
     // Distinct columns: the buttons must sit on different panes.
-    let xs: std::collections::HashSet<u16> = app.terminal_add_buttons.iter().map(|r| r.x).collect();
+    let xs: std::collections::HashSet<u16> =
+        app.panel_hits.add_buttons.iter().map(|r| r.x).collect();
     assert_eq!(
         xs.len(),
         3,
         "add-button rects must be on three distinct columns"
     );
+}
+
+/// A frame that stops drawing the panel's panes or the panel itself leaves
+/// none of what it drew clickable: those cells now belong to whatever is
+/// drawn there, the PROBLEMS view or the editor.
+#[test]
+fn a_frame_without_the_terminal_panes_or_the_panel_leaves_none_of_their_buttons_clickable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.split_terminal().unwrap();
+    app.split_terminal().unwrap();
+    app.terminal_pane_maximized = true;
+    let backend = ratatui::backend::TestBackend::new(180, 40);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let hits = &app.panel_hits;
+    assert!(!hits.terminal_tab.is_empty() && !hits.maximize_button.is_empty());
+    assert!(
+        !hits.focus_button.is_empty(),
+        "three panes have the focus-mode button"
+    );
+    assert!(
+        !hits.rail.is_empty() && hits.rail_rows.len() == 3,
+        "the rail lists all three"
+    );
+    assert_eq!(hits.add_buttons.len(), 3, "one [+] slot per pane");
+
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+    term.draw(|f| app.render(f)).unwrap();
+    let hits = &app.panel_hits;
+    assert!(!hits.problems_tab.is_empty(), "the tab row is still drawn");
+    assert!(
+        hits.focus_button.is_empty(),
+        "focus mode is a TERMINAL-tab button"
+    );
+    assert!(
+        hits.rail.is_empty() && hits.rail_rows.is_empty(),
+        "no rail behind PROBLEMS"
+    );
+    for (name, list) in [
+        ("add", &hits.add_buttons),
+        ("profile", &hits.profile_buttons),
+        ("close", &hits.close_buttons),
+        ("label", &hits.pane_labels),
+        ("collapse", &hits.collapse_buttons),
+        ("strip", &hits.collapsed_strips),
+    ] {
+        assert!(
+            list.is_empty(),
+            "no {name} button behind PROBLEMS: {list:?}"
+        );
+    }
+
+    app.show_terminal = false;
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(
+        app.panel_hits,
+        PanelHitAreas::default(),
+        "nothing of a hidden panel"
+    );
+}
+
+/// A frame without the status bar leaves none of its items clickable: the
+/// row is the editor's or the panel's now.
+#[test]
+fn a_frame_without_the_status_bar_leaves_none_of_its_items_clickable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.status = "Saved".into();
+    let backend = ratatui::backend::TestBackend::new(120, 30);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(!app.status_hits.message.is_empty(), "the message is drawn");
+    assert!(
+        !app.status_hits.diagnostics.is_empty(),
+        "the counts are drawn"
+    );
+
+    app.status_bar_visible = false;
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.status_hits, StatusHitAreas::default());
 }
 
 #[test]
@@ -3215,7 +3297,7 @@ fn clicking_restore_button_returns_to_split_layout() {
     let backend = ratatui::backend::TestBackend::new(180, 40);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let r = app.terminal_focus_button;
+    let r = app.panel_hits.focus_button;
     assert!(r.width > 0, "the panel row paints a restore button");
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
@@ -3233,7 +3315,7 @@ fn clicking_restore_button_returns_to_split_layout() {
         "all panes are visible again after restore"
     );
     assert!(
-        app.terminal_rail_rects.is_empty(),
+        app.panel_hits.rail_rows.is_empty(),
         "the rail disappears with the split restored"
     );
 }
@@ -4146,7 +4228,7 @@ fn osc_9_4_progress_paints_a_border_gauge_and_pill_percent() {
     );
     // Croft Loch keeps the gauge on its palette: the accent eased into the
     // canvas, not VS Code's blue. The focused pane's name is the strong ink.
-    if let Some(t) = crate::widgets::surface::tones(app.theme) {
+    if let Some(t) = crate::theme::tones(app.theme) {
         let buf = term.backend().buffer();
         let quiet = crate::gradient::rgb_color(crate::gradient::lerp_rgb(t.accent, t.canvas, 0.25));
         assert_eq!(buf[(inner.x, area.y + area.height - 1)].fg, quiet);
@@ -5304,9 +5386,9 @@ fn typing_into_an_unattached_pane_of_a_live_file_is_gated_not_wiped() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
-    owner.collab_config = Some((socket.clone(), crate::collab::CollabRole::Owner));
+    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
     let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
-    guest.collab_config = Some((socket.clone(), crate::collab::CollabRole::Guest));
+    guest.collab.config = Some((socket.clone(), crate::collab::CollabRole::Guest));
     owner.open_file_at_launch(&file);
     guest.open_file_at_launch(&file);
     let pump_until =
@@ -5320,7 +5402,10 @@ fn typing_into_an_unattached_pane_of_a_live_file_is_gated_not_wiped() {
             }
         };
     pump_until(&mut owner, &mut guest, "bootstrap", &|_, g| {
-        g.collab.as_ref().is_some_and(|s| s.is_live("f.txt"))
+        g.collab
+            .session
+            .as_ref()
+            .is_some_and(|s| s.is_live("f.txt"))
     });
     guest.editor.insert_str("SESSION ");
     pump_until(&mut owner, &mut guest, "session edit converges", &|o, g| {
@@ -6796,7 +6881,7 @@ fn the_minus_button_still_closes_and_the_chevron_collapses() {
     // test that only exercised one of them.
     let (_tmp, mut app, _term) = app_with_terminal_panes(3);
 
-    let fold = app.terminal_collapse_buttons[1];
+    let fold = app.panel_hits.collapse_buttons[1];
     assert!(fold.width > 0, "the collapse button must be painted");
     app.handle_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
@@ -6806,7 +6891,7 @@ fn the_minus_button_still_closes_and_the_chevron_collapses() {
     assert_eq!(app.terminals.len(), 3, "collapsing must never close a pane");
     assert!(app.terminals[1].collapsed, "the clicked pane folded");
 
-    let close = app.terminal_close_buttons[0];
+    let close = app.panel_hits.close_buttons[0];
     assert!(close.width > 0, "the close button must be painted");
     app.handle_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
@@ -6929,7 +7014,7 @@ fn right_clicking_a_collapsed_strip_offers_to_expand_it() {
     let (_tmp, mut app, mut term) = app_with_terminal_panes(3);
     app.toggle_terminal_collapse(1);
     term.draw(|f| app.render(f)).unwrap();
-    let strip = app.terminal_strip_rects[1];
+    let strip = app.panel_hits.collapsed_strips[1];
     assert_eq!(strip.width, 1, "precondition: the strip is painted");
 
     app.handle_mouse(mouse(
@@ -7032,7 +7117,7 @@ fn maximizing_from_a_folded_strip_shows_the_pane_the_menu_named() {
     let (_tmp, mut app, mut term) = app_with_terminal_panes(3);
     app.toggle_terminal_collapse(1);
     term.draw(|f| app.render(f)).unwrap();
-    let strip = app.terminal_strip_rects[1];
+    let strip = app.panel_hits.collapsed_strips[1];
     let folded_width = app.terminals[1].last_area.width;
 
     app.handle_mouse(mouse(
@@ -7069,7 +7154,7 @@ fn maximizing_from_a_folded_strip_shows_the_pane_the_menu_named() {
         app.terminals[1].last_area.width
     );
     assert!(
-        app.terminal_strip_rects.iter().all(|r| r.width == 0),
+        app.panel_hits.collapsed_strips.iter().all(|r| r.width == 0),
         "no strip survives maximize, or a click could land on a pane that is not painted"
     );
 }
@@ -7117,8 +7202,11 @@ fn a_click_over_a_mouse_tracking_child_is_forwarded_as_press_and_release() {
     );
     let uid = app.terminals[0].uid();
     assert!(
-        app.terminal_pointer_forwarded
-            .is_some_and(|f| f.pane == uid && f.press == (col, row) && !f.selecting),
+        matches!(
+            app.gesture,
+            Some(Gesture::TerminalForwarded { fp, .. })
+                if fp.pane == uid && fp.press == (col, row) && !fp.selecting
+        ),
         "the pane (by uid) and cell that got the press are remembered for the release"
     );
 
@@ -7129,7 +7217,7 @@ fn a_click_over_a_mouse_tracking_child_is_forwarded_as_press_and_release() {
         "the release follows as the lower-case SGR terminator"
     );
     assert!(
-        app.terminal_pointer_forwarded.is_none(),
+        !matches!(app.gesture, Some(Gesture::TerminalForwarded { .. })),
         "the release ends the forwarded gesture"
     );
     assert!(
@@ -7156,7 +7244,10 @@ fn a_click_over_a_child_that_is_not_tracking_stays_a_croft_selection() {
         app.terminals[0].selection().is_some(),
         "the click anchors croft's own selection as before"
     );
-    assert!(app.terminal_pointer_forwarded.is_none());
+    assert!(!matches!(
+        app.gesture,
+        Some(Gesture::TerminalForwarded { .. })
+    ));
 }
 
 #[test]
@@ -7179,7 +7270,10 @@ fn shift_click_over_a_tracking_child_keeps_the_click_for_croft() {
         app.terminals[0].selection().is_some(),
         "Shift+click anchors croft's own selection over a tracking child"
     );
-    assert!(app.terminal_pointer_forwarded.is_none());
+    assert!(!matches!(
+        app.gesture,
+        Some(Gesture::TerminalForwarded { .. })
+    ));
 }
 
 #[test]
@@ -7204,7 +7298,10 @@ fn a_click_on_the_pane_border_is_not_forwarded_to_a_tracking_child() {
         app.terminals[0].written_bytes_for_test().is_empty(),
         "no report for a cell outside the child's grid"
     );
-    assert!(app.terminal_pointer_forwarded.is_none());
+    assert!(!matches!(
+        app.gesture,
+        Some(Gesture::TerminalForwarded { .. })
+    ));
 }
 
 #[test]
@@ -7241,7 +7338,10 @@ fn a_forwarded_drag_reports_motion_only_when_the_child_asked_for_it() {
         "the selection runs from the press cell to the drag cell"
     );
     assert!(
-        app.terminal_pointer_forwarded.is_some_and(|f| f.selecting),
+        matches!(
+            app.gesture,
+            Some(Gesture::TerminalForwarded { fp, .. }) if fp.selecting
+        ),
         "the gesture is still open and marked as croft's selection"
     );
     app.handle_mouse(mouse(
@@ -7264,7 +7364,7 @@ fn a_forwarded_drag_reports_motion_only_when_the_child_asked_for_it() {
         app.terminals[0].selection().is_some_and(|s| s.has_area()),
         "and croft's selection survives the release for copying"
     );
-    assert!(app.terminal_pointer_forwarded.is_none());
+    assert!(app.gesture.is_none());
 
     let (mut app, _tmp, col, row, lc, lr) = tracking_terminal_app(b"\x1b[?1002h\x1b[?1006h");
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
@@ -7314,12 +7414,12 @@ fn a_forwarded_release_outside_the_pane_is_clamped_to_its_grid() {
         (inner.x + inner.width - 1, inner.y + inner.height - 1),
         "the far corner clamps to the last cell, never one past it"
     );
-    assert!(app.terminal_pointer_forwarded.is_none());
+    assert!(app.gesture.is_none());
 }
 
 #[test]
 fn a_forwarded_release_over_a_sibling_pane_goes_to_the_pane_that_got_the_press() {
-    // The point of remembering the pane in `terminal_pointer_forwarded`
+    // The point of remembering the pane in `Gesture::TerminalForwarded`
     // rather than re-hit-testing at release: a drag that ends over the
     // NEIGHBOUR pane still owes its release to the child that got the press,
     // at that child's nearest edge cell. Re-resolving by pointer would hand
@@ -7378,7 +7478,7 @@ fn a_forwarded_release_over_a_sibling_pane_goes_to_the_pane_that_got_the_press()
         app.terminals[1].written_bytes_for_test().is_empty(),
         "pane 1 never saw a press, so it gets no release either"
     );
-    assert!(app.terminal_pointer_forwarded.is_none());
+    assert!(app.gesture.is_none());
 }
 
 #[test]
@@ -7404,10 +7504,10 @@ fn a_forwarded_release_finds_its_pane_after_an_earlier_pane_closes() {
     let (lr, lc) = app.terminals[1].cell_at(col, row).unwrap();
 
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
-    assert!(
-        app.terminal_pointer_forwarded
-            .is_some_and(|f| f.pane == pressed_uid)
-    );
+    assert!(matches!(
+        app.gesture,
+        Some(Gesture::TerminalForwarded { fp, .. }) if fp.pane == pressed_uid
+    ));
 
     assert!(app.close_terminal_at(0), "the EARLIER pane closes");
     assert_eq!(app.terminals.len(), 1);
@@ -7430,7 +7530,7 @@ fn a_forwarded_release_finds_its_pane_after_an_earlier_pane_closes() {
         written.ends_with('m') && written.matches("\x1b[<0;").count() == 2,
         "the release still reaches the same pane after it moved to index 0: {written:?}"
     );
-    assert!(app.terminal_pointer_forwarded.is_none());
+    assert!(app.gesture.is_none());
 }
 
 #[test]
@@ -7502,7 +7602,7 @@ fn a_click_only_drag_keeps_extending_the_origin_pane_after_the_active_pane_moves
         app.terminals[1].written_bytes_for_test().is_empty(),
         "the active pane's child sees nothing"
     );
-    assert!(app.terminal_pointer_forwarded.is_none());
+    assert!(app.gesture.is_none());
 }
 
 #[test]
@@ -7615,7 +7715,13 @@ fn edge_autoscroll_stands_down_while_the_forwarded_pane_is_not_active_and_resume
         inner.y.saturating_sub(1),
     ));
     assert!(
-        app.terminal_select_autoscroll.is_some(),
+        matches!(
+            app.gesture,
+            Some(Gesture::TerminalForwarded {
+                autoscroll: Some(_),
+                ..
+            })
+        ),
         "precondition: auto-scroll armed"
     );
 
@@ -7633,7 +7739,13 @@ fn edge_autoscroll_stands_down_while_the_forwarded_pane_is_not_active_and_resume
         "pane 1's viewport did not move"
     );
     assert!(
-        app.terminal_select_autoscroll.is_some(),
+        matches!(
+            app.gesture,
+            Some(Gesture::TerminalForwarded {
+                autoscroll: Some(_),
+                ..
+            })
+        ),
         "the armed state is held, not dropped"
     );
 
@@ -7697,7 +7809,13 @@ fn edge_autoscroll_is_dropped_when_the_forwarded_pane_closes_mid_gesture() {
         inner.y.saturating_sub(1),
     ));
     assert!(
-        app.terminal_select_autoscroll.is_some(),
+        matches!(
+            app.gesture,
+            Some(Gesture::TerminalForwarded {
+                autoscroll: Some(_),
+                ..
+            })
+        ),
         "precondition: armed"
     );
     assert!(
@@ -7706,9 +7824,88 @@ fn edge_autoscroll_is_dropped_when_the_forwarded_pane_closes_mid_gesture() {
     );
     std::thread::sleep(std::time::Duration::from_millis(40));
     assert!(!app.tick_terminal_autoscroll(), "nothing to scroll");
+    assert!(app.gesture.is_none(), "the gesture is dropped, not held");
+}
+
+#[test]
+fn a_drag_after_releasing_a_terminal_selection_does_not_change_it_or_arm_autoscroll() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let backend = ratatui::backend::TestBackend::new(120, 40);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    app.terminals[0].feed_bytes_for_test("row\r\n".repeat(120).as_bytes());
+    let inner = app.terminals[0].last_inner;
+    let (col, row) = (inner.x + 2, inner.y + 2);
+
+    // Complete a normal drag-selection in the terminal.
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), col + 6, row));
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), col + 6, row));
+    let finished = app.terminals[0]
+        .selection()
+        .expect("selection survives mouse-up");
+    assert!(finished.has_area(), "precondition: selection has area");
+
+    // A stray drag after release (with no live gesture) must leave the
+    // finished selection untouched and must not re-arm edge auto-scroll.
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        col + 1,
+        inner.y.saturating_sub(1),
+    ));
+    assert_eq!(
+        app.terminals[0].selection(),
+        Some(finished),
+        "a stray drag after release must not overwrite the finished selection"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(40));
     assert!(
-        app.terminal_select_autoscroll.is_none() && app.terminal_pointer_forwarded.is_none(),
-        "the gesture is dropped, not held"
+        !app.tick_terminal_autoscroll(),
+        "a stray drag after release must not arm edge auto-scroll"
+    );
+}
+
+#[test]
+fn a_press_after_a_lost_forwarded_release_releases_the_child_and_drops_autoscroll() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let backend = ratatui::backend::TestBackend::new(120, 40);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    app.terminals[0].feed_bytes_for_test(b"\x1b[?1000h\x1b[?1006h");
+    let inner = app.terminals[0].last_inner;
+    let (col, row) = (inner.x + 2, inner.y + 1);
+
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        col,
+        inner.y.saturating_sub(1),
+    ));
+    let before_new_press =
+        String::from_utf8_lossy(&app.terminals[0].written_bytes_for_test()).into_owned();
+    assert!(
+        !before_new_press.ends_with('m'),
+        "precondition: child has not seen a release yet: {before_new_press:?}"
+    );
+
+    // Lost release: next press lands on the sidebar splitter.
+    let seam = app.sidebar_splitter_x.expect("sidebar splitter drawn");
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), seam, 5));
+    let after_new_press =
+        String::from_utf8_lossy(&app.terminals[0].written_bytes_for_test()).into_owned();
+    assert!(
+        after_new_press.ends_with('m'),
+        "abandoning the forwarded press must still send a release to the child: {after_new_press:?}"
+    );
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Sidebar)));
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert!(
+        !app.tick_terminal_autoscroll(),
+        "replacing the gesture must drop edge auto-scroll"
     );
 }
 
@@ -8353,7 +8550,7 @@ fn a_click_while_asking_cannot_move_the_paste_to_another_pane() {
     // pane's rail row must not send it there instead.
     let (mut app, _tmp) = two_pane_paste_app();
     app.handle_paste(TWO_LINES);
-    let other = app.terminal_rail_rects[1];
+    let other = app.panel_hits.rail_rows[1];
     left_click(&mut app, other.x + 1, other.y);
     assert_eq!(app.active_terminal, 0, "the click is ignored while asking");
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
@@ -8515,7 +8712,7 @@ fn the_pointer_is_a_double_arrow_over_the_seams_that_resize_a_split() {
     // Editor / terminal: a horizontal line, dragged up and down.
     // The panel header's tabs and buttons sit on that seam and act on a
     // click, so they keep the arrow; the free cells between them resize.
-    let tab = app.terminal_tab_rect;
+    let tab = app.panel_hits.terminal_tab;
     assert!(tab.width > 0, "the TERMINAL tab is drawn");
     assert_eq!(app.pointer_shape_at(tab.x, tab.y), Arrow, "a panel tab");
     let free = (x..100).find(|&c| app.pointer_shape_at(c, y) == ResizeRows);
@@ -8524,7 +8721,7 @@ fn the_pointer_is_a_double_arrow_over_the_seams_that_resize_a_split() {
     // Inside the sidebar on the seam's row it is chrome again.
     assert_eq!(app.pointer_shape_at(2, y), Arrow);
     // A drag in progress keeps its arrow wherever the pointer strays.
-    app.splitter_drag = Some(SplitterDrag::Sidebar);
+    app.gesture = Some(Gesture::Splitter(SplitterDrag::Sidebar));
     assert_eq!(app.pointer_shape_at(x + 30, 3), ResizeCols);
 }
 

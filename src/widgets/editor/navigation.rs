@@ -231,12 +231,12 @@ impl Editor {
 
     pub fn scroll_left_by(&mut self, n: usize) {
         self.scroll_col = self.scroll_col.saturating_sub(n);
-        self.caret_scroll_col = None;
+        self.caret_scroll_allowed = false;
     }
 
     pub fn scroll_right_by(&mut self, n: usize) {
         self.scroll_col = self.scroll_col.saturating_add(n);
-        self.caret_scroll_col = None;
+        self.caret_scroll_allowed = false;
     }
 
     /// Whether the cell `(col, row)` lies over the text itself: inside the
@@ -276,6 +276,43 @@ impl Editor {
             .saturating_sub(self.last_gutter_width + 2 + scrollbar_w) as usize
     }
 
+    /// Minimum `scroll_col` at or above `start` that keeps the caret's cell
+    /// inside a viewport `width` cells wide (accounting for tabs, wide glyphs
+    /// and inlay hints). Caller must have synced tab cells first.
+    pub(super) fn caret_scroll_for_width(&self, width: usize, start: usize) -> usize {
+        if width == 0 {
+            return start;
+        }
+        // Hint cells between the scroll origin and the caret consume
+        // viewport width too. Scrolling right drops leading hints out of
+        // the row, so re-measure until the caret fits (the loop is
+        // bounded: `col` only grows, capped at `cursor_col`).
+        let mut col = start;
+        loop {
+            let extra = self.inlay_cells_before_cursor(self.cursor_row, col);
+            let row = RowCells::of_line(
+                self.lines.get(self.cursor_row).map_or("", String::as_str),
+                col,
+            );
+            let cells = row.text_before(self.cursor_col) + extra;
+            if cells < width {
+                break;
+            }
+            // Scroll right by the cells the caret overflows by (a tab or
+            // wide character is several), measured in columns.
+            let overflow = cells + 1 - width;
+            let mut target = col;
+            while target < self.cursor_col && row.text_before(target) < overflow {
+                target += 1;
+            }
+            if target <= col {
+                break;
+            }
+            col = target.min(self.cursor_col);
+        }
+        col
+    }
+
     /// Pull `scroll_col` so the cursor sits inside the current viewport.
     /// Mirrors `ensure_cursor_visible` for vertical scroll - keyboard nav
     /// follows; wheel scrolling does not call this so the user's wheel
@@ -292,35 +329,10 @@ impl Editor {
         if self.cursor_col < self.scroll_col {
             self.scroll_col = self.cursor_col;
         } else {
-            // Hint cells between the scroll origin and the caret consume
-            // viewport width too. Scrolling right drops leading hints out of
-            // the row, so re-measure until the caret fits (the loop is
-            // bounded: `scroll_col` only grows, capped at `cursor_col`).
             self.sync_tab_cells();
-            loop {
-                let extra = self.inlay_cells_before_cursor(self.cursor_row, self.scroll_col);
-                let row = RowCells::of_line(
-                    self.lines.get(self.cursor_row).map_or("", String::as_str),
-                    self.scroll_col,
-                );
-                let cells = row.text_before(self.cursor_col) + extra;
-                if cells < width {
-                    break;
-                }
-                // Scroll right by the cells the caret overflows by (a tab or
-                // wide character is several), measured in columns.
-                let overflow = cells + 1 - width;
-                let mut target = self.scroll_col;
-                while target < self.cursor_col && row.text_before(target) < overflow {
-                    target += 1;
-                }
-                if target <= self.scroll_col {
-                    break;
-                }
-                self.scroll_col = target.min(self.cursor_col);
-            }
-            self.caret_scroll_col = Some(self.scroll_col);
+            self.scroll_col = self.caret_scroll_for_width(width, self.scroll_col);
         }
+        self.caret_scroll_allowed = true;
     }
 
     /// One screen worth of rows, derived from the editor's last rendered
@@ -338,7 +350,7 @@ impl Editor {
         let page = self.page_size();
         if self.wrap_enabled() {
             let top = self.top_visual_row(self.visible_text_width());
-            self.wrap_set_top(top + page);
+            self.wrap_page_to(top + page);
             return;
         }
         let max_row = self.lines.len().saturating_sub(1);
@@ -357,7 +369,7 @@ impl Editor {
         let page = self.page_size();
         if self.wrap_enabled() {
             let top = self.top_visual_row(self.visible_text_width());
-            self.wrap_set_top(top.saturating_sub(page));
+            self.wrap_page_to(top.saturating_sub(page));
             return;
         }
         let new_top = self.scroll.saturating_sub(page);
@@ -524,7 +536,7 @@ impl Editor {
             return false;
         };
         self.scroll_col = scrollbar::scroll_for_x(metrics, x);
-        self.caret_scroll_col = None;
+        self.caret_scroll_allowed = false;
         true
     }
 
@@ -942,14 +954,6 @@ pub(super) fn chars_back(
         .rev()
         .zip((0..count).rev())
         .map(|((byte, ch), col)| (col, byte, ch))
-}
-
-/// Convert a char index within `s` to a byte index, saturating at `s.len()`.
-pub(super) fn char_byte(s: &str, char_idx: usize) -> usize {
-    s.char_indices()
-        .nth(char_idx)
-        .map(|(i, _)| i)
-        .unwrap_or(s.len())
 }
 
 /// Char column of the extended grapheme cluster boundary before `col` on
