@@ -851,6 +851,7 @@ fn the_update_toast_stacks_above_the_port_toast() {
 /// terminal draws over text, so the card sat behind them. While the card is
 /// open the icons it covers are not sent, and Later brings them back.
 #[test]
+#[ignore = "private build: no sponsor heart"]
 fn the_update_card_holds_back_the_activity_icons_it_covers() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();

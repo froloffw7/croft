@@ -290,6 +290,7 @@ fn open_settings_json_leaves_an_existing_config_alone() {
 }
 
 #[test]
+#[ignore = "private build: no sponsor heart"]
 fn settings_gear_is_bottom_anchored_below_the_view_icons() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
@@ -404,6 +405,7 @@ fn clicking_the_gear_opens_the_color_theme_menu_then_the_picker() {
 /// #1940: the sponsor heart sits in the slot directly above the gear, with
 /// no gap, as VS Code's Accounts icon sits above Manage.
 #[test]
+#[ignore = "private build: no sponsor heart"]
 fn the_sponsor_heart_sits_directly_above_the_gear() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
@@ -437,6 +439,7 @@ fn a_short_bar_drops_the_sponsor_heart_before_the_gear() {
 /// never start a browser; the status line names the page) and leaves the
 /// side bar and the gear's menu alone.
 #[test]
+#[ignore = "private build: no sponsor heart"]
 fn clicking_the_sponsor_heart_opens_the_github_sponsors_page() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();

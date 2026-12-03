@@ -3414,7 +3414,7 @@ fn the_pointer_is_an_i_beam_over_a_find_bar_input_row() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let mut find = crate::widgets::editor_find::EditorFind::new(
         String::from("needle"),
-        crate::widgets::search::SearchOpts::default(),
+        crate::search::SearchOpts::default(),
     );
     find.last_rect = ratatui::layout::Rect::new(10, 2, 48, 3);
     app.editor_find = Some(find);
