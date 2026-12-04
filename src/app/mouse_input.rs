@@ -188,6 +188,25 @@ impl App {
         if let Some(shape) = seam {
             return shape;
         }
+        // A navigator's comment box: the hand over its body and Ignore
+        // button, the I-beam over the footer's reply field (as in the editor).
+        let box_hit = if self.editor_is_text() {
+            self.editor.comment_box_hit(col, row)
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.editor_layout
+                .inactive_groups()
+                .filter(|g| !g.has_non_text_view() && g.markdown_preview.is_none())
+                .find_map(|g| g.comment_box_hit(col, row))
+        });
+        if let Some((_, hit)) = box_hit {
+            return match hit {
+                crate::widgets::editor::CommentHit::Reply => PointerShape::Text,
+                _ => PointerShape::Pointer,
+            };
+        }
         let over_text = self.terminal_inner_at_pos(col, row).is_some()
             || (self.sidebar_view == SidebarView::Remote
                 && rect_contains(self.remote.last_area, col, row))

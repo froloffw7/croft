@@ -3,7 +3,8 @@
 //! A terminal that speaks the sequence (kitty's pointer-shape protocol, and
 //! any emulator that implements the same OSC 22) draws the named cursor over
 //! its window. croft asks for an I-beam over text it edits (the editor, a
-//! terminal pane, the Remote view), a double arrow over the seams that resize
+//! terminal pane, the Remote view), a pointing hand over a navigator's comment boxes
+//! (the reply field keeps the I-beam), a double arrow over the seams that resize
 //! a split, and the plain arrow everywhere else.
 //!
 //! Two naming schemes exist for the shape and croft speaks both, chosen by the
@@ -47,6 +48,9 @@ pub enum PointerShape {
     Arrow,
     /// `XC_xterm`: the I-beam, over text.
     Text,
+    /// `XC_hand2`: the pointing hand, over a navigator comment box (its
+    /// body and its Ignore button; the reply field keeps the I-beam).
+    Pointer,
     /// `XC_sb_h_double_arrow`: left and right, over a vertical seam.
     ResizeCols,
     /// `XC_sb_v_double_arrow`: up and down, over a horizontal seam.
@@ -59,10 +63,12 @@ impl PointerShape {
         match (self, names) {
             (PointerShape::Arrow, PointerShapeNames::X11) => "left_ptr",
             (PointerShape::Text, PointerShapeNames::X11) => "xterm",
+            (PointerShape::Pointer, PointerShapeNames::X11) => "hand2",
             (PointerShape::ResizeCols, PointerShapeNames::X11) => "sb_h_double_arrow",
             (PointerShape::ResizeRows, PointerShapeNames::X11) => "sb_v_double_arrow",
             (PointerShape::Arrow, PointerShapeNames::Css) => "default",
             (PointerShape::Text, PointerShapeNames::Css) => "text",
+            (PointerShape::Pointer, PointerShapeNames::Css) => "pointer",
             (PointerShape::ResizeCols, PointerShapeNames::Css) => "ew-resize",
             (PointerShape::ResizeRows, PointerShapeNames::Css) => "ns-resize",
         }
@@ -105,6 +111,7 @@ mod tests {
             b"\x1b]22;left_ptr\x1b\\"
         );
         assert_eq!(PointerShape::Text.set_sequence(x), b"\x1b]22;xterm\x1b\\");
+        assert_eq!(PointerShape::Pointer.set_sequence(x), b"\x1b]22;hand2\x1b\\");
         assert_eq!(
             PointerShape::ResizeCols.set_sequence(x),
             b"\x1b]22;sb_h_double_arrow\x1b\\"
@@ -123,6 +130,7 @@ mod tests {
             b"\x1b]22;default\x1b\\"
         );
         assert_eq!(PointerShape::Text.set_sequence(c), b"\x1b]22;text\x1b\\");
+        assert_eq!(PointerShape::Pointer.set_sequence(c), b"\x1b]22;pointer\x1b\\");
         assert_eq!(
             PointerShape::ResizeCols.set_sequence(c),
             b"\x1b]22;ew-resize\x1b\\"
@@ -135,6 +143,7 @@ mod tests {
         for shape in [
             PointerShape::Arrow,
             PointerShape::Text,
+            PointerShape::Pointer,
             PointerShape::ResizeCols,
             PointerShape::ResizeRows,
         ] {
