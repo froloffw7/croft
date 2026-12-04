@@ -2712,6 +2712,47 @@ fn the_pointer_is_an_i_beam_over_editor_text_only() {
     assert_eq!(app.pointer_shape_at(0, row), Arrow, "over the sidebar");
 }
 
+/// A navigator's comment box takes the hand over its body and its Ignore
+/// button; the footer's reply field keeps the I-beam, as in the editor.
+#[test]
+fn the_pointer_is_a_hand_over_a_comment_box_but_an_i_beam_over_its_reply() {
+    use crate::pointer_shape::PointerShape::{Pointer, Text};
+    use crate::widgets::editor::CommentBox;
+    let (mut app, _tmp, _col, _row) = app_with_open_file_and_editor_cell();
+    app.editor.comment_boxes = vec![CommentBox {
+        id: 7,
+        line: 0,
+        author: "navigator".into(),
+        body: "tighten this".into(),
+    }];
+    let area = ratatui::layout::Rect {
+        x: 30,
+        y: 2,
+        width: 70,
+        height: 12,
+    };
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    ratatui::widgets::Widget::render(&mut app.editor, area, &mut buf);
+    let text_x = app.editor.last_inner.x + app.editor.last_gutter_width + 1;
+    let top = app.editor.last_inner.y;
+    // Line 0 is text; the box hangs under it: title, body, footer.
+    assert_eq!(app.pointer_shape_at(text_x + 2, top), Text, "buffer text");
+    assert_eq!(app.pointer_shape_at(text_x + 2, top + 2), Pointer, "body");
+    let footer = (top..top + 8)
+        .find(|&r| {
+            matches!(
+                app.editor.comment_box_hit(text_x + 2, r),
+                Some((_, crate::widgets::editor::CommentHit::Reply))
+            )
+        })
+        .expect("a footer row");
+    assert_eq!(app.pointer_shape_at(text_x + 2, footer), Text, "reply field");
+    let ignore_x = (area.x..area.x + area.width)
+        .find(|&x| buf[(x, footer)].symbol() == "\u{2715}")
+        .expect("the Ignore button");
+    assert_eq!(app.pointer_shape_at(ignore_x, footer), Pointer, "Ignore");
+}
+
 /// A menu on top of the text wins: over it the pointer stays the arrow.
 #[test]
 fn an_open_menu_keeps_the_pointer_an_arrow_over_the_text() {
