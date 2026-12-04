@@ -2505,6 +2505,17 @@ fn compose_ask_turn_numbers_content_and_includes_selection() {
     assert!(one.contains("2|c"));
 }
 
+/// A selection-scoped ask carries only the selected rows, numbered by their
+/// real file row, and never the rest of the file.
+#[test]
+fn selection_ask_turn_omits_rest_of_file() {
+    let t = compose_ask_turn_selection("a.rs", (2, 3), "explain", "l0\nl1\nl2\nl3\nl4");
+    assert!(t.contains("2|l2") && t.contains("3|l3"));
+    assert!(!t.contains("l0") && !t.contains("l4"));
+    assert!(t.contains("lines 3-4 in your partner's gutter"));
+    assert!(t.contains("explain"));
+}
+
 /// #1966: the gutter numbers lines from 1, so every line a turn names
 /// carries that number beside its 0-based row, and the bare 0-based row
 /// never stands alone where the model would quote it to its partner.
@@ -2884,4 +2895,16 @@ fn compose_turn_always_names_target_file() {
     let noted = with_pending_note(Some("stream was cancelled".into()), "task".into());
     assert!(noted.starts_with("stream was cancelled"));
     assert!(noted.contains("task"));
+}
+
+/// An ask about a file outside the workspace is read-only prose over the
+/// selected rows only.
+#[test]
+fn external_selection_turn_is_read_only_and_scoped() {
+    let t =
+        compose_external_selection_turn("/usr/include/x.h", (1, 2), "what is this", "a\nb\nc\nd");
+    assert!(t.contains("OUTSIDE the workspace"));
+    assert!(t.contains("1|b") && t.contains("2|c"));
+    assert!(!t.contains("0|a") && !t.contains("3|d"));
+    assert!(t.contains("Do NOT emit EDIT or NOTE"));
 }
