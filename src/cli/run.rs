@@ -331,7 +331,14 @@ impl Cli {
                 name,
                 task,
                 provider,
+                endpoint,
                 base_url,
+                context,
+                api,
+                max_tokens,
+                reasoning,
+                timeout,
+                sampler,
                 off,
                 repl,
             }) => {
@@ -353,10 +360,37 @@ impl Cli {
                 // The caret name belongs to the seat, not to a backend, so
                 // it is inherited even across a provider switch; only an
                 // explicit --name changes it (#1907).
-                let name = name
-                    .or_else(|| current.as_ref().map(|r| r.name.clone()))
-                    .unwrap_or_else(|| "claude".into());
-                let recorded = current.as_ref().and_then(|r| r.provider.clone());
+                let recorded = current
+                    .as_ref()
+                    .and_then(|r| r.provider.clone())
+                    .map(canonical_provider);
+                let provider = provider.map(canonical_provider);
+                let (provider, base_url, listed) = match endpoint {
+                    Some(name) => {
+                        let found = crate::pair::providers::find(&name);
+                        let Some(p) = found else {
+                            let known: Vec<_> = crate::pair::providers::load()
+                                .into_iter()
+                                .map(|p| p.name)
+                                .collect();
+                            anyhow::bail!(
+                                "--endpoint {name}: not in {} (known: {})",
+                                crate::pair::providers::path().display(),
+                                if known.is_empty() {
+                                    String::from("none")
+                                } else {
+                                    known.join(", ")
+                                }
+                            );
+                        };
+                        (
+                            provider.or_else(|| Some(String::from("local"))),
+                            base_url.or_else(|| Some(p.base_url.clone())),
+                            Some(p),
+                        )
+                    }
+                    None => (provider, base_url, None),
+                };
                 // An explicit provider SWITCH starts that backend fresh:
                 // inheriting the other backend's endpoint or model would
                 // mis-configure the new seat (a claude record persists
@@ -366,7 +400,12 @@ impl Cli {
                         .map(str::to_owned)
                         .unwrap_or_else(|| String::from("claude"))
                 };
-                let inherit = provider.is_none() || normal(&provider) == normal(&recorded);
+                let same_server = listed.as_ref().is_none_or(|p| {
+                    current.as_ref().and_then(|r| r.base_url.as_deref())
+                        == Some(p.base_url.as_str())
+                });
+                let inherit =
+                    (provider.is_none() || normal(&provider) == normal(&recorded)) && same_server;
                 let model = model.or_else(|| {
                     inherit
                         .then(|| current.as_ref().and_then(|r| r.model.clone()))
@@ -377,8 +416,82 @@ impl Cli {
                         .then(|| current.as_ref().and_then(|r| r.base_url.clone()))
                         .flatten()
                 });
+                let context = context
+                    .or(listed.as_ref().and_then(|p| p.context))
+                    .or_else(|| {
+                        inherit
+                            .then(|| current.as_ref().and_then(|r| r.context))
+                            .flatten()
+                    });
+                macro_rules! recorded {
+                    ($field:ident) => {
+                        inherit
+                            .then(|| current.as_ref().and_then(|r| r.tuning.$field))
+                            .flatten()
+                    };
+                }
+                let tuning = crate::session::PairTuning {
+                    api: api
+                        .or(listed.as_ref().and_then(|p| p.tuning.api.clone()))
+                        .or_else(|| {
+                            inherit
+                                .then(|| current.as_ref().and_then(|r| r.tuning.api.clone()))
+                                .flatten()
+                        }),
+                    max_tokens: max_tokens
+                        .or(listed.as_ref().and_then(|p| p.tuning.max_tokens))
+                        .or_else(|| {
+                            inherit
+                                .then(|| current.as_ref().and_then(|r| r.tuning.max_tokens))
+                                .flatten()
+                        }),
+                    reasoning: reasoning
+                        .or(listed.as_ref().and_then(|p| p.tuning.reasoning.clone()))
+                        .or_else(|| {
+                            inherit
+                                .then(|| current.as_ref().and_then(|r| r.tuning.reasoning.clone()))
+                                .flatten()
+                        }),
+                    timeout: timeout
+                        .or(listed.as_ref().and_then(|p| p.tuning.timeout))
+                        .or_else(|| {
+                            inherit
+                                .then(|| current.as_ref().and_then(|r| r.tuning.timeout))
+                                .flatten()
+                        }),
+                    // Flag, else the server's entry, else the recorded value.
+                    temperature: sampler
+                        .temperature
+                        .or(listed.as_ref().and_then(|p| p.tuning.temperature))
+                        .or_else(|| recorded!(temperature)),
+                    top_p: sampler
+                        .top_p
+                        .or(listed.as_ref().and_then(|p| p.tuning.top_p))
+                        .or_else(|| recorded!(top_p)),
+                    top_k: sampler
+                        .top_k
+                        .or(listed.as_ref().and_then(|p| p.tuning.top_k))
+                        .or_else(|| recorded!(top_k)),
+                    seed: sampler
+                        .seed
+                        .or(listed.as_ref().and_then(|p| p.tuning.seed))
+                        .or_else(|| recorded!(seed)),
+                    presence_penalty: sampler
+                        .presence_penalty
+                        .or(listed.as_ref().and_then(|p| p.tuning.presence_penalty))
+                        .or_else(|| recorded!(presence_penalty)),
+                    frequency_penalty: sampler
+                        .frequency_penalty
+                        .or(listed.as_ref().and_then(|p| p.tuning.frequency_penalty))
+                        .or_else(|| recorded!(frequency_penalty)),
+                };
                 let provider = provider.or(recorded);
                 let (provider, base_url) = resolve_pair_provider(provider, base_url)?;
+                let name = pair_seat_name(
+                    name,
+                    current.as_ref().map(|r| r.name.as_str()),
+                    provider.as_deref(),
+                );
                 if off {
                     crate::session::write_pair_record(
                         &record_path,
@@ -389,17 +502,20 @@ impl Cli {
                             task: None,
                             provider,
                             base_url,
+                            context,
+                            tuning: tuning.clone(),
                         },
                     )?;
                     println!("navigator deactivated for {}", workspace.display());
                     return Ok(());
                 }
                 anyhow::ensure!(
-                    provider.as_deref() != Some("ollama") || model.is_some(),
-                    "--provider ollama needs --model <name> (e.g. --model qwen3-coder:30b); \
+                    provider.as_deref() != Some("local") || model.is_some(),
+                    "--provider local needs --model <name> (e.g. --model qwen3-coder:30b); \
                      a local endpoint has no CLI default"
                 );
                 if repl {
+                    crate::pair::local::configure(&tuning);
                     let socket = crate::session::collab_socket_path(&workspace);
                     crate::collab::ensure_relay(&socket)?;
                     return crate::pair::run(crate::pair::PairConfig {
@@ -411,7 +527,8 @@ impl Cli {
                         provider: crate::pair::Provider::from_record(
                             provider.as_deref(),
                             base_url.as_deref(),
-                        ),
+                        )
+                        .with_context(context),
                     });
                 }
                 crate::session::write_pair_record(
@@ -426,6 +543,8 @@ impl Cli {
                         task: None,
                         provider,
                         base_url,
+                        context,
+                        tuning: tuning.clone(),
                     },
                 )?;
                 // The relay is up before croft looks, so the seat connects
