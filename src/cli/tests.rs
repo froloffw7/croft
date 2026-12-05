@@ -861,6 +861,7 @@ fn parses_pair_subcommand() {
             timeout: None,
             off: false,
             repl: true,
+            ..
         }) => {
             assert_eq!(workspace, Some(PathBuf::from("/w")));
             assert_eq!(model.as_deref(), Some("claude-haiku-4-5-20251001"));
@@ -888,6 +889,7 @@ fn parses_pair_subcommand() {
             timeout: None,
             off: false,
             repl: false,
+            ..
         })
     ));
     // The wire and reply cap ride along with the endpoint.
@@ -897,6 +899,26 @@ fn parses_pair_subcommand() {
         Some(CliCommand::Pair { api: Some(ref a), max_tokens: Some(16000), .. }) if a == "openai"
     ));
     assert!(Cli::try_parse_from(["croft", "pair", "--api", "grpc"]).is_err());
+    // Sampler flags are optional and only carried when given.
+    let cli = Cli::parse_from([
+        "croft",
+        "pair",
+        "--temperature",
+        "0",
+        "--top-k",
+        "1",
+        "--presence-penalty",
+        "-0.5",
+    ]);
+    match cli.command {
+        Some(CliCommand::Pair { sampler, .. }) => {
+            assert_eq!(sampler.temperature, Some(0.0));
+            assert_eq!(sampler.top_k, Some(1));
+            assert_eq!(sampler.presence_penalty, Some(-0.5));
+            assert!(sampler.top_p.is_none() && sampler.seed.is_none());
+        }
+        _ => panic!("expected Pair"),
+    }
     // --off deactivates; --repl keeps the debug terminal driver.
     let cli = Cli::parse_from(["croft", "pair", "--off"]);
     assert!(matches!(
