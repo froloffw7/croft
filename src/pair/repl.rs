@@ -16,7 +16,11 @@ pub fn run(cfg: PairConfig) -> Result<()> {
             seat_local(
                 &cfg.socket,
                 Some(crate::pair::history_path(&cfg.workspace, &cfg.name)),
-                &crate::pair::project_prompt(&cfg.workspace),
+                &crate::pair::project_prompt(
+                    &cfg.workspace,
+                    crate::pair::providers::for_base(&crate::pair::providers::load(), base_url)
+                        .as_ref(),
+                ),
                 &cfg.name,
                 base_url,
                 *context,

@@ -36,6 +36,17 @@ built-in fence protocol, each cut at 24,000 characters), so you can edit what it
   model updates it instead of starting over. Edit the file freely: it is read when the navigator
   starts, so a new `croft pair` session begins with it.
 
+**Instructions for one server.** A `providers.toml` entry can add its own words to the system prompt, for example to make a local model answer in your language:
+
+```toml
+[fastflow]
+base_url = "http://localhost:52625"
+instructions = "Отвечай по-русски."           # short text in the entry
+instructions_file = "~/.config/croft/ru.md"   # and/or a file (`~/` = home; relative = the workspace)
+```
+
+A workspace can add to that for the same server with `.croft/pair.<entry name>.md` (the entry's name: `.croft/pair.fastflow.md`). The order in the prompt, general to specific: the entry's instructions, `.croft/pair.md`, `.croft/pair.<entry>.md`, `CONTEXT.md`. Each adds to the ones before it, nothing is replaced, and a model weighs the last words most. Each file is cut at 24,000 characters; the files are read when the navigator starts.
+
 ### Navigator memory
 
 `croft pair` keeps the navigator's conversation between runs, per workspace and seat name. A
