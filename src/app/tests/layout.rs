@@ -545,6 +545,7 @@ fn the_status_bar_names_the_operation_in_progress() {
 }
 
 #[test]
+#[ignore = "private build: no sponsor heart"]
 fn activity_icons_stay_visible_beside_the_centered_shortcuts_modal() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
@@ -728,6 +729,7 @@ fn croft_loch_paints_surfaces_on_croft_blacks_layout() {
 /// every other icon's: a cell repainted under an inline image forces the
 /// image to be re-sent, and the fill shows through it.
 #[test]
+#[ignore = "private build: no sponsor heart"]
 fn croft_loch_leaves_the_sponsor_hearts_rows_to_its_baked_image() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
@@ -898,6 +900,7 @@ fn sidebar_drag_clamps_to_minimum() {
 /// #1139: a transient narrow terminal clamps the sidebar for that frame only
 /// and restores the user's preferred width when the window widens again.
 #[test]
+#[ignore = "private build: no sponsor heart"]
 fn transient_narrow_window_preserves_preferred_sidebar_width() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
@@ -1770,6 +1773,7 @@ fn hovering_a_non_selected_activity_icon_emits_its_hovered_variant() {
 /// #1940: the sponsor heart emits its resting bake, and swaps to its
 /// hovered one while the pointer is on it.
 #[test]
+#[ignore = "private build: no sponsor heart"]
 fn hovering_the_sponsor_heart_emits_its_hovered_variant() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
@@ -4752,6 +4756,7 @@ fn the_activity_bar_table_keeps_each_icon_in_its_place() {
 /// #2062: hovering each icon's block finds that icon, and its tooltip names
 /// it as before.
 #[test]
+#[ignore = "private build: no sponsor heart"]
 fn every_activity_icon_is_found_under_the_pointer_and_named() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();

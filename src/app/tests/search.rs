@@ -3752,6 +3752,7 @@ fn remaining_panel_and_modal_boxes_navigate_with_arrows() {
             .is_none()
     );
     assert_eq!(ui.reason.as_deref(), Some("ab!"));
+}
 
 #[test]
 fn the_pointer_is_an_i_beam_over_a_find_bar_input_row() {
@@ -3760,7 +3761,7 @@ fn the_pointer_is_an_i_beam_over_a_find_bar_input_row() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let mut find = crate::widgets::editor_find::EditorFind::new(
         String::from("needle"),
-        crate::widgets::search::SearchOpts::default(),
+        crate::search::SearchOpts::default(),
     );
     find.last_rect = ratatui::layout::Rect::new(10, 2, 48, 3);
     app.editor_find = Some(find);
