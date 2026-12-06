@@ -365,8 +365,9 @@ mod budget {
     pub(super) const IDLE_PASS_WITH_FILE: u64 = 0;
     /// A redraw of the welcome page, with two release notes.
     pub(super) const FRAME_WELCOME: u64 = 13;
-    /// A redraw with a 2,000-line file open.
-    pub(super) const FRAME_WITH_FILE: u64 = 45;
+    /// A redraw with a 2,000-line file open. One more than upstream: the
+    /// sticky-band caret guard measures the band once per frame.
+    pub(super) const FRAME_WITH_FILE: u64 = 46;
 }
 
 /// Hold a measured count to its budget: over it fails, and so does a count

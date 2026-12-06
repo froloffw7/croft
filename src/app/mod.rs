@@ -4026,7 +4026,7 @@ impl App {
             inline_protocol: crate::iterm2_inline::detect_inline_image_protocol(),
             sixel_supported: false,
             pointer_shapes: false,
-            pointer_shape_names: loaded_prefs.pointer_shape_names,
+            pointer_shape_names: Default::default(),
             pointer_shape: crate::pointer_shape::PointerShape::Arrow,
             resize_repaint_needed: false,
             minimap: inline_images::MinimapState::new(layout_prefs.minimap),

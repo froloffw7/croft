@@ -162,6 +162,7 @@ pub static SETTINGS: &[Setting] = &[
     workspace("files_encoding"),
     workspace("disable_log_highlight"),
     user("disable_secret_redaction"),
+    user("pointer_shape_names").values(Values::OneOf(&["x11", "css"])),
     user("host_accents"),
     user("disable_remote_offer"),
     user("remote_offer_excluded_hosts"),
