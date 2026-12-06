@@ -319,11 +319,15 @@ pub(crate) fn seat_local(
                 }
                 messages.push(json!({ "role": "user", "content": body }));
                 history::stub_superseded_buffers(&mut messages);
+                // One reserve per turn, read once: the fit and the reply
+                // ceiling must agree even if the tuning is rewritten between.
+                let reserve =
+                    context.map(|l| context::reserve(l, local::reply_cap(&base_url, &model)));
                 if let Some(limit) = context {
                     // Fit a copy: a turn that cannot fit even alone is refused
                     // and must leave the saved conversation as it was.
                     let mut fitted = messages.clone();
-                    let verdict = context::fit(&system, &mut fitted, limit);
+                    let verdict = context::fit(&system, &mut fitted, limit, reserve.unwrap_or(0));
                     if !matches!(verdict, context::Fit::TooBig { .. }) {
                         messages = fitted;
                     }
@@ -358,8 +362,8 @@ pub(crate) fn seat_local(
                 }
                 // The reply may not outgrow what the window kept for it (an
                 // explicit larger cap is lowered to this, never raised).
-                let ceiling = match context {
-                    Some(limit) => (context::reserve(limit) as u64).max(1),
+                let ceiling = match reserve {
+                    Some(r) => (r as u64).max(1),
                     None => u64::MAX,
                 };
                 local::stream_turn_capped(
