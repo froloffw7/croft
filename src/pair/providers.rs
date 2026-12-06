@@ -54,6 +54,10 @@ struct Entry {
     /// "server/model" entries to offer when a turn on this server fails.
     #[serde(default)]
     fallback: Vec<String>,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    instructions_file: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,9 +67,47 @@ pub(crate) struct Provider {
     pub key_env: Option<String>,
     pub context: Option<usize>,
     pub tuning: PairTuning,
+    /// Text appended to the system prompt for this server.
+    pub instructions: Option<String>,
+    /// A file whose text is appended too (`~/` is the home directory; a
+    /// relative path is the workspace's).
+    pub instructions_file: Option<String>,
 }
 
 impl Provider {
+    /// This entry's `instructions` and `instructions_file` text joined, cut
+    /// like the project files; None when there is nothing.
+    pub(crate) fn instructions_text(&self, workspace: &std::path::Path) -> Option<String> {
+        self.instructions_text_in(workspace, std::env::var_os("HOME").map(PathBuf::from))
+    }
+
+    /// [`Self::instructions_text`] with the home directory given, so a test
+    /// need not mutate the process environment.
+    pub(crate) fn instructions_text_in(
+        &self,
+        workspace: &std::path::Path,
+        home: Option<PathBuf>,
+    ) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(t) = self.instructions.as_deref().map(str::trim)
+            && !t.is_empty()
+        {
+            parts.push(t.to_string());
+        }
+        if let Some(f) = self.instructions_file.as_deref() {
+            let path = match f.strip_prefix("~/") {
+                Some(rest) => home
+                    .map(|h| h.join(rest))
+                    .unwrap_or_else(|| workspace.join(f)),
+                None => workspace.join(f),
+            };
+            if let Some(t) = super::provider::read_capped(&path) {
+                parts.push(t);
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+
     /// The key from the variable `key_env` names, if set and non-empty.
     pub(crate) fn key(&self) -> Option<String> {
         self.key_env
@@ -127,6 +169,8 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Provider>, String> {
                 frequency_penalty: entry.frequency_penalty,
                 fallback: entry.fallback,
             },
+            instructions: entry.instructions,
+            instructions_file: entry.instructions_file,
         });
     }
     Ok(out)

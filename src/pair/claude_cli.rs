@@ -99,7 +99,7 @@ pub(crate) fn claude_command(cfg: &PairConfig) -> Result<Command> {
             &format!(
                 "{}{}",
                 system_prompt(&cfg.provider),
-                super::provider::project_prompt(&cfg.workspace)
+                super::provider::project_prompt(&cfg.workspace, None)
             ),
         ])
         .current_dir(&cfg.workspace);

@@ -123,7 +123,7 @@ pub(crate) const CONTEXT_FILE: &str = "CONTEXT.md";
 /// A file bigger than this is cut: these ride in every request's prefill.
 const PROJECT_FILE_CAP: usize = 24_000;
 
-fn read_capped(path: &std::path::Path) -> Option<String> {
+pub(crate) fn read_capped(path: &std::path::Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let text = text.trim();
     if text.is_empty() {
@@ -139,11 +139,35 @@ fn read_capped(path: &std::path::Path) -> Option<String> {
 
 /// The workspace's own additions to the system prompt (empty when there are
 /// none), appended after the built-in protocol so the protocol stays first.
-pub(crate) fn project_prompt(workspace: &std::path::Path) -> String {
+/// Order, general to specific: the provider's own instructions from
+/// `providers.toml`, then `.croft/pair.md`, then `.croft/pair.<provider>.md`
+/// (this workspace's words for that one provider), then `CONTEXT.md`. Each
+/// block adds to the ones before it; the later it comes, the more weight a
+/// model gives it.
+pub(crate) fn project_prompt(
+    workspace: &std::path::Path,
+    provider: Option<&super::providers::Provider>,
+) -> String {
     let mut out = String::new();
+    if let Some(p) = provider
+        && let Some(t) = p.instructions_text(workspace)
+    {
+        out.push_str(&format!(
+            "\n\n--- INSTRUCTIONS FOR THIS SERVER (providers.toml [{}]) ---\n{t}\n--- END INSTRUCTIONS ---",
+            p.name
+        ));
+    }
     if let Some(t) = read_capped(&workspace.join(PROJECT_PROMPT_FILE)) {
         out.push_str(&format!(
             "\n\n--- PROJECT INSTRUCTIONS ({PROJECT_PROMPT_FILE}, written by your partner) ---\n{t}\n--- END PROJECT INSTRUCTIONS ---"
+        ));
+    }
+    if let Some(p) = provider
+        && let Some(file) = provider_prompt_file(&p.name)
+        && let Some(t) = read_capped(&workspace.join(&file))
+    {
+        out.push_str(&format!(
+            "\n\n--- PROJECT INSTRUCTIONS FOR THIS SERVER ({file}, written by your partner) ---\n{t}\n--- END PROJECT INSTRUCTIONS ---"
         ));
     }
     if let Some(t) = read_capped(&workspace.join(CONTEXT_FILE)) {
@@ -152,6 +176,16 @@ pub(crate) fn project_prompt(workspace: &std::path::Path) -> String {
         ));
     }
     out
+}
+
+/// `.croft/pair.<name>.md` for a provider entry, or None when the name is
+/// not a plain word (an entry name must not walk out of `.croft`).
+pub(crate) fn provider_prompt_file(name: &str) -> Option<String> {
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    plain.then(|| format!(".croft/pair.{name}.md"))
 }
 
 /// The instruction of a Save Context turn: the model decides what is worth

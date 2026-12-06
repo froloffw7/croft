@@ -3807,22 +3807,71 @@ fn external_selection_turn_is_read_only_and_scoped() {
 #[test]
 fn project_prompt_reads_the_editable_files() {
     let dir = tempfile::tempdir().unwrap();
-    assert_eq!(project_prompt(dir.path()), "");
+    assert_eq!(project_prompt(dir.path(), None), "");
     std::fs::create_dir_all(dir.path().join(".croft")).unwrap();
     std::fs::write(dir.path().join(".croft/pair.md"), "Prefer small diffs.\n").unwrap();
     std::fs::write(dir.path().join("CONTEXT.md"), "  \n").unwrap();
-    let p = project_prompt(dir.path());
+    let p = project_prompt(dir.path(), None);
     assert!(p.contains("PROJECT INSTRUCTIONS") && p.contains("Prefer small diffs."));
     assert!(
         !p.contains("SAVED CONTEXT"),
         "a blank CONTEXT.md adds nothing"
     );
     std::fs::write(dir.path().join("CONTEXT.md"), "## Goal\nport to vulkan\n").unwrap();
-    let p = project_prompt(dir.path());
+    let p = project_prompt(dir.path(), None);
     assert!(p.contains("SAVED CONTEXT") && p.contains("port to vulkan"));
     // A huge file is cut, not sent whole in every request.
     std::fs::write(dir.path().join("CONTEXT.md"), "z".repeat(100_000)).unwrap();
-    assert!(project_prompt(dir.path()).len() < 60_000);
+    assert!(project_prompt(dir.path(), None).len() < 60_000);
+}
+
+/// A server's own instructions (text and file) and `.croft/pair.<server>.md`
+/// ride after the shared ones, in that order; another server's file and an
+/// entry name that is not a plain word add nothing.
+#[test]
+fn project_prompt_adds_the_servers_own_instructions() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".croft")).unwrap();
+    std::fs::write(dir.path().join("ru.md"), "Keep code as is.\n").unwrap();
+    std::fs::write(dir.path().join(".croft/pair.md"), "SHARED\n").unwrap();
+    std::fs::write(dir.path().join(".croft/pair.fastflow.md"), "LOCALFILE\n").unwrap();
+    std::fs::write(dir.path().join(".croft/pair.other.md"), "NOT-MINE\n").unwrap();
+    let list = super::providers::parse(
+        "[fastflow]\nbase_url = \"http://localhost:52625\"\n\
+         instructions = \"Отвечай по-русски.\"\ninstructions_file = \"ru.md\"\n",
+    )
+    .unwrap();
+    let p = project_prompt(dir.path(), list.first());
+    let at = |needle: &str| {
+        p.find(needle)
+            .unwrap_or_else(|| panic!("{needle} missing in {p}"))
+    };
+    assert!(at("Отвечай по-русски.") < at("Keep code as is."));
+    assert!(at("Keep code as is.") < at("SHARED"));
+    assert!(at("SHARED") < at("LOCALFILE"));
+    assert!(!p.contains("NOT-MINE"));
+    // Without the provider only the shared file is read.
+    let q = project_prompt(dir.path(), None);
+    assert!(q.contains("SHARED") && !q.contains("LOCALFILE") && !q.contains("Отвечай"));
+    assert_eq!(super::provider::provider_prompt_file("../x"), None);
+    assert_eq!(
+        super::provider::provider_prompt_file("fast-flow_2").as_deref(),
+        Some(".croft/pair.fast-flow_2.md")
+    );
+}
+
+/// `~/` in `instructions_file` is the home directory.
+#[test]
+fn instructions_file_expands_the_home_directory() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("ru.md"), "HOMEFILE").unwrap();
+    let list = super::providers::parse(
+        "[s]\nbase_url = \"http://localhost:1\"\ninstructions_file = \"~/ru.md\"\n",
+    )
+    .unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let got = list[0].instructions_text_in(ws.path(), Some(home.path().to_path_buf()));
+    assert_eq!(got.as_deref(), Some("HOMEFILE"));
 }
 
 /// The save instruction names the sections and, when a file exists, asks for

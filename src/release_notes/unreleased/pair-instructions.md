@@ -1,0 +1,1 @@
+feature: A navigator server can carry its own standing instructions: `instructions = "..."` and `instructions_file = "path"` in its providers.toml entry (`~/` is the home directory, a relative path is the workspace's), and `.croft/pair.<server>.md` in a workspace adds to them for that server alone. They ride in the system prompt after the protocol, before `.croft/pair.md`.
