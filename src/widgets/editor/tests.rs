@@ -24080,4 +24080,18 @@ fn focused_reply_field_owns_the_caret() {
     e.comment_focus = None;
     (&mut e as &mut Editor).render(area, &mut buf);
     assert_ne!(e.cursor_screen_pos().map(|p| p.1), Some(4));
+
+#[test]
+fn text_hit_stops_at_the_horizontal_scrollbar() {
+    let mut e = editor_with("a".repeat(500).as_str());
+    render_at(&mut e, 30, 6);
+    let bar = e.last_hscrollbar;
+    assert!(bar.width > 0 && bar.height > 0, "a long line shows the bar");
+    let col = e.last_inner.x + e.last_gutter_width + 2;
+    assert!(
+        e.text_hit(col, e.last_inner.y),
+        "the first text row is text"
+    );
+    assert!(!e.text_hit(col, bar.y), "the bar row keeps the arrow");
+    assert!(!e.text_hit(bar.x + 1, bar.y));
 }
