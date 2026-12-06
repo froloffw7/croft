@@ -390,21 +390,30 @@ fn comment_boxes_can_be_walked_backwards_and_say_where_you_are() {
     );
     let focused = |app: &App| app.editor.comment_focus.as_ref().map(|f| f.id);
     // From the top, backwards wraps to the last box.
-    app.handle_key(key(KeyCode::F(4), KeyModifiers::SHIFT)).unwrap();
+    app.handle_key(key(KeyCode::F(4), KeyModifiers::SHIFT))
+        .unwrap();
     assert_eq!((focused(&app), app.editor.cursor_row), (Some(3), 5));
     assert_eq!(app.status, "Comment 3 of 3");
-    app.handle_key(key(KeyCode::F(4), KeyModifiers::SHIFT)).unwrap();
+    app.handle_key(key(KeyCode::F(4), KeyModifiers::SHIFT))
+        .unwrap();
     assert_eq!(focused(&app), Some(2));
     assert_eq!(app.status, "Comment 2 of 3");
     // Forward again, then Tab / Shift+Tab from inside the reply field.
-    app.handle_key(key(KeyCode::F(4), KeyModifiers::NONE)).unwrap();
+    app.handle_key(key(KeyCode::F(4), KeyModifiers::NONE))
+        .unwrap();
     assert_eq!(focused(&app), Some(3));
-    app.handle_key(key(KeyCode::BackTab, KeyModifiers::SHIFT)).unwrap();
+    app.handle_key(key(KeyCode::BackTab, KeyModifiers::SHIFT))
+        .unwrap();
     assert_eq!(focused(&app), Some(2));
-    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
     assert_eq!(focused(&app), Some(3));
-    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
-    assert_eq!((focused(&app), app.status.as_str()), (Some(1), "Comment 1 of 3"));
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        (focused(&app), app.status.as_str()),
+        (Some(1), "Comment 1 of 3")
+    );
 }
 
 /// The navigator note popup: opens when the caret LANDS on a noted line

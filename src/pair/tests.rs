@@ -3846,7 +3846,11 @@ fn later_fences_keep_snapshot_coordinates() {
     let fence = |start: (usize, usize), end: (usize, usize), body: &str| {
         apply_fence_event(
             &state,
-            FenceEvent::EditStart { file: String::from("demo.txt"), start, end },
+            FenceEvent::EditStart {
+                file: String::from("demo.txt"),
+                start,
+                end,
+            },
         );
         apply_fence_event(&state, FenceEvent::EditBody(body.to_string()));
         apply_fence_event(&state, FenceEvent::EditEnd);
@@ -3854,7 +3858,13 @@ fn later_fences_keep_snapshot_coordinates() {
     // "b" (row 1) becomes three rows; then "d" (row 3 of the SNAPSHOT) becomes "D".
     fence((1, 0), (1, 1), "B1\nB2\nB3");
     fence((3, 0), (3, 1), "D");
-    let doc = state.lock().unwrap().session.doc_text("demo.txt").unwrap().to_string();
+    let doc = state
+        .lock()
+        .unwrap()
+        .session
+        .doc_text("demo.txt")
+        .unwrap()
+        .to_string();
     assert_eq!(doc, "a\nB1\nB2\nB3\nc\nD\ne");
     stop.store(true, Ordering::Relaxed);
     pump.join().unwrap();
@@ -3871,7 +3881,11 @@ fn an_overlapping_fence_is_rejected_and_the_rest_applies() {
     let fence = |start: (usize, usize), end: (usize, usize), body: &str| {
         apply_fence_event(
             &state,
-            FenceEvent::EditStart { file: String::from("demo.txt"), start, end },
+            FenceEvent::EditStart {
+                file: String::from("demo.txt"),
+                start,
+                end,
+            },
         );
         apply_fence_event(&state, FenceEvent::EditBody(body.to_string()));
         apply_fence_event(&state, FenceEvent::EditEnd);
@@ -3897,7 +3911,11 @@ fn the_users_typing_shifts_fences_and_stales_the_lines_it_touches() {
     let (state, stop, pump) = pumped_state(&harness);
     state.lock().unwrap().begin_turn("demo.txt", text, false);
     assert!(wait_live(&state, "demo.txt"));
-    harness.owner.lock().unwrap().local_change("demo.txt", "X\na\nb\nc\nd");
+    harness
+        .owner
+        .lock()
+        .unwrap()
+        .local_change("demo.txt", "X\na\nb\nc\nd");
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         {
@@ -3912,7 +3930,11 @@ fn the_users_typing_shifts_fences_and_stales_the_lines_it_touches() {
     let fence = |start: (usize, usize), end: (usize, usize), body: &str| {
         apply_fence_event(
             &state,
-            FenceEvent::EditStart { file: String::from("demo.txt"), start, end },
+            FenceEvent::EditStart {
+                file: String::from("demo.txt"),
+                start,
+                end,
+            },
         );
         apply_fence_event(&state, FenceEvent::EditBody(body.to_string()));
         apply_fence_event(&state, FenceEvent::EditEnd);
@@ -3936,20 +3958,31 @@ fn a_note_row_is_counted_against_the_snapshot() {
     state.lock().unwrap().begin_turn("demo.txt", text, false);
     apply_fence_event(
         &state,
-        FenceEvent::EditStart { file: String::from("demo.txt"), start: (0, 0), end: (0, 1) },
+        FenceEvent::EditStart {
+            file: String::from("demo.txt"),
+            start: (0, 0),
+            end: (0, 1),
+        },
     );
     apply_fence_event(&state, FenceEvent::EditBody(String::from("A1\nA2\nA3")));
     apply_fence_event(&state, FenceEvent::EditEnd);
     apply_fence_event(
         &state,
-        FenceEvent::NoteStart { file: String::from("demo.txt"), row: 2 },
+        FenceEvent::NoteStart {
+            file: String::from("demo.txt"),
+            row: 2,
+        },
     );
     apply_fence_event(&state, FenceEvent::NoteBody(String::from("look")));
     apply_fence_event(&state, FenceEvent::NoteEnd);
     let st = state.lock().unwrap();
     let lines = st.doc_lines("demo.txt").unwrap();
     let off = st.notes.last().unwrap().offset;
-    assert_eq!(position(&lines, off).0, 4, "snapshot row 2 (\"c\") is row 4 now: {lines:?}");
+    assert_eq!(
+        position(&lines, off).0,
+        4,
+        "snapshot row 2 (\"c\") is row 4 now: {lines:?}"
+    );
     drop(st);
     stop.store(true, Ordering::Relaxed);
     pump.join().unwrap();

@@ -1,7 +1,7 @@
 //! Dispatch requests and notifications to individual handlers.
 use std::any::TypeId;
 use std::collections::HashMap;
-use std::future::{ready, Future};
+use std::future::{Future, ready};
 use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::task::{Context, Poll};

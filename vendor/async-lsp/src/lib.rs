@@ -53,30 +53,30 @@
 //!   *Disabled by default.*
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
-use std::any::{type_name, Any};
+use std::any::{Any, type_name};
 use std::collections::HashMap;
-use std::future::{poll_fn, Future};
+use std::future::{Future, poll_fn};
 use std::marker::PhantomData;
 use std::ops::ControlFlow;
 use std::pin::Pin;
-use std::task::{ready, Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::{fmt, io};
 
 use futures::channel::{mpsc, oneshot};
 use futures::io::BufReader;
 use futures::stream::FuturesUnordered;
 use futures::{
-    pin_mut, select_biased, AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite,
-    AsyncWriteExt, FutureExt, SinkExt, StreamExt,
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, FutureExt,
+    SinkExt, StreamExt, pin_mut, select_biased,
 };
+use lsp_types::NumberOrString;
 use lsp_types::notification::Notification;
 use lsp_types::request::Request;
-use lsp_types::NumberOrString;
 use pin_project_lite::pin_project;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 use serde_json::Value as JsonValue;
+use serde_json::value::RawValue;
 use thiserror::Error;
 use tower_service::Service;
 
@@ -850,9 +850,11 @@ impl<T: DeserializeOwned> Future for PeerSocketRequestFuture<T> {
     type Output = Result<T>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let resp = ready!(Pin::new(&mut self.rx)
-            .poll(cx)
-            .map_err(|_| Error::ServiceStopped))?;
+        let resp = ready!(
+            Pin::new(&mut self.rx)
+                .poll(cx)
+                .map_err(|_| Error::ServiceStopped)
+        )?;
         Poll::Ready(match resp.error {
             None => Ok(serde_json::from_str(response_result(resp.result).get())?),
             Some(err) => Err(Error::Response(err)),

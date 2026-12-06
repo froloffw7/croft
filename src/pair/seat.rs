@@ -261,6 +261,7 @@ pub(crate) fn seat_pilot(
 /// guest seat and pump as the claude transport, but no child — a worker
 /// owns the conversation (the endpoint is stateless) and runs one blocking
 /// [`local::stream_turn`] per queued turn body.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn seat_local(
     socket: &Path,
     history: Option<PathBuf>,

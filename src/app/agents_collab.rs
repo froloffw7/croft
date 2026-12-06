@@ -1515,7 +1515,8 @@ impl App {
                     {
                         let since = self.pair.reply_since;
                         let folded = self
-                            .pair.host
+                            .pair
+                            .host
                             .as_ref()
                             .is_some_and(|h| !h.fold_notes_into(id, since).is_empty());
                         if folded {
@@ -4067,10 +4068,29 @@ fn is_server_failure(err: &str) -> bool {
         return false;
     }
     [
-        "connection", "refused", "timed out", "timeout", "ceiling", "unreachable",
-        "dns", "overloaded", "unavailable", "busy", "rate limit", "status 429",
-        "status 500", "status 502", "status 503", "status 504", "trains on request data",
-        " 429", " 500", " 502", " 503", " 504", "io:",
+        "connection",
+        "refused",
+        "timed out",
+        "timeout",
+        "ceiling",
+        "unreachable",
+        "dns",
+        "overloaded",
+        "unavailable",
+        "busy",
+        "rate limit",
+        "status 429",
+        "status 500",
+        "status 502",
+        "status 503",
+        "status 504",
+        "trains on request data",
+        " 429",
+        " 500",
+        " 502",
+        " 503",
+        " 504",
+        "io:",
     ]
     .iter()
     .any(|k| e.contains(k))
@@ -4082,8 +4102,12 @@ mod fallback_tests {
 
     #[test]
     fn server_failures_are_told_from_model_failures() {
-        assert!(is_server_failure("local endpoint http://127.0.0.1:52625/v1: io: Connection refused"));
-        assert!(is_server_failure("turn exceeded the 10 minute ceiling (raise it with `croft pair --timeout <seconds>`)"));
+        assert!(is_server_failure(
+            "local endpoint http://127.0.0.1:52625/v1: io: Connection refused"
+        ));
+        assert!(is_server_failure(
+            "turn exceeded the 10 minute ceiling (raise it with `croft pair --timeout <seconds>`)"
+        ));
         assert!(is_server_failure("status 503: overloaded"));
         assert!(!is_server_failure("reply truncated at 16384 tokens"));
         assert!(!is_server_failure("the model answered nothing"));

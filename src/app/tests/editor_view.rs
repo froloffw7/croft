@@ -2746,7 +2746,11 @@ fn the_pointer_is_a_hand_over_a_comment_box_but_an_i_beam_over_its_reply() {
             )
         })
         .expect("a footer row");
-    assert_eq!(app.pointer_shape_at(text_x + 2, footer), Text, "reply field");
+    assert_eq!(
+        app.pointer_shape_at(text_x + 2, footer),
+        Text,
+        "reply field"
+    );
     let ignore_x = (area.x..area.x + area.width)
         .find(|&x| buf[(x, footer)].symbol() == "\u{2715}")
         .expect("the Ignore button");
@@ -3232,7 +3236,8 @@ fn wheeling_a_tall_box_under_the_sticky_band_is_monotonic() {
         .map(|i| format!("point {i}"))
         .collect::<Vec<_>>()
         .join("\n");
-    app.pair.navigator_notes
+    app.pair
+        .navigator_notes
         .insert("switcher.cpp".into(), vec![(1, 171, body)]);
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
     term.draw(|fr| app.render(fr)).unwrap();

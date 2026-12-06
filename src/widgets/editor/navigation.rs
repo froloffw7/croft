@@ -799,7 +799,7 @@ impl Editor {
             line += 1;
         }
         last
-}
+    }
 
     /// Scroll the non-wrap view down just enough that comment box `id` is in
     /// view (its anchor line stays visible, so the caret keeps its row). A

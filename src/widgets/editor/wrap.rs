@@ -337,10 +337,7 @@ impl Editor {
                     .fg(Color::Red)
                     .bg(self.theme.sticky_scroll_bg()),
             ));
-            spans.push(Span::styled(
-                " \u{2715} Hide ",
-                dim,
-            ));
+            spans.push(Span::styled(" \u{2715} Hide ", dim));
             spans.push(Span::styled("\u{256f}", accent));
             Line::from(spans)
         };

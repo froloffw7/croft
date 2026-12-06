@@ -4627,7 +4627,10 @@ fn choosing_a_model_on_another_server_moves_the_seat_there() {
     let id = picker.rows[1].id.clone();
     app.set_navigator_model(&id);
     let record = crate::session::read_pair_record(&app.pair.record_path).unwrap();
-    assert_eq!(record.name, "opencode", "a seat named after its server follows it");
+    assert_eq!(
+        record.name, "opencode",
+        "a seat named after its server follows it"
+    );
     assert_eq!(record.model.as_deref(), Some("glm-5.3-flash"));
     assert_eq!(
         record.base_url.as_deref(),
@@ -4753,7 +4756,9 @@ fn context_notes_lose_a_wrapping_fence() {
 /// it, Esc leaves the seat alone.
 #[test]
 fn a_failed_turn_offers_the_fallback_and_enter_takes_it() {
-    let _file = crate::pair::providers::FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file = crate::pair::providers::FILE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.pair.record_path = tmp.path().join("x.pair.json");
@@ -4781,18 +4786,28 @@ fn a_failed_turn_offers_the_fallback_and_enter_takes_it() {
     )
     .unwrap();
     // The seat's own entry is skipped; a model-side failure offers nothing.
-    assert!(app.next_fallback("reply truncated at 16384 tokens").is_none());
-    let (label, id) = app.next_fallback("io: Connection refused").expect("an offer");
+    assert!(
+        app.next_fallback("reply truncated at 16384 tokens")
+            .is_none()
+    );
+    let (label, id) = app
+        .next_fallback("io: Connection refused")
+        .expect("an offer");
     assert_eq!(label, "switch to opencode/glm-5.3-flash");
     app.show_error_card_with_offer("t", "io: Connection refused", &label, &id);
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
     let record = crate::session::read_pair_record(&app.pair.record_path).unwrap();
     assert_eq!(record.model.as_deref(), Some("qwen"), "Esc stays");
     app.show_error_card_with_offer("t", "io: Connection refused", &label, &id);
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     let record = crate::session::read_pair_record(&app.pair.record_path).unwrap();
     assert_eq!(record.model.as_deref(), Some("glm-5.3-flash"));
-    assert_eq!(record.base_url.as_deref(), Some("https://opencode.ai/inference/go/v1"));
+    assert_eq!(
+        record.base_url.as_deref(),
+        Some("https://opencode.ai/inference/go/v1")
+    );
     assert!(app.message_card.is_none());
     let _ = std::fs::remove_file(crate::pair::providers::path());
 }

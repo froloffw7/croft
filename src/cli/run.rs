@@ -487,10 +487,15 @@ impl Cli {
                         .or_else(|| recorded!(frequency_penalty)),
                     fallback: if !fallback.is_empty() {
                         fallback
-                    } else if let Some(p) = listed.as_ref().filter(|p| !p.tuning.fallback.is_empty()) {
+                    } else if let Some(p) =
+                        listed.as_ref().filter(|p| !p.tuning.fallback.is_empty())
+                    {
                         p.tuning.fallback.clone()
                     } else if inherit {
-                        current.as_ref().map(|r| r.tuning.fallback.clone()).unwrap_or_default()
+                        current
+                            .as_ref()
+                            .map(|r| r.tuning.fallback.clone())
+                            .unwrap_or_default()
                     } else {
                         Vec::new()
                     },

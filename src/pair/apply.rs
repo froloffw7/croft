@@ -223,7 +223,11 @@ pub(super) fn apply_fence_event(state: &Mutex<PairState>, event: FenceEvent) {
                     let snap_lines: Vec<String> =
                         map.text().split('\n').map(String::from).collect();
                     let p = note_offset(&snap_lines, row);
-                    let live: usize = lines.iter().map(|l| l.len() + 1).sum::<usize>().saturating_sub(1);
+                    let live: usize = lines
+                        .iter()
+                        .map(|l| l.len() + 1)
+                        .sum::<usize>()
+                        .saturating_sub(1);
                     map.map_point(p).min(live)
                 }
                 None => note_offset(&lines, row),

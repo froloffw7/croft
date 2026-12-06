@@ -160,7 +160,13 @@ impl App {
             // Line breaks become spaces: dropping them glued the last word
             // of one line to the first of the next.
             s.chars()
-                .map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c })
+                .map(|c| {
+                    if matches!(c, '\n' | '\r' | '\t') {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
                 .filter(|c| !c.is_control())
                 .for_each(|c| prompt.push_char(c));
             return true;

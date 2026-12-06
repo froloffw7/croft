@@ -119,7 +119,11 @@ impl SnapMap {
             if op.user && !op.stale && a < b && a <= op.s0 && op.s1 <= b {
                 continue;
             }
-            return Err(if op.user { Reject::Stale } else { Reject::Overlap });
+            return Err(if op.user {
+                Reject::Stale
+            } else {
+                Reject::Overlap
+            });
         }
         Ok(())
     }
@@ -127,10 +131,13 @@ impl SnapMap {
     /// Record a model edit over `[a, b)` (its text, still empty, grows with
     /// [`Self::grow`]) and return its id with the current range it replaces.
     /// Refused when [`Self::check`] refuses.
-    pub(crate) fn add_model(&mut self, a: usize, b: usize) -> Result<(u64, (usize, usize)), Reject> {
+    pub(crate) fn add_model(
+        &mut self,
+        a: usize,
+        b: usize,
+    ) -> Result<(u64, (usize, usize)), Reject> {
         self.check(a, b)?;
-        let absorbed =
-            |o: &Op| o.user && !o.stale && a < b && overlaps(o, a, b);
+        let absorbed = |o: &Op| o.user && !o.stale && a < b && overlaps(o, a, b);
         // Measured before the user edits this range swallows are dropped:
         // their changes are part of the text this fence replaces (the
         // ones ending exactly at `b` included).
@@ -183,7 +190,13 @@ impl SnapMap {
     /// The user (or any other participant) replaced `deleted` bytes at
     /// current offset `at` with `inserted` bytes. `active` is the id of the
     /// edit still streaming, which keeps its id if this lands on it.
-    pub(crate) fn user_edit(&mut self, at: usize, deleted: usize, inserted: usize, active: Option<u64>) {
+    pub(crate) fn user_edit(
+        &mut self,
+        at: usize,
+        deleted: usize,
+        inserted: usize,
+        active: Option<u64>,
+    ) {
         let (u, v) = (at, at + deleted);
         // Where each op sits now: its current extent, in list order.
         let mut extents = Vec::with_capacity(self.ops.len());
@@ -226,7 +239,9 @@ impl SnapMap {
         let before: isize = self.ops[..first].iter().map(Op::delta).sum();
         let upto: isize = self.ops[..=last].iter().map(Op::delta).sum();
         let (lo, hi) = (Self::apply(cl, -before), Self::apply(ch, -upto));
-        let stale = touched.iter().any(|&i| !self.ops[i].user || self.ops[i].stale);
+        let stale = touched
+            .iter()
+            .any(|&i| !self.ops[i].user || self.ops[i].stale);
         let id = active
             .filter(|a| touched.iter().any(|&i| self.ops[i].id == *a))
             .unwrap_or(self.ops[first].id);
@@ -281,7 +296,13 @@ mod tests {
         }
     }
 
-    fn apply_to(map: &mut SnapMap, cur: &mut String, a: usize, b: usize, text: &str) -> Result<(), Reject> {
+    fn apply_to(
+        map: &mut SnapMap,
+        cur: &mut String,
+        a: usize,
+        b: usize,
+        text: &str,
+    ) -> Result<(), Reject> {
         let (id, (s, e)) = map.add_model(a, b)?;
         cur.replace_range(s..e, text);
         map.grow(id, text.len());
@@ -306,8 +327,14 @@ mod tests {
         let mut map = SnapMap::new(s);
         let mut cur = s.to_string();
         apply_to(&mut map, &mut cur, 2, 5, "XX").unwrap();
-        assert_eq!(apply_to(&mut map, &mut cur, 4, 7, "Y"), Err(Reject::Overlap));
-        assert_eq!(apply_to(&mut map, &mut cur, 3, 3, "Y"), Err(Reject::Overlap));
+        assert_eq!(
+            apply_to(&mut map, &mut cur, 4, 7, "Y"),
+            Err(Reject::Overlap)
+        );
+        assert_eq!(
+            apply_to(&mut map, &mut cur, 3, 3, "Y"),
+            Err(Reject::Overlap)
+        );
         // An insertion on the edge of the edited range is fine.
         apply_to(&mut map, &mut cur, 5, 5, "|").unwrap();
         apply_to(&mut map, &mut cur, 8, 9, "Z").unwrap();
@@ -381,7 +408,10 @@ mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self, n: usize) -> usize {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((self.0 >> 33) as usize) % n.max(1)
         }
     }
@@ -402,7 +432,11 @@ mod tests {
             let mut taken: Vec<(usize, usize)> = Vec::new();
             for _ in 0..8 {
                 let a = rng.next(s.len() + 1);
-                let b = if rng.next(3) == 0 { a } else { (a + rng.next(6)).min(s.len()) };
+                let b = if rng.next(3) == 0 {
+                    a
+                } else {
+                    (a + rng.next(6)).min(s.len())
+                };
                 let text: String = (0..rng.next(5)).map(|_| '#').collect();
                 let clash = taken.iter().any(|&(c, d)| {
                     if a == b {
@@ -421,7 +455,11 @@ mod tests {
                     }
                     Err(_) => assert!(clash, "round {round}: {a}..{b} refused without an overlap"),
                 }
-                assert_eq!(cur, reference.text(), "round {round} after {a}..{b} {text:?}");
+                assert_eq!(
+                    cur,
+                    reference.text(),
+                    "round {round} after {a}..{b} {text:?}"
+                );
             }
         }
     }
@@ -442,7 +480,14 @@ mod tests {
                 if rng.next(2) == 0 {
                     let (a, b) = {
                         let a = rng.next(n + 1);
-                        (a, if rng.next(3) == 0 { a } else { (a + rng.next(5)).min(n) })
+                        (
+                            a,
+                            if rng.next(3) == 0 {
+                                a
+                            } else {
+                                (a + rng.next(5)).min(n)
+                            },
+                        )
                     };
                     let len = rng.next(4);
                     if let Ok((id, (cs, ce))) = map.add_model(a, b) {
@@ -458,7 +503,11 @@ mod tests {
                 }
                 for (pos, cell) in cells.iter().enumerate() {
                     if let Some(i) = cell {
-                        assert_eq!(map.map_point(*i), pos, "round {round} step {step}: char {i}");
+                        assert_eq!(
+                            map.map_point(*i),
+                            pos,
+                            "round {round} step {step}: char {i}"
+                        );
                     }
                 }
             }

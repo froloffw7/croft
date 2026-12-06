@@ -5191,7 +5191,10 @@ fn comment_box_renders_unnumbered_rows_between_lines() {
     assert!(row_text(2).contains("navigator"), "title names the author");
     assert!(row_text(3).contains("tighten this"), "body renders");
     assert!(row_text(4).contains("Hide"), "footer has the button");
-    assert!(row_text(4).contains("Forget"), "footer has the forget button");
+    assert!(
+        row_text(4).contains("Forget"),
+        "footer has the forget button"
+    );
     let gutter = e.last_gutter_width;
     for y in 2..=4u16 {
         let g: String = (0..gutter)
@@ -23927,7 +23930,6 @@ fn wheeling_up_reaches_a_tall_comment_box_above_the_caret() {
     );
 }
 
-
 /// Ignore is red, and the `you:` label of an echoed reply gets its own colour.
 #[test]
 fn comment_box_colours_forget_hide_and_you_label() {
@@ -24164,7 +24166,10 @@ fn wrap_wheeling_down_walks_through_a_tall_comment_box() {
         }
         missing.extend((0..40).filter(|i| !seen.contains(i)).map(|i| (caret, i)));
     }
-    assert!(missing.is_empty(), "never on screen (caret row, point): {missing:?}");
+    assert!(
+        missing.is_empty(),
+        "never on screen (caret row, point): {missing:?}"
+    );
 }
 
 /// Wheeling through a box taller than the window moves the view one row per
@@ -24215,8 +24220,16 @@ fn wheeling_through_a_tall_box_is_monotonic() {
                 render_once(&mut e, area);
                 let now = (top(&e), e.cursor_row);
                 trace.push((down, prev, now));
-                let ok_top = if down { now.0 >= prev.0 } else { now.0 <= prev.0 };
-                let ok_caret = if down { now.1 >= prev.1 } else { now.1 <= prev.1 };
+                let ok_top = if down {
+                    now.0 >= prev.0
+                } else {
+                    now.0 <= prev.0
+                };
+                let ok_caret = if down {
+                    now.1 >= prev.1
+                } else {
+                    now.1 <= prev.1
+                };
                 assert!(
                     ok_top && ok_caret,
                     "wrap={wrap} caret={caret} step {step} down={down}: (top,caret) {prev:?} -> {now:?}\n{:?}",

@@ -111,7 +111,10 @@ mod tests {
             b"\x1b]22;left_ptr\x1b\\"
         );
         assert_eq!(PointerShape::Text.set_sequence(x), b"\x1b]22;xterm\x1b\\");
-        assert_eq!(PointerShape::Pointer.set_sequence(x), b"\x1b]22;hand2\x1b\\");
+        assert_eq!(
+            PointerShape::Pointer.set_sequence(x),
+            b"\x1b]22;hand2\x1b\\"
+        );
         assert_eq!(
             PointerShape::ResizeCols.set_sequence(x),
             b"\x1b]22;sb_h_double_arrow\x1b\\"
@@ -130,7 +133,10 @@ mod tests {
             b"\x1b]22;default\x1b\\"
         );
         assert_eq!(PointerShape::Text.set_sequence(c), b"\x1b]22;text\x1b\\");
-        assert_eq!(PointerShape::Pointer.set_sequence(c), b"\x1b]22;pointer\x1b\\");
+        assert_eq!(
+            PointerShape::Pointer.set_sequence(c),
+            b"\x1b]22;pointer\x1b\\"
+        );
         assert_eq!(
             PointerShape::ResizeCols.set_sequence(c),
             b"\x1b]22;ew-resize\x1b\\"

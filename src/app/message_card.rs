@@ -18,7 +18,13 @@ impl App {
     }
 
     /// An error card that also offers `label`; Enter takes the offer.
-    pub(super) fn show_error_card_with_offer(&mut self, title: &str, text: &str, label: &str, id: &str) {
+    pub(super) fn show_error_card_with_offer(
+        &mut self,
+        title: &str,
+        text: &str,
+        label: &str,
+        id: &str,
+    ) {
         let mut card = MessageCard::new(title, text);
         card.offer = Some(crate::widgets::message_card::Offer {
             label: label.to_string(),
