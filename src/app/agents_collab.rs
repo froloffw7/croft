@@ -1209,7 +1209,23 @@ impl App {
         // A picker row is "<server>\u{1}<model>"; the server is empty
         // without a providers.toml.
         let (server, model) = row_id.split_once('\u{1}').unwrap_or(("", row_id));
-        let Some(mut record) = crate::session::read_pair_record(&self.pair.record_path) else {
+        let existing = crate::session::read_pair_record(&self.pair.record_path);
+        let fresh = existing.is_none();
+        let Some(mut record) = existing.or_else(|| {
+            // No seat yet, but a server was chosen from providers.toml: the
+            // choice itself seats the navigator there, so `croft pair` is not
+            // needed first.
+            (!server.is_empty()).then(|| crate::session::PairRecord {
+                model: None,
+                name: server.to_string(),
+                enabled: true,
+                task: None,
+                provider: Some(String::from("local")),
+                base_url: None,
+                context: None,
+                tuning: Default::default(),
+            })
+        }) else {
             self.status = String::from("Navigator: no seat is configured");
             return;
         };
@@ -1226,6 +1242,9 @@ impl App {
             record.tuning = p.tuning;
         }
         record.model = Some(model.to_string());
+        if fresh && let Some(dir) = self.pair.record_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         if let Err(e) = crate::session::write_pair_record(&self.pair.record_path, &record) {
             self.status = format!("Navigator: cannot save the model: {e}");
             return;
@@ -1748,6 +1767,12 @@ impl App {
     /// activation check seat or unseat the pilot (within a second).
     pub(super) fn toggle_navigator(&mut self) {
         let current = crate::session::read_pair_record(&self.pair.record_path);
+        // With servers in providers.toml and no seat yet, "on" means choosing
+        // where: the picker seats the navigator on the pick.
+        if current.is_none() && !crate::pair::providers::load().is_empty() {
+            self.choose_navigator_model();
+            return;
+        }
         let enabled = !current.as_ref().is_some_and(|r| r.enabled);
         let record = crate::session::PairRecord {
             model: current.as_ref().and_then(|r| r.model.clone()),
