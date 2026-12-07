@@ -4626,6 +4626,13 @@ fn a_pick_from_providers_toml_seats_the_navigator_without_croft_pair() {
     );
     assert_eq!(record.model.as_deref(), Some("qwen"));
     assert_eq!(record.tuning.timeout, Some(3600));
+    // A seat that wore the default `claude` name takes the picked server's name.
+    let mut stale = record.clone();
+    stale.name = String::from("claude");
+    crate::session::write_pair_record(&app.pair.record_path, &stale).unwrap();
+    app.set_navigator_model("fastflow\u{1}qwen");
+    let record = crate::session::read_pair_record(&app.pair.record_path).unwrap();
+    assert_eq!(record.name, "fastflow");
     let _ = std::fs::remove_file(crate::pair::providers::path());
 }
 

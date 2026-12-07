@@ -1236,6 +1236,13 @@ impl App {
             };
             // A server switch starts that server fresh: its address, limits
             // and wire, never the previous one's.
+            // The caret wears the server's name, unless the user picked a
+            // name of their own (anything but a default or another server's).
+            let stock = matches!(record.name.as_str(), "" | "claude" | "local")
+                || crate::pair::providers::find(&record.name).is_some();
+            if stock {
+                record.name = server.to_string();
+            }
             record.provider = Some(String::from("local"));
             record.base_url = Some(p.base_url);
             record.context = p.context;
