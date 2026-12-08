@@ -2102,6 +2102,18 @@ fn loch_chrome_seam_minimap_column_modal_scrim_and_layout_icons() {
     assert_eq!(seam(&mut app), t.accent());
 }
 
+/// With the terminal maximized the editor is not on screen: the cells where
+/// its text (or a navigator's comment) was drawn last frame are arrow again.
+#[test]
+fn a_maximized_terminal_leaves_no_editor_pointer_shapes() {
+    use crate::pointer_shape::PointerShape::{Arrow, Text};
+    let (mut app, _tmp, col, row) = app_with_open_file_and_editor_cell();
+    assert_eq!(app.pointer_shape_at(col, row), Text, "fixture: editor text");
+    app.show_terminal = true;
+    app.terminal_maximized = true;
+    assert_eq!(app.pointer_shape_at(col, row), Arrow, "editor covered");
+}
+
 /// A navigator's comment box takes the hand over its body and its Ignore
 /// button; the footer's reply field keeps the I-beam, as in the editor.
 #[test]
