@@ -2004,6 +2004,26 @@ impl App {
         self.status = String::from("Navigator comments cleared");
     }
 
+    /// Palette: start the navigator's conversation over. The saved history
+    /// goes (the local conversation, the claude session id), so do the
+    /// comments, and the seat is replaced: its worker keeps the old
+    /// conversation in memory until it is.
+    pub(super) fn new_navigator_conversation(&mut self) {
+        let Some(record) = crate::session::read_pair_record(&self.pair.record_path) else {
+            self.status = String::from("Navigator: no seat is configured");
+            return;
+        };
+        crate::pair::forget_conversation(&self.tree.root, &record.name, record.base_url.as_deref());
+        if let Some(host) = self.pair.host.take() {
+            self.drop_navigator_host(host);
+            self.pair.seated_for = None;
+            self.pair.navigator_down = false;
+            self.pair.last_check = None; // reseat this tick
+        }
+        self.clear_navigator_notes();
+        self.status = String::from("Navigator: new conversation");
+    }
+
     /// Phase D per-tick collab pump (docs/MULTIPLAYER.md): connect lazily,
     /// have guests bootstrap newly opened workspace files, extract local
     /// edits into ops BEFORE applying inbound ones (the echo-storm

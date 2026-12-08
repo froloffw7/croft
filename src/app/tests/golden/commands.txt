@@ -494,10 +494,11 @@
 491 | ChooseNavigatorModel | navigator_choose_model | Navigator: Choose Model |  |  |  |
 492 | ClearNavigatorNotes | navigator_clear_notes | Navigator: Clear Comments |  |  |  |
 493 | SaveNavigatorContext | navigator_save_context | Navigator: Save Context to CONTEXT.md |  |  |  |
-494 | ToggleProactiveNavigator | navigator_toggle_proactive | Navigator: Toggle Proactive Comments |  |  |  |
-495 | NextComment | navigator_next_comment | Navigator: Next Comment |  | F4 | F4 |
-496 | PreviousComment | navigator_previous_comment | Navigator: Previous Comment |  | Shift+F4 | Shift+F4 |
-497 | IgnoreComment | navigator_ignore_comment | Navigator: Hide Comment |  | Cmd+F4 | Ctrl+F4 |
+494 | NewNavigatorConversation | navigator_new_conversation | Navigator: New Conversation |  |  |  |
+495 | ToggleProactiveNavigator | navigator_toggle_proactive | Navigator: Toggle Proactive Comments |  |  |  |
+496 | NextComment | navigator_next_comment | Navigator: Next Comment |  | F4 | F4 |
+497 | PreviousComment | navigator_previous_comment | Navigator: Previous Comment |  | Shift+F4 | Shift+F4 |
+498 | IgnoreComment | navigator_ignore_comment | Navigator: Hide Comment |  | Cmd+F4 | Ctrl+F4 |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

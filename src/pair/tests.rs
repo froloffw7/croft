@@ -3570,6 +3570,22 @@ fn anthropic_model_objects_are_chat_models() {
     assert_eq!(chat, ["claude-x"]);
 }
 
+/// "New Conversation" deletes what the seat would resume: the local
+/// conversation of that server (the claude session id goes with it).
+#[test]
+fn forgetting_the_conversation_deletes_what_the_seat_resumes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let url = "http://localhost:52625/v1";
+    let local = history::local_path(ws, "navigator", url);
+    std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+    std::fs::write(&local, "[]").unwrap();
+    history::forget_conversation(ws, "navigator", Some(url));
+    assert!(!local.exists());
+    // Nothing to forget is not an error.
+    history::forget_conversation(ws, "navigator", None);
+}
+
 /// A conversation resumes on the same server only: a switch to another one
 /// starts empty instead of sending the old transcript there.
 #[test]

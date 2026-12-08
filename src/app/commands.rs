@@ -2523,6 +2523,7 @@ impl App {
             Cmd::ChooseNavigatorModel => self.choose_navigator_model(),
             Cmd::ClearNavigatorNotes => self.clear_navigator_notes(),
             Cmd::SaveNavigatorContext => self.save_navigator_context(),
+            Cmd::NewNavigatorConversation => self.new_navigator_conversation(),
             Cmd::ToggleProactiveNavigator => self.toggle_proactive_navigator(),
             Cmd::NextComment => self.cycle_comment_box(),
             Cmd::PreviousComment => self.cycle_comment_box_back(),
