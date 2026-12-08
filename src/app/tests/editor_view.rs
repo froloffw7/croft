@@ -2591,6 +2591,18 @@ fn the_pointer_is_an_i_beam_over_editor_text_only() {
     assert_eq!(app.pointer_shape_at(0, row), Arrow, "over the sidebar");
 }
 
+/// With the terminal maximized the editor is not on screen: the cells where
+/// its text (or a navigator's comment) was drawn last frame are arrow again.
+#[test]
+fn a_maximized_terminal_leaves_no_editor_pointer_shapes() {
+    use crate::pointer_shape::PointerShape::{Arrow, Text};
+    let (mut app, _tmp, col, row) = app_with_open_file_and_editor_cell();
+    assert_eq!(app.pointer_shape_at(col, row), Text, "fixture: editor text");
+    app.show_terminal = true;
+    app.terminal_maximized = true;
+    assert_eq!(app.pointer_shape_at(col, row), Arrow, "editor covered");
+}
+
 /// A navigator's comment box takes the hand over its body and its Ignore
 /// button; the footer's reply field keeps the I-beam, as in the editor.
 #[test]

@@ -121,6 +121,10 @@ impl App {
         if self.popup_open() || self.context_menu.is_some() {
             return PointerShape::Arrow;
         }
+        // With the editor covered (the terminal fills the column) its last
+        // drawn boxes, text and seams are not on screen: only the terminal
+        // and the sidebar count.
+        let covered = self.show_terminal && self.terminal_maximized;
         // A seam being dragged keeps its arrow wherever the pointer strays.
         let seam = match self.splitter_drag {
             Some(SplitterDrag::Sidebar) => Some(PointerShape::ResizeCols),
@@ -128,6 +132,7 @@ impl App {
             Some(SplitterDrag::EditorSeam(ref seam)) => Some(seam_shape(seam.dir)),
             None if self.sidebar_splitter_hit(col, row) => Some(PointerShape::ResizeCols),
             None if self.panel_splitter_hit(col, row) => Some(PointerShape::ResizeRows),
+            None if covered => None,
             None => self.seam_at(col, row).map(|seam| seam_shape(seam.dir)),
         };
         if let Some(shape) = seam {
@@ -135,12 +140,17 @@ impl App {
         }
         // A navigator's comment box: the hand over its body and Ignore
         // button, the I-beam over the footer's reply field (as in the editor).
-        let box_hit = if self.editor_is_text() {
+        let box_hit = if covered {
+            None
+        } else if self.editor_is_text() {
             self.editor.comment_box_hit(col, row)
         } else {
             None
         }
         .or_else(|| {
+            if covered {
+                return None;
+            }
             self.editor_layout
                 .inactive_groups()
                 .filter(|g| !g.has_non_text_view() && g.markdown_preview.is_none())
@@ -155,10 +165,11 @@ impl App {
         let over_text = self.terminal_inner_at_pos(col, row).is_some()
             || (self.sidebar_view == SidebarView::Remote
                 && rect_contains(self.remote.last_area, col, row))
-            || (self.editor_is_text() && self.editor.text_hit(col, row))
-            || self.editor_layout.inactive_groups().any(|g| {
-                !g.has_non_text_view() && g.markdown_preview.is_none() && g.text_hit(col, row)
-            });
+            || (!covered && self.editor_is_text() && self.editor.text_hit(col, row))
+            || (!covered
+                && self.editor_layout.inactive_groups().any(|g| {
+                    !g.has_non_text_view() && g.markdown_preview.is_none() && g.text_hit(col, row)
+                }));
         if over_text {
             PointerShape::Text
         } else {
