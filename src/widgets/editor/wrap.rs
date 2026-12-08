@@ -168,6 +168,11 @@ impl Editor {
         let bw = bw.max(8);
         let mut out = Vec::new();
         for line in body.split('\n') {
+            // A tab is one buffer cell but the terminal jumps to its next
+            // stop, shifting the rest of the row (and the right border with
+            // it): code in a reply arrives with tabs. Control characters
+            // would do the same.
+            let line = &expand_tabs(line);
             let chars: Vec<char> = line.chars().collect();
             for &(s, e) in &wrap_segments(line, bw) {
                 out.push(chars[s..e].iter().collect());
@@ -332,6 +337,12 @@ impl Editor {
         }
         let inner = self.last_inner;
         if row < inner.y || col < inner.x {
+            return None;
+        }
+        // Only the box itself is a target: not the blank gutter to its left
+        // nor the cells right of it.
+        let box_x = inner.x + self.last_gutter_width + 1;
+        if col < box_x || usize::from(col - box_x) >= self.visible_text_width() {
             return None;
         }
         let VisRow::Box { box_idx, box_row } =
@@ -714,4 +725,29 @@ pub(super) fn wrap_segments(line: &str, width: usize) -> Vec<(usize, usize)> {
         segs.push((start, end));
         (start, start_byte) = (end, end_byte);
     }
+}
+
+/// `line` with tabs widened to the next multiple of four columns and other
+/// control characters shown as a space.
+fn expand_tabs(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut col = 0usize;
+    for c in line.chars() {
+        match c {
+            '\t' => {
+                let n = 4 - col % 4;
+                out.extend(std::iter::repeat_n(' ', n));
+                col += n;
+            }
+            c if c.is_control() => {
+                out.push(' ');
+                col += 1;
+            }
+            c => {
+                out.push(c);
+                col += 1;
+            }
+        }
+    }
+    out
 }

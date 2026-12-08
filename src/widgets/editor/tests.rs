@@ -5329,6 +5329,17 @@ fn comment_box_hit_finds_reply_ignore_and_body() {
     );
     assert_eq!(e.comment_box_hit(text_x + 2, 1), None, "text rows miss");
     assert_eq!(e.comment_box_hit(text_x + 2, 5), None);
+    // Only the box itself counts: not the gutter beside it.
+    assert_eq!(e.comment_box_hit(text_x - 1, 3), None, "left of the box");
+    assert_eq!(e.comment_box_hit(0, 3), None, "in the gutter");
+}
+
+/// Code in a reply carries tabs; a tab left in a box row moves the terminal's
+/// cursor to its next stop and pushes the right border out of its column.
+#[test]
+fn a_comment_body_has_no_tabs_or_control_characters() {
+    let lines = Editor::comment_body_lines("\tint x;\n  \tif (a)\u{7}\n\treturn;", 40);
+    assert_eq!(lines, ["    int x;", "    if (a) ", "    return;"]);
 }
 
 /// In wrap mode (visual-row cursor motion) the caret steps over a box:
