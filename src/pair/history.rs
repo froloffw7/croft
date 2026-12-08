@@ -65,6 +65,15 @@ fn session_path(workspace: &Path, name: &str) -> PathBuf {
     dir_in(&crate::paths::state_dir()).join(format!("{}.session", key(workspace, name)))
 }
 
+/// Start the seat's conversation over: delete the saved local conversation
+/// (when the seat talks to `base_url`) and the claude CLI's session id.
+pub(crate) fn forget_conversation(workspace: &Path, name: &str, base_url: Option<&str>) {
+    if let Some(url) = base_url {
+        let _ = std::fs::remove_file(local_path(workspace, name, url));
+    }
+    let _ = std::fs::remove_file(session_path(workspace, name));
+}
+
 /// Keep the last `KEEP_MESSAGES`, starting on a user message (an API refuses
 /// a conversation that opens with the assistant).
 pub(crate) fn trim(mut msgs: Vec<Value>) -> Vec<Value> {
