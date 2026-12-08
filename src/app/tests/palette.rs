@@ -1945,6 +1945,10 @@ fn palette_carries_the_navigator_commands() {
     assert!(app.pair.navigator_notes.is_empty());
     assert!(app.editor.comment_focus.is_none());
 
+    // No seat configured: the command only says so.
+    app.run_command(crate::widgets::command_palette::Command::NewNavigatorConversation);
+    assert_eq!(app.status, "Navigator: no seat is configured");
+
     app.run_command(crate::widgets::command_palette::Command::ToggleNavigator);
     let record =
         crate::session::read_pair_record(&app.pair.record_path).expect("toggle writes the record");

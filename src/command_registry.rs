@@ -2876,6 +2876,13 @@ commands! {
         title: "Navigator: Save Context to CONTEXT.md",
         hint: "",
     }
+    /// Forget the navigator's conversation and start it over (a fresh code
+    /// review): its saved history, its comments, and its seat's memory.
+    NewNavigatorConversation {
+        id: "navigator_new_conversation",
+        title: "Navigator: New Conversation",
+        hint: "",
+    }
     /// Toggle the navigator's proactive comment-only looks (a completed
     /// construct plus a typing pause hands it the floor on its own).
     ToggleProactiveNavigator {
@@ -3124,7 +3131,7 @@ mod tests {
     /// How many palette commands show no chord on this platform: the ratchet
     /// below holds it there or lower. Kill to End of Line has one on macOS
     /// only, which is the difference between the two.
-    const WITHOUT_A_CHORD: usize = if cfg!(target_os = "macos") { 273 } else { 274 };
+    const WITHOUT_A_CHORD: usize = if cfg!(target_os = "macos") { 274 } else { 275 };
 
     /// Everything has a shortcut (TENETS.md): every row of the table must
     /// state its hint, and the number with none may only fall. A new command
