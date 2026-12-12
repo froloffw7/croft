@@ -3455,3 +3455,32 @@ fn choosing_a_navigator_model_records_it_in_the_pair_record() {
     );
     assert!(app.status.contains("new"), "{}", app.status);
 }
+
+/// A rewritten record (`croft pair --max-tokens N`) reaches the wire settings
+/// without reseating: they are applied whenever the record changes.
+#[test]
+fn a_rewritten_record_updates_the_wire_settings_of_a_running_seat() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.pair.record_path = tmp.path().join("x.pair.json");
+    crate::session::write_pair_record(
+        &app.pair.record_path,
+        &crate::session::PairRecord {
+            model: None,
+            name: String::from("pilot"),
+            enabled: false,
+            task: None,
+            provider: Some(String::from("local")),
+            base_url: None,
+            context: None,
+            tuning: crate::session::PairTuning {
+                max_tokens: Some(4321),
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    app.maybe_seat_navigator();
+    assert_eq!(crate::pair::local::reply_cap("http://h:1", "m"), 4321);
+    crate::pair::local::configure(&Default::default());
+}
