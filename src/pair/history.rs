@@ -105,6 +105,30 @@ pub(crate) fn load_local(path: &Path) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// Serializes a seat's final history write with the seat's retirement, so a
+/// worker that has been replaced can never rename its stale conversation over
+/// the replacement's: a write in flight finishes before `retire` returns, and
+/// one that starts later sees the flag and stays away.
+static COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Save unless the seat was retired; atomic with [`retire`].
+pub(crate) fn save_local_unless_retired(
+    path: &Path,
+    msgs: &[Value],
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    let _held = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    if !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        save_local(path, msgs);
+    }
+}
+
+/// Retire a seat: after this no worker of it commits history.
+pub(crate) fn retire(stop: &std::sync::atomic::AtomicBool) {
+    let _held = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn save_local(path: &Path, msgs: &[Value]) {
     if mode() == Mode::Off {
         return;
