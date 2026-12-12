@@ -1153,6 +1153,12 @@ impl App {
         if record_changed && let Some(r) = &record {
             crate::pair::local::configure(r.tuning.api.as_deref(), r.tuning.max_tokens);
         }
+        // The wire and reply cap are read per request, so a rewritten record
+        // reaches a seat that is already running: following the "raise it
+        // with `croft pair --max-tokens`" advice needs no reseat.
+        if record_changed && let Some(r) = &record {
+            crate::pair::local::configure(r.tuning.api.as_deref(), r.tuning.max_tokens);
+        }
         let want = record.as_ref().is_some_and(|r| r.enabled);
         if !want {
             // Deactivation clears the death latch, so `croft pair --off`

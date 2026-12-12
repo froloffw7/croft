@@ -3381,3 +3381,32 @@ fn edit_then_approve_and_dirty_tab_three_way_merge() {
         assert_eq!(read_edited(hook3)["content"], "one\ntheirs\nthree\n");
     });
 }
+
+/// A rewritten record (`croft pair --max-tokens N`) reaches the wire settings
+/// without reseating: they are applied whenever the record changes.
+#[test]
+fn a_rewritten_record_updates_the_wire_settings_of_a_running_seat() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.pair.record_path = tmp.path().join("x.pair.json");
+    crate::session::write_pair_record(
+        &app.pair.record_path,
+        &crate::session::PairRecord {
+            model: None,
+            name: String::from("pilot"),
+            enabled: false,
+            task: None,
+            provider: Some(String::from("local")),
+            base_url: None,
+            context: None,
+            tuning: crate::session::PairTuning {
+                api: None,
+                max_tokens: Some(4321),
+            },
+        },
+    )
+    .unwrap();
+    app.maybe_seat_navigator();
+    assert_eq!(crate::pair::local::configured_reply_cap(), 4321);
+    crate::pair::local::configure(None, None);
+}

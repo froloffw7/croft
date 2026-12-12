@@ -2615,3 +2615,35 @@ fn the_endpoint_url_does_not_double_an_api_version() {
         "https://host/vllm/v1/chat/completions"
     );
 }
+
+/// A retired seat's late write never lands over its replacement's, and a write
+/// made before retirement stays.
+#[test]
+fn a_retired_seat_does_not_overwrite_its_replacements_history() {
+    use std::sync::atomic::AtomicBool;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("h.json");
+    let old_seat = AtomicBool::new(false);
+    let new_seat = AtomicBool::new(false);
+    history::save_local_unless_retired(
+        &path,
+        &[json!({"role": "user", "content": "old1"})],
+        &old_seat,
+    );
+    // The seat is toggled off and on: the old one retires, the new one saves.
+    history::retire(&old_seat);
+    history::save_local_unless_retired(
+        &path,
+        &[json!({"role": "user", "content": "new"})],
+        &new_seat,
+    );
+    // The old worker finishes its turn late.
+    history::save_local_unless_retired(
+        &path,
+        &[json!({"role": "user", "content": "stale"})],
+        &old_seat,
+    );
+    let kept = history::load_local(&path);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0]["content"], "new");
+}
