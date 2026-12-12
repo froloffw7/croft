@@ -106,7 +106,7 @@ impl Pilot {
             let mut st = state.lock().unwrap();
             revert_region(&mut st);
         }
-        stop.store(true, Ordering::Relaxed);
+        history::retire(&stop);
         match transport {
             Transport::Claude {
                 mut guard,
@@ -338,21 +338,27 @@ pub(crate) fn seat_local(
                     Some(limit) => (context::reserve(limit) as u64).clamp(1, local::MAX_TOKENS),
                     None => local::MAX_TOKENS,
                 };
+                // The turn reports its end here first: the history is
+                // committed BEFORE the host hears "done", so a REPL that
+                // exits right after the last turn cannot beat the save.
+                let (inner_tx, inner_rx) = std::sync::mpsc::channel::<TurnEnd>();
                 local::stream_turn_capped(
                     &base_url,
                     &model,
                     &system,
                     &mut messages,
                     &state,
-                    &end_tx,
+                    &inner_tx,
                     max_tokens,
                 );
                 // A seat retired mid-request (toggled off, maybe on again)
-                // must not overwrite what its replacement has saved since.
-                if !stop.load(Ordering::Relaxed)
-                    && let Some(h) = &history
-                {
-                    history::save_local(h, &messages);
+                // must not overwrite what its replacement has saved since:
+                // the check and the rename are one step against `retire`.
+                if let Some(h) = &history {
+                    history::save_local_unless_retired(h, &messages, &stop);
+                }
+                for end in inner_rx.try_iter() {
+                    let _ = end_tx.send(end);
                 }
             }
         });
