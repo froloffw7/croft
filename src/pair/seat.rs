@@ -106,7 +106,7 @@ impl Pilot {
             let mut st = state.lock().unwrap();
             revert_region(&mut st);
         }
-        stop.store(true, Ordering::Relaxed);
+        history::retire(&stop);
         match transport {
             Transport::Claude {
                 mut guard,
@@ -367,10 +367,8 @@ pub(crate) fn seat_local(
                 }
                 // A seat retired mid-request (toggled off, maybe on again)
                 // must not overwrite what its replacement has saved since.
-                if !stop.load(Ordering::Relaxed)
-                    && let Some(h) = &history
-                {
-                    history::save_local(h, &messages);
+                if let Some(h) = &history {
+                    history::save_local_unless_retired(h, &messages, &stop);
                 }
                 for end in ends {
                     let _ = end_tx.send(end);
