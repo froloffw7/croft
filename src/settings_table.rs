@@ -184,6 +184,7 @@ pub static SETTINGS: &[Setting] = &[
     user("screen_reader"),
     user("screen_reader_command").values(Values::OptionalText),
     user("software_cursor_blink"),
+    user("pointer_shape_names").values(Values::OneOf(&["x11", "css"])),
     user("codeql_cli_path").values(Values::OptionalText),
     user("locale")
         .applies(Applies::NextStart)
