@@ -120,6 +120,8 @@ impl App {
                 .is_some_and(|f| f.field_at(col, row).is_some())
             || (self.sidebar_view == SidebarView::Search
                 && self.search.field_at(col, row).is_some())
+            || (self.sidebar_view == SidebarView::SourceControl
+                && rect_contains(self.source_control.last_input_area, col, row))
     }
 
     /// [`Self::terminal_splitter_hit`] minus the panel header's own controls:
