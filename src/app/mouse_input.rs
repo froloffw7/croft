@@ -110,6 +110,10 @@ impl App {
         if self.popup_open() || self.context_menu.is_some() {
             return false;
         }
+        if self.sidebar_view == SidebarView::SourceControl {
+            // The commit message box, as far as a click reaches it.
+            return rect_contains(self.source_control.last_input_area, col, row);
+        }
         self.sidebar_view == SidebarView::Search && self.search.field_at(col, row).is_some()
     }
 
