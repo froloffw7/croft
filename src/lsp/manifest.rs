@@ -293,6 +293,11 @@ pub struct ThemeDecl {
     /// border, popup gradient, brand accents) vs the flat-accent look.
     #[serde(default)]
     pub gradient: bool,
+    /// The ratatui `BorderType` a focused terminal pane draws, by variant name
+    /// (`Plain`, `Rounded`, `Double`, `Thick`, ...). Defaults to `Thick`; an
+    /// unfocused pane keeps `Plain`.
+    #[serde(default = "default_term_border")]
+    pub term_border: String,
     /// On-screen-keyboard normal key cap fill (Termux).
     pub osk_key: String,
     /// On-screen-keyboard special key cap fill (Termux).
@@ -379,6 +384,10 @@ pub struct ThemeDecl {
     pub glow_top_left: String,
     #[serde(default)]
     pub glow_bottom_right: String,
+}
+
+fn default_term_border() -> String {
+    String::from("Thick")
 }
 
 /// One `[[languages]]` entry: a language identity contributed by an extension.

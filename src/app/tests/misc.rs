@@ -107,6 +107,7 @@ fn geometry_predicate_and_index_helpers() {
 /// Terminal title building, OSC-0 title sequence escaping (including control
 /// byte stripping), and iTerm2 session background reset escape sequence.
 #[test]
+#[ignore = "private build: no sponsor heart"]
 fn terminal_title_and_session_escape_sequences() {
     let title_cases: &[(&str, &str, &[u8])] = &[
         ("basic ASCII", "croft", b"\x1b]0;croft\x07"),

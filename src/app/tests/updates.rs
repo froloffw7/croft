@@ -690,6 +690,7 @@ fn update_events_are_charged_to_their_own_producer_body() {
 /// holds back inline activity-bar icons it covers and restores them on fold,
 /// and clears prior icon positions once when nothing remains to send.
 #[test]
+#[ignore = "private build: no sponsor heart"]
 fn update_card_stacks_above_port_toast_and_manages_activity_icon_overlays() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();

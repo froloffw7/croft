@@ -100,7 +100,7 @@ impl Widget for &mut PtyTerminal {
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(if self.focused {
-                    ratatui::widgets::BorderType::Thick
+                    self.theme.term_border()
                 } else {
                     ratatui::widgets::BorderType::Plain
                 })

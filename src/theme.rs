@@ -18,6 +18,7 @@
 use std::sync::OnceLock;
 
 use ratatui::style::Color;
+use ratatui::widgets::BorderType;
 
 mod tones;
 pub use tones::{Tones, tones};
@@ -260,6 +261,33 @@ pub struct Theme {
     /// Dual-corner radial ambient glow across pane backgrounds: see
     /// [`Theme::ambient_glow`].
     ambient_glow: Option<AmbientGlow>,
+    /// The border a focused terminal pane draws; an unfocused one stays plain.
+    term_border: BorderType,
+}
+
+/// A ratatui [`BorderType`] by its variant name, ignoring case and any `_`,
+/// `-` or space (`Plain`, `Rounded`, `Double`, `Thick`, `LightDoubleDashed`,
+/// `QuadrantInside`, ...). An unknown name is `Thick`, the default.
+fn border_type_from_name(name: &str) -> BorderType {
+    let key: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match key.as_str() {
+        "plain" => BorderType::Plain,
+        "rounded" => BorderType::Rounded,
+        "double" => BorderType::Double,
+        "lightdoubledashed" => BorderType::LightDoubleDashed,
+        "heavydoubledashed" => BorderType::HeavyDoubleDashed,
+        "lighttripledashed" => BorderType::LightTripleDashed,
+        "heavytripledashed" => BorderType::HeavyTripleDashed,
+        "lightquadrupledashed" => BorderType::LightQuadrupleDashed,
+        "heavyquadrupledashed" => BorderType::HeavyQuadrupleDashed,
+        "quadrantinside" => BorderType::QuadrantInside,
+        "quadrantoutside" => BorderType::QuadrantOutside,
+        _ => BorderType::Thick,
+    }
 }
 
 impl Theme {
@@ -290,6 +318,7 @@ impl Theme {
         high_contrast: false,
         surfaces: None,
         ambient_glow: None,
+        term_border: BorderType::Thick,
     };
 
     /// Croft Loch — the default: Croft Black's canvas and teal drawn as
@@ -325,6 +354,7 @@ impl Theme {
             muted: (0x7d, 0x87, 0x86),
         }),
         ambient_glow: None,
+        term_border: BorderType::Thick,
     };
 
     /// Croft Present — Croft's presentation look: layered obsidian
@@ -358,6 +388,7 @@ impl Theme {
             muted: (0x8a, 0x96, 0x95),
         }),
         ambient_glow: Some(AmbientGlow::DEFAULT),
+        term_border: BorderType::Thick,
     };
 
     /// Croft Dark (Blue) — the historical look. Const mirror of the manifest,
@@ -385,6 +416,7 @@ impl Theme {
         high_contrast: false,
         surfaces: None,
         ambient_glow: None,
+        term_border: BorderType::Thick,
     };
 
     /// Every available theme in pick-list order, loaded once from the bundled +
@@ -466,6 +498,7 @@ impl Theme {
             surfaces: d.surfaces.then(|| surfaces_from_decl(d)),
             ambient_glow: d.ambient_glow.then(|| ambient_glow_from_decl(d)),
             gradient: d.gradient,
+            term_border: border_type_from_name(&d.term_border),
             osk_key: parse_hex(&d.osk_key),
             osk_special: parse_hex(&d.osk_special),
             osk_armed: parse_hex(&d.osk_armed),
@@ -562,6 +595,11 @@ impl Theme {
     /// label or faint border survives into a theme picked to be readable.
     pub fn high_contrast(self) -> bool {
         self.high_contrast
+    }
+
+    /// The border type a focused terminal pane draws.
+    pub fn term_border(self) -> BorderType {
+        self.term_border
     }
 
     /// The layered surfaces this theme paints instead of boxed panes (Croft

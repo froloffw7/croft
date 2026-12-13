@@ -283,7 +283,7 @@ umya-spreadsheet = { version = "=4.0.0-beta.1", default-features = false }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-strip = true
+# Local build keeps symbols (backtraces and perf).
 
 # Optimize cold dependencies for size, while keeping croft (paired with PGO +
 # PGSO) and performance-critical rendering, parsing, decompression, search,

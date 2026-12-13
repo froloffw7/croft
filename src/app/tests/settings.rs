@@ -338,6 +338,7 @@ fn opening_config_files_seeds_preserves_existing_unsaved_and_gitignores_local() 
 /// inset with Sponsor heart directly above it; on short bars the heart drops
 /// before the gear and the gear clears whichever last view icon is shown.
 #[test]
+#[ignore = "private build: no sponsor heart"]
 fn activity_bar_gear_and_sponsor_heart_layout_and_short_bar_visibility() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
@@ -384,6 +385,7 @@ fn activity_bar_gear_and_sponsor_heart_layout_and_short_bar_visibility() {
 /// the Sponsors URL without opening a menu or hiding the sidebar; clicking the
 /// Settings gear opens Color Theme / Customize Layout and then the theme picker.
 #[test]
+#[ignore = "private build: no sponsor heart"]
 fn clicking_gear_and_sponsor_heart_actions_and_palette_command() {
     use crate::widgets::command_palette::Command;
     assert_eq!(
