@@ -174,6 +174,12 @@ impl App {
         if self.popup_open() || self.context_menu.is_some() {
             return PointerShape::Arrow;
         }
+        // The reasoning popup is no editor text: an arrow all over it.
+        if let Some(popup) = &self.thinking_popup
+            && rect_contains(popup.last_area, col, row)
+        {
+            return PointerShape::Arrow;
+        }
         // With the editor covered (the terminal fills the column) its last
         // drawn boxes, text and seams are not on screen: only the terminal
         // and the sidebar count.
@@ -2199,6 +2205,15 @@ impl App {
                 }
                 MouseEventKind::ScrollUp => {
                     popup.scroll_by(-3);
+                    return;
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if popup
+                        .more_note_rect()
+                        .is_some_and(|r| rect_contains(r, m.column, m.row))
+                    {
+                        popup.follow_tail();
+                    }
                     return;
                 }
                 _ => {}
