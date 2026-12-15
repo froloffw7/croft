@@ -1636,6 +1636,9 @@ impl App {
                     }
                 }
                 crate::pair_host::PairEvent::Thinking(text) => {
+                    if let Some(popup) = self.thinking_popup.as_mut() {
+                        popup.set_text(&text);
+                    }
                     self.pair.thinking = text;
                 }
                 crate::pair_host::PairEvent::NoteAdded { file, row, body } => {
@@ -2108,16 +2111,23 @@ impl App {
     /// **Navigator: Show Thinking**: the last turn's reasoning in its own
     /// popup (not the OUTPUT channel, which truncates long lines).
     pub(super) fn show_navigator_thinking(&mut self) {
-        if self.pair.thinking.trim().is_empty() {
+        if self.thinking_popup.take().is_some() {
+            return;
+        }
+        let waiting = self.reply_waiting.is_some();
+        if self.pair.thinking.trim().is_empty() && !waiting {
             self.status = String::from("Navigator: no reasoning from the last turn");
             return;
         }
         let area = self.editor.last_full_area;
         let anchor = (area.x + 2, area.y + 1);
-        self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
-            self.pair.thinking.clone(),
-            anchor,
-        ));
+        let mut popup =
+            crate::widgets::hover_popup::HoverPopup::new(self.pair.thinking.clone(), anchor);
+        if self.pair.thinking.trim().is_empty() {
+            popup.set_text("Waiting for the model's reasoning...");
+        }
+        popup.scroll = u16::MAX;
+        self.thinking_popup = Some(popup);
     }
 
     pub(super) fn new_navigator_conversation(&mut self) {
