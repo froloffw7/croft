@@ -644,6 +644,7 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
         reply_since: _,
         ask_text: _,
         save_context: _,
+        thinking: _,
     } = &app.pair;
     assert!(host.is_none());
     assert!(models_rx.is_none());
@@ -3808,4 +3809,18 @@ fn inline_suggestions_keep_an_unpinned_local_record_and_skip_an_openai_one() {
         Some(crate::inline_complete::Backend::Local { .. })
     ));
     let _ = std::fs::remove_file(&path);
+}
+
+/// **Navigator: Show Thinking** opens the last turn's reasoning in a popup,
+/// and says so in the status line when there is none.
+#[test]
+fn show_thinking_opens_the_last_turns_reasoning_in_a_popup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.show_navigator_thinking();
+    assert!(app.hover.popup.is_none());
+    assert!(app.status.contains("no reasoning"), "{}", app.status);
+    app.pair.thinking = String::from("weigh the options");
+    app.show_navigator_thinking();
+    assert!(app.hover.popup.is_some());
 }
