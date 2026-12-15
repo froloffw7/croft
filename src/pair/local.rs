@@ -1102,6 +1102,30 @@ pub(crate) fn plan_for_test(
     (p.base_url, wire, p.max_tokens, p.unsupported)
 }
 
+/// Send the reasoning so far as a `Thinking` event: at most every 150 ms while
+/// the stream runs, and once more with `force` when it ends so the view holds
+/// the whole text. The event carries the full text; the receiver replaces.
+fn emit_thinking(
+    state: &crate::pair::Mutex<PairState>,
+    thinking: &str,
+    last: &mut std::time::Instant,
+    sent_len: &mut usize,
+    force: bool,
+) {
+    if thinking.len() == *sent_len || thinking.trim().is_empty() {
+        return;
+    }
+    if !force && last.elapsed() < std::time::Duration::from_millis(150) {
+        return;
+    }
+    *last = std::time::Instant::now();
+    *sent_len = thinking.len();
+    let sink = state.lock().unwrap().events.clone();
+    if let Some(tx) = sink {
+        let _ = tx.send(crate::pair_host::PairEvent::Thinking(thinking.to_string()));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1125,29 +1149,5 @@ mod tests {
             global.contains("10 minute"),
             "the ceiling text names the enforced duration: {global}"
         );
-    }
-}
-
-/// Send the reasoning so far as a `Thinking` event: at most every 150 ms while
-/// the stream runs, and once more with `force` when it ends so the view holds
-/// the whole text. The event carries the full text; the receiver replaces.
-fn emit_thinking(
-    state: &crate::pair::Mutex<PairState>,
-    thinking: &str,
-    last: &mut std::time::Instant,
-    sent_len: &mut usize,
-    force: bool,
-) {
-    if thinking.len() == *sent_len || thinking.trim().is_empty() {
-        return;
-    }
-    if !force && last.elapsed() < std::time::Duration::from_millis(150) {
-        return;
-    }
-    *last = std::time::Instant::now();
-    *sent_len = thinking.len();
-    let sink = state.lock().unwrap().events.clone();
-    if let Some(tx) = sink {
-        let _ = tx.send(crate::pair_host::PairEvent::Thinking(thinking.to_string()));
     }
 }
