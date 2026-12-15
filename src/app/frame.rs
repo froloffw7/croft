@@ -2425,6 +2425,14 @@ impl App {
                 frame.render_widget(&*popup, area);
             }
         }
+        if let Some(popup) = self.thinking_popup.as_mut() {
+            popup.theme = self.theme;
+            let area = popup.area_for(frame.area());
+            popup.last_area = area;
+            if area.width > 0 && area.height > 0 {
+                frame.render_widget(&*popup, area);
+            }
+        }
         if let Some(popup) = self.hover.popup.as_mut() {
             popup.theme = self.theme;
             let area = popup.area_for(frame.area());
