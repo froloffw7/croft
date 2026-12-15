@@ -3549,3 +3549,64 @@ fn the_users_typing_shifts_fences_and_stales_the_lines_it_touches() {
     stop.store(true, Ordering::Relaxed);
     pump.join().unwrap();
 }
+
+/// A reasoning model's `reasoning_content` deltas never reach the fence
+/// machine or the history, but arrive as one `Thinking` event per turn.
+#[test]
+fn reasoning_content_becomes_one_thinking_event() {
+    let harness = OwnerHarness::start("hello world");
+    let session = connect_session(&harness.socket, "pilot").unwrap();
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+    let state = Arc::new(Mutex::new(PairState::new(session, Some(ev_tx))));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let mut sse = String::new();
+    for delta in [
+        json!({ "reasoning_content": "weigh " }),
+        json!({ "reasoning_content": "options" }),
+        json!({ "content": "done" }),
+    ] {
+        let ev = json!({ "choices": [{ "index": 0, "delta": delta }] });
+        sse.push_str(&format!("data: {ev}\n\n"));
+    }
+    sse.push_str("data: [DONE]\n\n");
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().unwrap();
+            let req = drain_http_request(&mut sock);
+            let resp = if String::from_utf8_lossy(&req).contains("/v1/chat/completions") {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     connection: close\r\n\r\n{sse}"
+                )
+            } else {
+                String::from(
+                    "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\
+                     connection: close\r\n\r\n{\"error\":\"Not Found\"}",
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes());
+        }
+    });
+    let (turn_tx, turn_rx) = std::sync::mpsc::channel();
+    let mut messages = vec![json!({ "role": "user", "content": "think" })];
+    local::stream_turn(
+        &base_url,
+        "test-model",
+        PAIR_SYSTEM_PROMPT,
+        &mut messages,
+        &state,
+        &turn_tx,
+    );
+    server.join().unwrap();
+    assert!(!turn_rx.try_recv().expect("turn ended").is_error);
+    let thinking: Vec<String> = ev_rx
+        .try_iter()
+        .filter_map(|e| match e {
+            crate::pair_host::PairEvent::Thinking(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(thinking, ["weigh options"]);
+    assert!(!messages[1].to_string().contains("weigh"), "{messages:?}");
+}
