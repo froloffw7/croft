@@ -3841,3 +3841,39 @@ fn show_thinking_follows_the_reasoning_as_it_streams_in() {
     app.show_navigator_thinking();
     assert!(app.thinking_popup.is_none(), "the command again closes it");
 }
+
+/// The reasoning popup is no editor text: the pointer is an arrow over it and
+/// the editor's caret is hidden while it is open; its `↓ N more lines` note is
+/// a button that jumps to the last line and follows the text again.
+#[test]
+fn the_thinking_popup_hides_the_caret_shows_an_arrow_and_jumps_to_the_end() {
+    use crate::pointer_shape::PointerShape;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.txt");
+    std::fs::write(&file, "one\ntwo\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_in_new_tab(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    draw(&mut app, 120, 40);
+    assert!(app.cursor_should_be_visible(), "the caret shows before");
+    app.pair.thinking = (0..80).map(|n| format!("line {n}\n")).collect();
+    app.show_navigator_thinking();
+    draw(&mut app, 120, 40);
+    assert!(!app.cursor_should_be_visible(), "no caret behind the popup");
+    let popup = app.thinking_popup.as_mut().unwrap();
+    popup.scroll = 0;
+    draw(&mut app, 120, 40);
+    let popup = app.thinking_popup.as_ref().unwrap();
+    let area = popup.last_area;
+    assert_eq!(
+        app.pointer_shape_at(area.x + 3, area.y + 2),
+        PointerShape::Arrow
+    );
+    let note = popup.more_note_rect().expect("more lines below");
+    left_click(&mut app, note.x + 2, note.y);
+    draw(&mut app, 120, 40);
+    let popup = app.thinking_popup.as_ref().unwrap();
+    assert_eq!(popup.scroll, u16::MAX, "the button jumps to the end");
+    assert!(popup.more_note_rect().is_none());
+    assert!(app.thinking_popup.is_some(), "a click does not close it");
+}
