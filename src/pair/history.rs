@@ -49,11 +49,7 @@ fn dir_in(state: &Path) -> PathBuf {
     state.join("pair")
 }
 
-/// The conversation a local seat resumes. The server is part of the key: a
-/// switch from a loopback model to a hosted one starts empty, and the hosted
-/// server never receives what the local one was sent (buffer contents
-/// included). The same server resumes.
-pub(crate) fn local_path(workspace: &Path, name: &str, base_url: &str) -> PathBuf {
+fn local_file(workspace: &Path, name: &str, base_url: &str) -> PathBuf {
     let server = base_url.trim_end_matches('/');
     dir_in(&crate::paths::state_dir()).join(format!(
         "{}.messages.json",
@@ -61,17 +57,112 @@ pub(crate) fn local_path(workspace: &Path, name: &str, base_url: &str) -> PathBu
     ))
 }
 
+/// The conversation a local seat resumes. The server is part of the key: a
+/// switch from a loopback model to a hosted one starts empty, and the hosted
+/// server never receives what the local one was sent (buffer contents
+/// included). The same server resumes.
+pub(crate) fn local_path(workspace: &Path, name: &str, base_url: &str) -> PathBuf {
+    let current = local_file(workspace, name, base_url);
+    if mode() == Mode::On
+        && let Ok(source) = std::env::var("CROFT_PAIR_HISTORY_FROM")
+    {
+        let legacy = current.with_file_name(format!("{}.messages.json", key(workspace, name)));
+        import_legacy_history(&legacy, &current, base_url.trim_end_matches('/'), &source);
+    }
+    current
+}
+
+/// Old transcripts include buffer text but no server identity. Only the
+/// user can associate one with an endpoint. Serialise competing imports
+/// and never replace a new conversation with the legacy copy.
+fn import_legacy_history(legacy: &Path, current: &Path, server: &str, source: &str) {
+    use std::io::Read;
+    if server.is_empty() || source.trim_end_matches('/') != server || current.exists() {
+        return;
+    }
+    let Ok(mut old) = std::fs::File::open(legacy) else {
+        return;
+    };
+    if old.try_lock().is_err() || !legacy.is_file() {
+        return;
+    }
+    let mut bytes = Vec::new();
+    if old.read_to_end(&mut bytes).is_ok()
+        && serde_json::from_slice::<Vec<Value>>(&bytes).is_ok()
+        && crate::session_state::create_private_atomically(current, &bytes).is_ok()
+    {
+        let _ = std::fs::remove_file(legacy);
+    }
+}
+
+#[test]
+fn legacy_history_requires_an_explicit_server_and_never_overwrites_a_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.json");
+    let new = dir.path().join("new.json");
+    let local = "http://localhost:11434";
+    let bytes = br#"[{"role":"user","content":"private"}]"#;
+    std::fs::write(&old, bytes).unwrap();
+    import_legacy_history(&old, &new, "https://elsewhere.invalid", local);
+    assert!(!new.exists());
+    assert!(old.exists());
+    import_legacy_history(&old, &new, local, "http://localhost:11434/");
+    assert_eq!(std::fs::read(&new).unwrap(), bytes);
+    assert!(!old.exists());
+    std::fs::write(&old, b"[]").unwrap();
+    import_legacy_history(&old, &new, local, local);
+    assert_eq!(std::fs::read(&new).unwrap(), bytes);
+    assert!(old.exists());
+}
+
 fn session_path(workspace: &Path, name: &str) -> PathBuf {
     dir_in(&crate::paths::state_dir()).join(format!("{}.session", key(workspace, name)))
 }
 
-/// Start the seat's conversation over: delete the saved local conversation
-/// (when the seat talks to `base_url`) and the claude CLI's session id.
-pub(crate) fn forget_conversation(workspace: &Path, name: &str, base_url: Option<&str>) {
-    if let Some(url) = base_url {
-        let _ = std::fs::remove_file(local_path(workspace, name, url));
+/// An empty transcript keeps the next seat from re-importing an older
+/// conversation. Leave the unassigned transcript available to other servers.
+fn clear_local(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        private_dir(parent);
     }
-    let _ = std::fs::remove_file(session_path(workspace, name));
+    crate::session_state::write_private_atomically(path, b"[]").map_err(std::io::Error::other)
+}
+
+#[test]
+fn resetting_a_conversation_blocks_a_second_legacy_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("legacy.json");
+    let current = dir.path().join("current.json");
+    let server = "http://localhost:11434";
+    let bytes = br#"[{"role":"user","content":"private"}]"#;
+    std::fs::write(&legacy, bytes).unwrap();
+    std::fs::write(&current, bytes).unwrap();
+    clear_local(&current).unwrap();
+    import_legacy_history(&legacy, &current, server, server);
+    assert_eq!(std::fs::read(&current).unwrap(), b"[]");
+    assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+}
+
+/// Clear the local conversation for this server and the Claude CLI session id.
+pub(crate) fn forget_conversation(
+    workspace: &Path,
+    name: &str,
+    base_url: Option<&str>,
+) -> std::io::Result<()> {
+    fn remove(path: PathBuf) -> std::io::Result<()> {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    // The old seat has been stopped by the caller. Serialize with a turn
+    // that had already passed the stop check before replacing its output.
+    let _held = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(url) = base_url {
+        clear_local(&local_file(workspace, name, url))?;
+    }
+    remove(session_path(workspace, name))
 }
 
 /// Keep the last `KEEP_MESSAGES`, starting on a user message (an API refuses
@@ -171,7 +262,7 @@ pub(crate) fn load_local(path: &Path) -> Vec<Value> {
     match mode() {
         Mode::Off => return Vec::new(),
         Mode::Fresh => {
-            let _ = std::fs::remove_file(path);
+            let _ = clear_local(path);
             return Vec::new();
         }
         Mode::On => {}
@@ -181,6 +272,30 @@ pub(crate) fn load_local(path: &Path) -> Vec<Value> {
         .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
         .map(trim)
         .unwrap_or_default()
+}
+
+/// Serializes a seat's final history write with the seat's retirement, so a
+/// worker that has been replaced can never rename its stale conversation over
+/// the replacement's: a write in flight finishes before `retire` returns, and
+/// one that starts later sees the flag and stays away.
+static COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Save unless the seat was retired; atomic with [`retire`].
+pub(crate) fn save_local_unless_retired(
+    path: &Path,
+    msgs: &[Value],
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    let _held = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    if !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        save_local(path, msgs);
+    }
+}
+
+/// Retire a seat: after this no worker of it commits history.
+pub(crate) fn retire(stop: &std::sync::atomic::AtomicBool) {
+    let _held = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub(crate) fn save_local(path: &Path, msgs: &[Value]) {

@@ -364,8 +364,8 @@ impl App {
                 self.reveal_box = Some(focus.id);
                 // The footer says so while the answer is on its way.
                 self.reply_waiting = Some(focus.id);
-                self.pair.turn_origin = Some((file, row));
                 self.status = format!("Replied to {}", host.name());
+                self.begin_navigator_turn(file, row);
                 self.editor.comment_focus = None;
             }
             Err(e) => self.status = format!("Reply failed: {e}"),
@@ -853,6 +853,7 @@ impl App {
     }
 
     pub(super) fn ignore_comment_box(&mut self, id: u64) {
+        self.editor.reply_drafts.remove(&id);
         // A note's ✕ resolves it (and a resolved note's reopens it): notes
         // are shared, so dismissing one is a decision for everyone.
         if self.change_note_box(id, |n| n.resolved = !n.resolved) {

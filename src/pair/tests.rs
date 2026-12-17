@@ -1795,6 +1795,79 @@ fn ask_and_reply_turns_park_the_navigator_caret() {
     });
 }
 
+#[test]
+fn a_note_inside_an_edited_block_keeps_its_row() {
+    let text = "a\nb\nc\nd\ne";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    {
+        let mut st = state.lock().unwrap();
+        st.begin_turn("demo.txt", text, false);
+        // On "c" (row 2), inside rows 1..=3.
+        let id = st.take_note_id();
+        st.notes.push(Note {
+            id,
+            file: String::from("demo.txt"),
+            offset: 4,
+            body: String::from("remark"),
+        });
+    }
+    apply_fence_event(
+        &state,
+        FenceEvent::EditStart {
+            file: String::from("demo.txt"),
+            start: (1, 0),
+            end: (3, 1),
+        },
+    );
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("B\nC\nD\nX\nY")));
+    apply_fence_event(&state, FenceEvent::EditEnd);
+    let (row, short) = {
+        let st = state.lock().unwrap();
+        let lines = st.doc_lines("demo.txt").unwrap();
+        let n = &st.notes[0];
+        (position(&lines, n.offset).0, lines.len())
+    };
+    // New text "a B C D X Y e": the note was the block's second row (index 1
+    // of "b c d"), so it sits on "C" (row 2), not past the block on "e".
+    assert_eq!((row, short), (2, 7));
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+/// A note offset left inside a multi-byte character (kept across a rebootstrap)
+/// must not make the edit's note placement slice the text and panic.
+#[test]
+fn a_note_offset_inside_a_multibyte_character_survives_an_edit() {
+    let text = "aéx";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    {
+        let mut st = state.lock().unwrap();
+        st.begin_turn("demo.txt", text, false);
+        let id = st.take_note_id();
+        st.notes.push(Note {
+            id,
+            file: String::from("demo.txt"),
+            offset: 2, // inside "é" (bytes 1..3)
+            body: String::from("remark"),
+        });
+    }
+    apply_fence_event(
+        &state,
+        FenceEvent::EditStart {
+            file: String::from("demo.txt"),
+            start: (0, 0),
+            end: (0, 3),
+        },
+    );
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("new")));
+    apply_fence_event(&state, FenceEvent::EditEnd);
+    assert!(state.lock().is_ok(), "the state mutex is not poisoned");
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
 /// Region edge cases: an inverted whole-line range discards the edit via the
 /// Navigator OUTPUT channel (not stderr) without mutating the doc, and
 /// aborting a streamed edit un-shifts every note anchor (below, at, and inside
@@ -2080,14 +2153,29 @@ fn drop_detaches_grace_kill_and_join_teardowns_reaps_child() {
     let exists = |pid| unsafe { libc::kill(pid, 0) } == 0;
     assert!(exists(pid), "the sleeper child must be running");
 
+    // Simulate a worker stuck inside a relay write. A blocking teardown
+    // would wait for the entire timeout before it could release the pilot.
+    let state = host.state_for_tests().unwrap();
+    let (held, locked) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let _guard = state.lock().unwrap();
+        held.send(()).unwrap();
+        let _ = resume.recv_timeout(Duration::from_secs(5));
+    });
+    locked.recv_timeout(Duration::from_secs(5)).unwrap();
     let t = Instant::now();
     drop(host);
+    assert!(crate::pair_host::retiring(&harness.socket));
+    release.send(()).unwrap();
+    writer.join().unwrap();
     assert!(
         t.elapsed() < Duration::from_secs(1),
         "Drop blocked on the grace-kill for {:?}; teardown must be detached",
         t.elapsed()
     );
     crate::pair_host::join_teardowns();
+    assert!(!crate::pair_host::retiring(&harness.socket));
     assert!(
         !exists(pid),
         "after join_teardowns the dropped host's child must be reaped"
@@ -2338,6 +2426,56 @@ fn yield_turn_suppresses_edits() {
     drop(host);
 }
 
+/// #1382: the owner renames the file the navigator is streaming a
+/// replacement into. The rest of the stream lands in it under its new name,
+/// and an abort still puts the original text back, instead of both looking
+/// for the old path, finding no document, and leaving half a replacement.
+#[test]
+fn a_stream_follows_its_file_when_the_owner_renames_it() {
+    let harness = OwnerHarness::start("hello world");
+    let (state, stop, pump) = pumped_state(&harness);
+    let renamed = |h: &OwnerHarness| {
+        h.owner
+            .lock()
+            .unwrap()
+            .doc_text("renamed.txt")
+            .map(str::to_string)
+    };
+
+    apply_fence_event(
+        &state,
+        FenceEvent::EditStart {
+            file: String::from("demo.txt"),
+            start: (0, 6),
+            end: (0, 11),
+        },
+    );
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("stream")));
+    harness.wait_until("the first chunk to land", |h| {
+        h.doc().as_deref() == Some("hello stream")
+    });
+
+    harness
+        .owner
+        .lock()
+        .unwrap()
+        .rename_path("demo.txt", "renamed.txt");
+    harness.wait_until("the navigator to hear of the rename", |_| {
+        state.lock().unwrap().session.is_live("renamed.txt")
+    });
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("ed edit")));
+    harness.wait_until("the rest of the stream to land in the renamed file", |h| {
+        renamed(h).as_deref() == Some("hello streamed edit")
+    });
+
+    apply_fence_event(&state, FenceEvent::EditAbort);
+    harness.wait_until("the abort to restore the original text", |h| {
+        renamed(h).as_deref() == Some("hello world")
+    });
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
 /// #1965: a reply turn is invited and can edit the buffer, while a following
 /// yield turn still discards edits. One seated model edits on every turn:
 /// reply 1 lands, yield 2 is discarded, reply 3 lands.
@@ -2450,270 +2588,6 @@ fn a_busy_endpoint_is_retried_before_the_turn_fails() {
     pump.join().unwrap();
 }
 
-/// A fetch that fails after the picker published a list must not wipe it.
-#[test]
-fn a_late_failed_fetch_keeps_a_published_list() {
-    use super::models::{self, ModelInfo};
-    let base = "http://127.0.0.1:1/race-test";
-    let m = ModelInfo {
-        id: "m".into(),
-        chat: true,
-        wire: None,
-        wire_base: None,
-        context: None,
-        output: None,
-        training: false,
-        free: false,
-    };
-    models::publish(base, std::slice::from_ref(&m));
-    assert_eq!(models::fail_for_test(base), Some(vec![m.clone()]));
-    assert_eq!(models::cached_for_test(base), Some(Some(vec![m])));
-}
-
-/// A note inside a range the model rewrites stays on its row of the new text
-/// (counted from the range's first row), not below the whole new block.
-#[test]
-fn a_note_inside_an_edited_block_keeps_its_row() {
-    let text = "a\nb\nc\nd\ne";
-    let harness = OwnerHarness::start(text);
-    let (state, stop, pump) = pumped_state(&harness);
-    {
-        let mut st = state.lock().unwrap();
-        st.begin_turn("demo.txt", text, false);
-        // On "c" (row 2), inside rows 1..=3.
-        let id = st.take_note_id();
-        st.notes.push(Note {
-            id,
-            file: String::from("demo.txt"),
-            offset: 4,
-            body: String::from("remark"),
-        });
-    }
-    apply_fence_event(
-        &state,
-        FenceEvent::EditStart {
-            file: String::from("demo.txt"),
-            start: (1, 0),
-            end: (3, 1),
-        },
-    );
-    apply_fence_event(&state, FenceEvent::EditBody(String::from("B\nC\nD\nX\nY")));
-    apply_fence_event(&state, FenceEvent::EditEnd);
-    let (row, short) = {
-        let st = state.lock().unwrap();
-        let lines = st.doc_lines("demo.txt").unwrap();
-        let n = &st.notes[0];
-        (position(&lines, n.offset).0, lines.len())
-    };
-    // New text "a B C D X Y e": the note was the block's second row (index 1
-    // of "b c d"), so it sits on "C" (row 2), not past the block on "e".
-    assert_eq!((row, short), (2, 7));
-    stop.store(true, Ordering::Relaxed);
-    pump.join().unwrap();
-}
-
-/// A NOTE's row is the snapshot's too: after the model's own edit above it,
-/// the note still lands on the line it meant.
-#[test]
-fn a_note_row_is_counted_against_the_snapshot() {
-    let text = "a\nb\nc\nd";
-    let harness = OwnerHarness::start(text);
-    let (state, stop, pump) = pumped_state(&harness);
-    state.lock().unwrap().begin_turn("demo.txt", text, false);
-    apply_fence_event(
-        &state,
-        FenceEvent::EditStart {
-            file: String::from("demo.txt"),
-            start: (0, 0),
-            end: (0, 1),
-        },
-    );
-    apply_fence_event(&state, FenceEvent::EditBody(String::from("A1\nA2\nA3")));
-    apply_fence_event(&state, FenceEvent::EditEnd);
-    apply_fence_event(
-        &state,
-        FenceEvent::NoteStart {
-            file: String::from("demo.txt"),
-            row: 2,
-        },
-    );
-    apply_fence_event(&state, FenceEvent::NoteBody(String::from("look")));
-    apply_fence_event(&state, FenceEvent::NoteEnd);
-    let st = state.lock().unwrap();
-    let lines = st.doc_lines("demo.txt").unwrap();
-    let off = st.notes.last().unwrap().offset;
-    assert_eq!(
-        position(&lines, off).0,
-        4,
-        "snapshot row 2 (\"c\") is row 4 now: {lines:?}"
-    );
-    drop(st);
-    stop.store(true, Ordering::Relaxed);
-    pump.join().unwrap();
-}
-
-/// A failed model-list fetch does not stand forever, and the picker's list
-/// replaces it.
-#[test]
-fn a_published_list_replaces_a_cached_failure() {
-    use super::models::{self, ModelInfo};
-    let base = "http://127.0.0.1:1/cache-test";
-    models::remember_failure_for_test(base);
-    let m = ModelInfo {
-        id: "m".into(),
-        chat: true,
-        wire: None,
-        wire_base: None,
-        context: None,
-        output: Some(32_000),
-        training: false,
-        free: false,
-    };
-    models::publish(base, std::slice::from_ref(&m));
-    assert_eq!(models::cached_for_test(base), Some(Some(vec![m])));
-}
-
-/// A window too small for the usual reserve leaves the answer a quarter of
-/// it, and that is what the request may ask for.
-#[test]
-fn a_small_context_window_caps_the_reply_it_asks_for() {
-    assert_eq!(context::reserve(4096, 8192), 1024);
-    assert_eq!(context::reserve(131_072, 8192), 8192);
-    // A model with more output room keeps it, up to a quarter of the window.
-    assert_eq!(context::reserve(131_072, 65_536), 32_768);
-    assert_eq!(context::reserve(400_000, 65_536), 65_536);
-}
-
-/// `<<<END>>>>` (one `>` too many) still terminates the fence.
-#[test]
-fn an_end_marker_with_an_extra_angle_bracket_still_closes() {
-    for chunk in [1, 6, 100] {
-        let events = run_chunks("<<<NOTE a.cpp:3>>>\nbody\n<<<END>>>>\nafter\n", chunk);
-        assert_eq!(note_body_of(&events), "body", "chunk {chunk}");
-        assert!(commentary_of(&events).contains("after"), "chunk {chunk}");
-    }
-}
-
-/// A system message already in the conversation wins; there is exactly one
-/// system prompt on either wire.
-#[test]
-fn an_existing_system_message_wins_and_is_never_duplicated() {
-    let none = crate::session::PairTuning::default();
-    let mut msgs = convo();
-    msgs.insert(0, json!({ "role": "system", "content": "OWN" }));
-    let r = local::request(local::Api::OpenAi, &params("SYS", &none), &msgs);
-    let systems = r.body["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|m| m["role"] == "system")
-        .count();
-    assert_eq!(systems, 1);
-    assert_eq!(r.body["messages"][0]["content"], "OWN");
-    let r = local::request(local::Api::Anthropic, &params("SYS", &none), &msgs);
-    assert_eq!(r.body["system"], "OWN");
-    assert!(
-        r.body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|m| m["role"] != "system")
-    );
-}
-
-/// A fence over text an earlier fence changed is refused whole, owed to the
-/// model as a note, and the fences after it still apply.
-#[test]
-fn an_overlapping_fence_is_rejected_and_the_rest_applies() {
-    let text = "a\nb\nc\nd\ne";
-    let harness = OwnerHarness::start(text);
-    let (state, stop, pump) = pumped_state(&harness);
-    state.lock().unwrap().begin_turn("demo.txt", text, false);
-    let fence = |start: (usize, usize), end: (usize, usize), body: &str| {
-        apply_fence_event(
-            &state,
-            FenceEvent::EditStart {
-                file: String::from("demo.txt"),
-                start,
-                end,
-            },
-        );
-        apply_fence_event(&state, FenceEvent::EditBody(body.to_string()));
-        apply_fence_event(&state, FenceEvent::EditEnd);
-    };
-    fence((1, 0), (2, 1), "BC");
-    fence((2, 0), (3, 1), "XX"); // cuts through "c": refused
-    fence((4, 0), (4, 1), "E");
-    let st = state.lock().unwrap();
-    assert_eq!(st.session.doc_text("demo.txt").unwrap(), "a\nBC\nd\nE");
-    let owed = st.pending_note.clone().unwrap_or_default();
-    assert!(owed.contains("rejected (overlap)"), "{owed}");
-    drop(st);
-    stop.store(true, Ordering::Relaxed);
-    pump.join().unwrap();
-}
-
-/// A claude config directory that cannot be read right now does not erase
-/// the saved session id: the run starts a fresh conversation but the id is
-/// kept for when the directory is readable again.
-#[test]
-fn an_unreadable_claude_config_keeps_the_saved_session_id() {
-    let dir = tempfile::tempdir().unwrap();
-    let saved = dir.path().join("x.session");
-    std::fs::write(&saved, "keep-me").unwrap();
-    let config = dir.path().join("config");
-    std::fs::create_dir_all(&config).unwrap();
-    // `projects` is a file: reading it as a directory fails, not NotFound.
-    std::fs::write(config.join("projects"), "").unwrap();
-    let args = history::claude_args_in(&saved, &config, history::Mode::On);
-    assert_eq!(args[0], "--session-id");
-    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "keep-me");
-    // A config with no projects folder at all means no transcript: replaced.
-    let empty = dir.path().join("empty");
-    std::fs::create_dir_all(&empty).unwrap();
-    let args = history::claude_args_in(&saved, &empty, history::Mode::On);
-    assert_eq!(args[0], "--session-id");
-    assert_ne!(std::fs::read_to_string(&saved).unwrap(), "keep-me");
-}
-
-/// Anthropic's list marks every entry `"type": "model"`; those are chat
-/// models, and an embeddings entry still is not.
-#[test]
-fn anthropic_model_objects_are_chat_models() {
-    let list = super::models::parse(
-        r#"{"data":[{"id":"claude-x","type":"model"},{"id":"emb","type":"embedding"}]}"#,
-    );
-    let chat: Vec<_> = list
-        .iter()
-        .filter(|m| m.chat)
-        .map(|m| m.id.as_str())
-        .collect();
-    assert_eq!(chat, ["claude-x"]);
-}
-
-/// A header or terminator wrapped in backticks / trailing spaces still counts.
-#[test]
-fn backtick_wrapped_fence_markers_still_work() {
-    for chunk in [1, 5, 100] {
-        let events = run_chunks(
-            "answer\n<<<NOTE a.cpp:252>>>`\nremark\n`<<<END>>>` \nafter\n",
-            chunk,
-        );
-        assert!(
-            events.iter().any(
-                |e| matches!(e, FenceEvent::NoteStart { file, row } if file == "a.cpp" && *row == 252)
-            ),
-            "chunk {chunk}"
-        );
-        assert_eq!(note_body_of(&events), "remark", "chunk {chunk}");
-        let c = commentary_of(&events);
-        assert!(
-            c.contains("answer") && c.contains("after") && !c.contains("<<<"),
-            "{c:?}"
-        );
-    }
-}
-
 /// Context accounting: nothing happens under the limit; over it the oldest
 /// exchanges go first, whole, keeping the newest turn; a turn that cannot fit
 /// alone is reported, not sent.
@@ -2748,251 +2622,6 @@ fn context_fit_trims_oldest_exchanges_and_refuses_oversized_turns() {
     ));
     assert_eq!(one.len(), 1);
     assert!(too_big_message(100_000, 24_000).contains("--context"));
-}
-
-fn convo() -> Vec<Value> {
-    vec![
-        json!({ "role": "user", "content": "q1" }),
-        json!({ "role": "assistant", "content": "a1" }),
-        json!({ "role": "user", "content": "q2" }),
-    ]
-}
-
-/// Sampler fields are sent only when set, and each wire gets only its own.
-#[test]
-fn each_wire_receives_only_the_sampler_fields_it_supports() {
-    let none = crate::session::PairTuning::default();
-    for api in [local::Api::OpenAi, local::Api::Anthropic] {
-        let b = local::request(api, &params("S", &none), &convo()).body;
-        for k in [
-            "temperature",
-            "top_p",
-            "top_k",
-            "seed",
-            "presence_penalty",
-            "frequency_penalty",
-        ] {
-            assert!(b.get(k).is_none(), "{k} is not sent unless set");
-        }
-    }
-    let all = crate::session::PairTuning {
-        temperature: Some(0.0),
-        top_p: Some(0.8),
-        top_k: Some(20),
-        seed: Some(7),
-        presence_penalty: Some(1.5),
-        frequency_penalty: Some(0.25),
-        ..Default::default()
-    };
-    let o = local::request(local::Api::OpenAi, &params("S", &all), &convo()).body;
-    assert_eq!(o["temperature"], 0.0);
-    assert_eq!(
-        (o["top_p"].as_f64(), o["top_k"].as_u64(), o["seed"].as_u64()),
-        (Some(0.8), Some(20), Some(7))
-    );
-    assert_eq!(
-        (
-            o["presence_penalty"].as_f64(),
-            o["frequency_penalty"].as_f64()
-        ),
-        (Some(1.5), Some(0.25))
-    );
-    // top_k on the OpenAI wire only when asked for.
-    let no_k = crate::session::PairTuning {
-        temperature: Some(0.0),
-        ..Default::default()
-    };
-    assert!(
-        local::request(local::Api::OpenAi, &params("S", &no_k), &convo())
-            .body
-            .get("top_k")
-            .is_none()
-    );
-    let a = local::request(local::Api::Anthropic, &params("S", &all), &convo()).body;
-    assert_eq!(
-        (
-            a["temperature"].as_f64(),
-            a["top_p"].as_f64(),
-            a["top_k"].as_u64()
-        ),
-        (Some(0.0), Some(0.8), Some(20))
-    );
-    for k in ["seed", "presence_penalty", "frequency_penalty"] {
-        assert!(a.get(k).is_none(), "{k} has no Anthropic field");
-    }
-    // The Anthropic wire's temperature tops out at 1.
-    let hot = crate::session::PairTuning {
-        temperature: Some(1.7),
-        ..Default::default()
-    };
-    assert_eq!(
-        local::request(local::Api::Anthropic, &params("S", &hot), &convo()).body["temperature"],
-        1.0
-    );
-}
-
-/// An ask about a file outside the workspace is read-only prose over the
-/// selected rows only.
-#[test]
-fn external_selection_turn_is_read_only_and_scoped() {
-    let t =
-        compose_external_selection_turn("/usr/include/x.h", (1, 2), "what is this", "a\nb\nc\nd");
-    assert!(t.contains("OUTSIDE the workspace"));
-    assert!(t.contains("1|b") && t.contains("2|c"));
-    assert!(!t.contains("0|a") && !t.contains("3|d"));
-    assert!(t.contains("Do NOT emit EDIT or NOTE"));
-}
-
-/// A box's Forget drops each answer found in its text with the turn that
-/// prompted it, and leaves the rest of the conversation alone.
-#[test]
-fn forgetting_a_box_removes_its_answers_and_their_prompts() {
-    use super::history::forget_exchange;
-    use serde_json::json;
-    let mut msgs = vec![
-        json!({ "role": "user", "content": "ask about foo" }),
-        json!({ "role": "assistant", "content": "foo does X" }),
-        json!({ "role": "user", "content": "ask about bar" }),
-        json!({ "role": "assistant", "content": "bar does Y" }),
-        json!({ "role": "user", "content": "reply on foo" }),
-        json!({ "role": "assistant", "content": "More on foo." }),
-    ];
-    let gone = forget_exchange(
-        &mut msgs,
-        "you: ask about foo\nfoo does X\nyou: reply on foo\nMore on foo.",
-    );
-    assert_eq!(gone, 4);
-    assert_eq!(
-        msgs,
-        vec![
-            json!({ "role": "user", "content": "ask about bar" }),
-            json!({ "role": "assistant", "content": "bar does Y" }),
-        ]
-    );
-    assert_eq!(forget_exchange(&mut msgs, "something else"), 0);
-}
-
-/// "New Conversation" deletes what the seat would resume: the local
-/// conversation of that server (the claude session id goes with it).
-#[test]
-fn forgetting_the_conversation_deletes_what_the_seat_resumes() {
-    let tmp = tempfile::tempdir().unwrap();
-    let ws = tmp.path();
-    let url = "http://localhost:52625/v1";
-    let local = history::local_path(ws, "navigator", url);
-    std::fs::create_dir_all(local.parent().unwrap()).unwrap();
-    std::fs::write(&local, "[]").unwrap();
-    history::forget_conversation(ws, "navigator", Some(url));
-    assert!(!local.exists());
-    // Nothing to forget is not an error.
-    history::forget_conversation(ws, "navigator", None);
-}
-
-/// Models copy the prompt's `<file>:<row>>>>` template and close the header
-/// with four `>`: that must still open the fence (it used to show the raw
-/// `<<<NOTE` / `<<<END>>>` text in the comment box). Two do not.
-#[test]
-fn headers_closed_with_extra_angle_brackets_still_open_the_fence() {
-    for chunk in [1, 4, 100] {
-        let events = run_chunks("<<<NOTE a.cpp:0>>>>\nremark\n<<<END>>>\n", chunk);
-        assert!(
-            events.iter().any(
-                |e| matches!(e, FenceEvent::NoteStart { file, row } if file == "a.cpp" && *row == 0)
-            ),
-            "chunk {chunk}"
-        );
-        assert_eq!(note_body_of(&events), "remark");
-        assert!(!commentary_of(&events).contains("<<<"));
-        let events = run_chunks("<<<EDIT a.cpp:0:0-0:0>>>>\nx\n<<<END>>>\n", chunk);
-        assert_eq!(body_of(&events), "x");
-    }
-    // A single `>` is not a closer.
-    let events = run_chunks("<<<NOTE a.cpp:0>\nremark\n<<<END>>>\n", 100);
-    assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, FenceEvent::NoteStart { .. }))
-    );
-}
-
-/// A header closed with only two `>` (and a space before them) still opens.
-#[test]
-fn headers_with_a_short_closer_still_open_the_fence() {
-    for chunk in [1, 7, 100] {
-        let events = run_chunks("<<<NOTE a.cpp:293 >>\nbody\n<<<END>>>\n", chunk);
-        assert!(
-            events.iter().any(
-                |e| matches!(e, FenceEvent::NoteStart { file, row } if file == "a.cpp" && *row == 293)
-            ),
-            "chunk {chunk}"
-        );
-        assert_eq!(note_body_of(&events), "body", "chunk {chunk}");
-    }
-}
-
-/// A conversation resumes on the same server only: a switch to another one
-/// starts empty instead of sending the old transcript there.
-#[test]
-fn history_is_keyed_by_server() {
-    let ws = std::path::Path::new("/w");
-    let local = history::local_path(ws, "navigator", "http://localhost:52625/v1");
-    assert_eq!(
-        local,
-        history::local_path(ws, "navigator", "http://localhost:52625/v1/")
-    );
-    assert_ne!(
-        local,
-        history::local_path(ws, "navigator", "https://hosted.example/v1")
-    );
-}
-
-/// `~/` in `instructions_file` is the home directory.
-#[test]
-fn instructions_file_expands_the_home_directory() {
-    let home = tempfile::tempdir().unwrap();
-    std::fs::write(home.path().join("ru.md"), "HOMEFILE").unwrap();
-    let list = super::providers::parse(
-        "[s]\nbase_url = \"http://localhost:1\"\ninstructions_file = \"~/ru.md\"\n",
-    )
-    .unwrap();
-    let ws = tempfile::tempdir().unwrap();
-    let got = list[0].instructions_text_in(ws.path(), Some(home.path().to_path_buf()));
-    assert_eq!(got.as_deref(), Some("HOMEFILE"));
-}
-
-/// Every fence of a turn counts against the snapshot: the second edit keeps
-/// its snapshot rows although the first one changed the line count.
-#[test]
-fn later_fences_keep_snapshot_coordinates() {
-    let text = "a\nb\nc\nd\ne";
-    let harness = OwnerHarness::start(text);
-    let (state, stop, pump) = pumped_state(&harness);
-    state.lock().unwrap().begin_turn("demo.txt", text, false);
-    let fence = |start: (usize, usize), end: (usize, usize), body: &str| {
-        apply_fence_event(
-            &state,
-            FenceEvent::EditStart {
-                file: String::from("demo.txt"),
-                start,
-                end,
-            },
-        );
-        apply_fence_event(&state, FenceEvent::EditBody(body.to_string()));
-        apply_fence_event(&state, FenceEvent::EditEnd);
-    };
-    // "b" (row 1) becomes three rows; then "d" (row 3 of the SNAPSHOT) becomes "D".
-    fence((1, 0), (1, 1), "B1\nB2\nB3");
-    fence((3, 0), (3, 1), "D");
-    let doc = state
-        .lock()
-        .unwrap()
-        .session
-        .doc_text("demo.txt")
-        .unwrap()
-        .to_string();
-    assert_eq!(doc, "a\nB1\nB2\nB3\nc\nD\ne");
-    stop.store(true, Ordering::Relaxed);
-    pump.join().unwrap();
 }
 
 /// `local` and the older `ollama` both seat a local endpoint; anything else
@@ -3070,119 +2699,73 @@ fn pair_history_trims_roundtrips_and_picks_claude_flags() {
     assert!(claude_args_in(&sess, &cfg, Mode::Off).is_empty());
 }
 
-fn params<'a>(
-    system: &'a str,
-    sampler: &'a crate::session::PairTuning,
-) -> local::RequestParams<'a> {
-    local::RequestParams {
-        model: "m",
-        system,
-        cap: 1000,
-        reasoning: None,
-        sampler,
-    }
+/// A base that already carries an API version keeps it (Gemini's
+/// `/v1beta/openai`, OpenAI-style `/v1`); a bare host or prefix gets `/v1`.
+#[test]
+fn the_endpoint_url_does_not_double_an_api_version() {
+    use local::endpoint_url as u;
+    let chat = "/v1/chat/completions";
+    assert_eq!(
+        u(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            chat
+        ),
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    );
+    assert_eq!(
+        u("https://opencode.ai/inference/go/v1/", chat),
+        "https://opencode.ai/inference/go/v1/chat/completions"
+    );
+    assert_eq!(
+        u("https://opencode.ai/inference/go", chat),
+        "https://opencode.ai/inference/go/v1/chat/completions"
+    );
+    assert_eq!(
+        u("http://localhost:11434", "/v1/messages"),
+        "http://localhost:11434/v1/messages"
+    );
+    assert_eq!(
+        u("https://api.example.com/v2", chat),
+        "https://api.example.com/v2/chat/completions"
+    );
+    // Not a version: names that merely start with a v.
+    assert_eq!(
+        u("https://host/vllm", chat),
+        "https://host/vllm/v1/chat/completions"
+    );
 }
 
 /// A server's own instructions (text and file) and `.croft/pair.<server>.md`
 /// ride after the shared ones, in that order; another server's file and an
 /// entry name that is not a plain word add nothing.
 #[test]
-fn project_prompt_adds_the_servers_own_instructions() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(".croft")).unwrap();
-    std::fs::write(dir.path().join("ru.md"), "Keep code as is.\n").unwrap();
-    std::fs::write(dir.path().join(".croft/pair.md"), "SHARED\n").unwrap();
-    std::fs::write(dir.path().join(".croft/pair.fastflow.md"), "LOCALFILE\n").unwrap();
-    std::fs::write(dir.path().join(".croft/pair.other.md"), "NOT-MINE\n").unwrap();
-    let list = super::providers::parse(
-        "[fastflow]\nbase_url = \"http://localhost:52625\"\n\
-         instructions = \"Отвечай по-русски.\"\ninstructions_file = \"ru.md\"\n",
-    )
-    .unwrap();
-    let p = project_prompt(dir.path(), list.first());
-    let at = |needle: &str| {
-        p.find(needle)
-            .unwrap_or_else(|| panic!("{needle} missing in {p}"))
+fn a_small_context_window_caps_the_reply_it_asks_for() {
+    assert_eq!(context::reserve(4096, 8192), 1024);
+    assert_eq!(context::reserve(131_072, 8192), 8192);
+    // A model with more output room keeps it, up to a quarter of the window.
+    assert_eq!(context::reserve(131_072, 65_536), 32_768);
+    assert_eq!(context::reserve(400_000, 65_536), 65_536);
+}
+
+/// A failed model-list fetch does not stand forever, and the picker's list
+/// replaces it.
+#[test]
+fn a_published_list_replaces_a_cached_failure() {
+    use super::models::{self, ModelInfo};
+    let base = "http://127.0.0.1:1/cache-test";
+    models::remember_failure_for_test(base);
+    let m = ModelInfo {
+        id: "m".into(),
+        chat: true,
+        wire: None,
+        wire_base: None,
+        context: None,
+        output: Some(32_000),
+        training: false,
+        free: false,
     };
-    assert!(at("Отвечай по-русски.") < at("Keep code as is."));
-    assert!(at("Keep code as is.") < at("SHARED"));
-    assert!(at("SHARED") < at("LOCALFILE"));
-    assert!(!p.contains("NOT-MINE"));
-    // Without the provider only the shared file is read.
-    let q = project_prompt(dir.path(), None);
-    assert!(q.contains("SHARED") && !q.contains("LOCALFILE") && !q.contains("Отвечай"));
-    assert_eq!(super::provider::provider_prompt_file("../x"), None);
-    assert_eq!(
-        super::provider::provider_prompt_file("fast-flow_2").as_deref(),
-        Some(".croft/pair.fast-flow_2.md")
-    );
-}
-
-/// The workspace's `.croft/pair.md` and `CONTEXT.md` ride in the system
-/// prompt after the protocol; absent or empty files add nothing.
-#[test]
-fn project_prompt_reads_the_editable_files() {
-    let dir = tempfile::tempdir().unwrap();
-    assert_eq!(project_prompt(dir.path(), None), "");
-    std::fs::create_dir_all(dir.path().join(".croft")).unwrap();
-    std::fs::write(dir.path().join(".croft/pair.md"), "Prefer small diffs.\n").unwrap();
-    std::fs::write(dir.path().join("CONTEXT.md"), "  \n").unwrap();
-    let p = project_prompt(dir.path(), None);
-    assert!(p.contains("PROJECT INSTRUCTIONS") && p.contains("Prefer small diffs."));
-    assert!(
-        !p.contains("SAVED CONTEXT"),
-        "a blank CONTEXT.md adds nothing"
-    );
-    std::fs::write(dir.path().join("CONTEXT.md"), "## Goal\nport to vulkan\n").unwrap();
-    let p = project_prompt(dir.path(), None);
-    assert!(p.contains("SAVED CONTEXT") && p.contains("port to vulkan"));
-    // A huge file is cut, not sent whole in every request.
-    std::fs::write(dir.path().join("CONTEXT.md"), "z".repeat(100_000)).unwrap();
-    assert!(project_prompt(dir.path(), None).len() < 60_000);
-}
-
-/// An answer the model left through its note tool joins the thread it was
-/// asked in, and a prose twin of a tool note opens no second box.
-#[test]
-fn reply_notes_fold_into_their_thread_and_twins_are_found() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
-        return;
-    }
-    let harness = OwnerHarness::start("hello world\nsecond line");
-    let script = harness._dir.path().join("fake_claude.py");
-    std::fs::write(&script, FAKE_CLAUDE).unwrap();
-    let log = harness._dir.path().join("stdin.log");
-    let mut cmd = Command::new("python3");
-    cmd.arg(&script).arg(&log).arg("notes");
-    let host = crate::pair_host::PairHost::spawn_cmd(&harness.socket, "nav", None, cmd).unwrap();
-
-    let thread = host.add_note("demo.txt", 0, "question").unwrap();
-    assert_eq!(host.note_with_body("demo.txt", " question\n"), Some(thread));
-    assert_eq!(host.note_with_body("demo.txt", "other"), None);
-
-    let since = host.note_watermark();
-    let answer = host.add_note("demo.txt", 0, "the answer").unwrap();
-    assert!(answer >= since);
-    let folded = host.fold_notes_into(thread, since);
-    assert_eq!(folded, vec!["the answer".to_string()]);
-    let expected = vec![(thread, 0, "question\nthe answer".to_string())];
-    assert_eq!(
-        settle(&expected, || host.notes_snapshot("demo.txt")),
-        expected,
-        "one box, with the answer inside"
-    );
-    drop(host);
-}
-
-/// The save instruction names the sections and, when a file exists, asks for
-/// an update of it.
-#[test]
-fn save_context_instruction_updates_an_existing_file() {
-    let fresh = save_context_instruction(None);
-    assert!(fresh.contains("## Decisions") && !fresh.contains("CURRENT CONTEXT.md"));
-    let upd = save_context_instruction(Some("old notes"));
-    assert!(upd.contains("UPDATE it") && upd.contains("old notes"));
+    models::publish(base, std::slice::from_ref(&m));
+    assert_eq!(models::cached_for_test(base), Some(Some(vec![m])));
 }
 
 /// History holds whole buffers: nobody else on the machine may read it.
@@ -3349,42 +2932,6 @@ fn the_anthropic_body_keeps_system_top_level() {
     assert!(r.body.get("anthropic-version").is_none());
 }
 
-/// A base that already carries an API version keeps it (Gemini's
-/// `/v1beta/openai`, OpenAI-style `/v1`); a bare host or prefix gets `/v1`.
-#[test]
-fn the_endpoint_url_does_not_double_an_api_version() {
-    use local::endpoint_url as u;
-    let chat = "/v1/chat/completions";
-    assert_eq!(
-        u(
-            "https://generativelanguage.googleapis.com/v1beta/openai",
-            chat
-        ),
-        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-    );
-    assert_eq!(
-        u("https://opencode.ai/inference/go/v1/", chat),
-        "https://opencode.ai/inference/go/v1/chat/completions"
-    );
-    assert_eq!(
-        u("https://opencode.ai/inference/go", chat),
-        "https://opencode.ai/inference/go/v1/chat/completions"
-    );
-    assert_eq!(
-        u("http://localhost:11434", "/v1/messages"),
-        "http://localhost:11434/v1/messages"
-    );
-    assert_eq!(
-        u("https://api.example.com/v2", chat),
-        "https://api.example.com/v2/chat/completions"
-    );
-    // Not a version: names that merely start with a v.
-    assert_eq!(
-        u("https://host/vllm", chat),
-        "https://host/vllm/v1/chat/completions"
-    );
-}
-
 /// After the 404 on /v1/messages the second request is the OpenAI body, not
 /// the Anthropic one on a new path: the system prompt reaches the model.
 #[test]
@@ -3464,6 +3011,10 @@ fn the_model_entry_configures_the_turn_unless_pinned() {
 #[test]
 fn the_model_list_is_parsed_for_wire_limits_and_flags() {
     use super::models::{Wire, parse};
+    let anthropic =
+        parse(r#"{"data":[{"type":"model","id":"chat-1"},{"type":"embedding","id":"vector-1"}]}"#);
+    assert!(anthropic[0].usable());
+    assert!(!anthropic[1].usable());
     let models = parse(MODEL_LIST);
     assert_eq!(models.len(), 6);
     let ds = &models[0];
@@ -3609,4 +3160,590 @@ fn reasoning_content_becomes_one_thinking_event() {
         .collect();
     assert_eq!(thinking, ["weigh options"]);
     assert!(!messages[1].to_string().contains("weigh"), "{messages:?}");
+}
+
+/// A fetch that fails after the picker published a list must not wipe it.
+#[test]
+fn a_late_failed_fetch_keeps_a_published_list() {
+    use super::models::{self, ModelInfo};
+    let base = "http://127.0.0.1:1/race-test";
+    let m = ModelInfo {
+        id: "m".into(),
+        chat: true,
+        wire: None,
+        wire_base: None,
+        context: None,
+        output: None,
+        training: false,
+        free: false,
+    };
+    models::publish(base, std::slice::from_ref(&m));
+    assert_eq!(models::fail_for_test(base), Some(vec![m.clone()]));
+    assert_eq!(models::cached_for_test(base), Some(Some(vec![m])));
+}
+
+/// A claude config directory that cannot be read right now does not erase
+/// the saved session id: the run starts a fresh conversation but the id is
+/// kept for when the directory is readable again.
+#[test]
+fn an_unreadable_claude_config_keeps_the_saved_session_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = dir.path().join("x.session");
+    std::fs::write(&saved, "keep-me").unwrap();
+    let config = dir.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    // `projects` is a file: reading it as a directory fails, not NotFound.
+    std::fs::write(config.join("projects"), "").unwrap();
+    let args = history::claude_args_in(&saved, &config, history::Mode::On);
+    assert_eq!(args[0], "--session-id");
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "keep-me");
+    // A config with no projects folder at all means no transcript: replaced.
+    let empty = dir.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let args = history::claude_args_in(&saved, &empty, history::Mode::On);
+    assert_eq!(args[0], "--session-id");
+    assert_ne!(std::fs::read_to_string(&saved).unwrap(), "keep-me");
+}
+
+/// Anthropic's list marks every entry `"type": "model"`; those are chat
+/// models, and an embeddings entry still is not.
+#[test]
+fn anthropic_model_objects_are_chat_models() {
+    let list = super::models::parse(
+        r#"{"data":[{"id":"claude-x","type":"model"},{"id":"emb","type":"embedding"}]}"#,
+    );
+    let chat: Vec<_> = list
+        .iter()
+        .filter(|m| m.chat)
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(chat, ["claude-x"]);
+}
+
+/// A conversation resumes on the same server only: a switch to another one
+/// starts empty instead of sending the old transcript there.
+#[test]
+fn history_is_keyed_by_server() {
+    let ws = std::path::Path::new("/w");
+    let local = history::local_path(ws, "navigator", "http://localhost:52625/v1");
+    assert_eq!(
+        local,
+        history::local_path(ws, "navigator", "http://localhost:52625/v1/")
+    );
+    assert_ne!(
+        local,
+        history::local_path(ws, "navigator", "https://hosted.example/v1")
+    );
+}
+
+/// "New Conversation" deletes what the seat would resume: the local
+/// conversation of that server (the claude session id goes with it).
+#[test]
+fn forgetting_the_conversation_deletes_what_the_seat_resumes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let url = "http://localhost:52625/v1";
+    let local = history::local_path(ws, "navigator", url);
+    std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+    std::fs::write(&local, r#"[{"role":"user","content":"old"}]"#).unwrap();
+    history::forget_conversation(ws, "navigator", Some(url)).unwrap();
+    assert_eq!(std::fs::read(&local).unwrap(), b"[]");
+    std::fs::remove_file(&local).unwrap();
+    // Nothing to forget is not an error.
+    history::forget_conversation(ws, "navigator", None).unwrap();
+    std::fs::create_dir(&local).unwrap();
+    assert!(history::forget_conversation(ws, "navigator", Some(url)).is_err());
+    std::fs::remove_dir(&local).unwrap();
+}
+
+/// A retired seat's late write never lands over its replacement's, and a write
+/// made before retirement stays.
+#[test]
+fn a_retired_seat_does_not_overwrite_its_replacements_history() {
+    use std::sync::atomic::AtomicBool;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("h.json");
+    let old_seat = AtomicBool::new(false);
+    let new_seat = AtomicBool::new(false);
+    history::save_local_unless_retired(
+        &path,
+        &[json!({"role": "user", "content": "old1"})],
+        &old_seat,
+    );
+    // The seat is toggled off and on: the old one retires, the new one saves.
+    history::retire(&old_seat);
+    history::save_local_unless_retired(
+        &path,
+        &[json!({"role": "user", "content": "new"})],
+        &new_seat,
+    );
+    // The old worker finishes its turn late.
+    history::save_local_unless_retired(
+        &path,
+        &[json!({"role": "user", "content": "stale"})],
+        &old_seat,
+    );
+    let kept = history::load_local(&path);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0]["content"], "new");
+}
+
+/// A NOTE's row is the snapshot's too: after the model's own edit above it,
+/// the note still lands on the line it meant.
+#[test]
+fn a_note_row_is_counted_against_the_snapshot() {
+    let text = "a\nb\nc\nd";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    state.lock().unwrap().begin_turn("demo.txt", text, false);
+    apply_fence_event(
+        &state,
+        FenceEvent::EditStart {
+            file: String::from("demo.txt"),
+            start: (0, 0),
+            end: (0, 1),
+        },
+    );
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("A1\nA2\nA3")));
+    apply_fence_event(&state, FenceEvent::EditEnd);
+    apply_fence_event(
+        &state,
+        FenceEvent::NoteStart {
+            file: String::from("demo.txt"),
+            row: 2,
+        },
+    );
+    apply_fence_event(&state, FenceEvent::NoteBody(String::from("look")));
+    apply_fence_event(&state, FenceEvent::NoteEnd);
+    let st = state.lock().unwrap();
+    let lines = st.doc_lines("demo.txt").unwrap();
+    let off = st.notes.last().unwrap().offset;
+    assert_eq!(
+        position(&lines, off).0,
+        4,
+        "snapshot row 2 (\"c\") is row 4 now: {lines:?}"
+    );
+    drop(st);
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+/// `<<<END>>>>` (one `>` too many) still terminates the fence.
+#[test]
+fn an_end_marker_with_an_extra_angle_bracket_still_closes() {
+    for chunk in [1, 6, 100] {
+        let events = run_chunks("<<<NOTE a.cpp:3>>>\nbody\n<<<END>>>>\nafter\n", chunk);
+        assert_eq!(note_body_of(&events), "body", "chunk {chunk}");
+        assert!(commentary_of(&events).contains("after"), "chunk {chunk}");
+    }
+}
+
+/// A system message already in the conversation wins; there is exactly one
+/// system prompt on either wire.
+#[test]
+fn an_existing_system_message_wins_and_is_never_duplicated() {
+    let none = crate::session::PairTuning::default();
+    let mut msgs = convo();
+    msgs.insert(0, json!({ "role": "system", "content": "OWN" }));
+    let r = local::request(local::Api::OpenAi, &params("SYS", &none), &msgs);
+    let systems = r.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "system")
+        .count();
+    assert_eq!(systems, 1);
+    assert_eq!(r.body["messages"][0]["content"], "OWN");
+    let r = local::request(local::Api::Anthropic, &params("SYS", &none), &msgs);
+    assert_eq!(r.body["system"], "OWN");
+    assert!(
+        r.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["role"] != "system")
+    );
+}
+
+/// A fence over text an earlier fence changed is refused whole, owed to the
+/// model as a note, and the fences after it still apply.
+#[test]
+fn an_overlapping_fence_is_rejected_and_the_rest_applies() {
+    let text = "a\nb\nc\nd\ne";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    state.lock().unwrap().begin_turn("demo.txt", text, false);
+    let fence = |start: (usize, usize), end: (usize, usize), body: &str| {
+        apply_fence_event(
+            &state,
+            FenceEvent::EditStart {
+                file: String::from("demo.txt"),
+                start,
+                end,
+            },
+        );
+        apply_fence_event(&state, FenceEvent::EditBody(body.to_string()));
+        apply_fence_event(&state, FenceEvent::EditEnd);
+    };
+    fence((1, 0), (2, 1), "BC");
+    fence((2, 0), (3, 1), "XX"); // cuts through "c": refused
+    fence((4, 0), (4, 1), "E");
+    let st = state.lock().unwrap();
+    assert_eq!(st.session.doc_text("demo.txt").unwrap(), "a\nBC\nd\nE");
+    let owed = st.pending_note.clone().unwrap_or_default();
+    assert!(owed.contains("rejected (overlap)"), "{owed}");
+    drop(st);
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+/// A header or terminator wrapped in backticks / trailing spaces still counts.
+#[test]
+fn backtick_wrapped_fence_markers_still_work() {
+    for chunk in [1, 5, 100] {
+        let events = run_chunks(
+            "answer\n<<<NOTE a.cpp:252>>>`\nremark\n`<<<END>>>` \nafter\n",
+            chunk,
+        );
+        assert!(
+            events.iter().any(
+                |e| matches!(e, FenceEvent::NoteStart { file, row } if file == "a.cpp" && *row == 252)
+            ),
+            "chunk {chunk}"
+        );
+        assert_eq!(note_body_of(&events), "remark", "chunk {chunk}");
+        let c = commentary_of(&events);
+        assert!(
+            c.contains("answer") && c.contains("after") && !c.contains("<<<"),
+            "{c:?}"
+        );
+    }
+}
+
+fn convo() -> Vec<Value> {
+    vec![
+        json!({ "role": "user", "content": "q1" }),
+        json!({ "role": "assistant", "content": "a1" }),
+        json!({ "role": "user", "content": "q2" }),
+    ]
+}
+
+/// Sampler fields are sent only when set, and each wire gets only its own.
+#[test]
+fn each_wire_receives_only_the_sampler_fields_it_supports() {
+    let none = crate::session::PairTuning::default();
+    for api in [local::Api::OpenAi, local::Api::Anthropic] {
+        let b = local::request(api, &params("S", &none), &convo()).body;
+        for k in [
+            "temperature",
+            "top_p",
+            "top_k",
+            "seed",
+            "presence_penalty",
+            "frequency_penalty",
+        ] {
+            assert!(b.get(k).is_none(), "{k} is not sent unless set");
+        }
+    }
+    let all = crate::session::PairTuning {
+        temperature: Some(0.0),
+        top_p: Some(0.8),
+        top_k: Some(20),
+        seed: Some(7),
+        presence_penalty: Some(1.5),
+        frequency_penalty: Some(0.25),
+        ..Default::default()
+    };
+    let o = local::request(local::Api::OpenAi, &params("S", &all), &convo()).body;
+    assert_eq!(o["temperature"], 0.0);
+    assert_eq!(
+        (o["top_p"].as_f64(), o["top_k"].as_u64(), o["seed"].as_u64()),
+        (Some(0.8), Some(20), Some(7))
+    );
+    assert_eq!(
+        (
+            o["presence_penalty"].as_f64(),
+            o["frequency_penalty"].as_f64()
+        ),
+        (Some(1.5), Some(0.25))
+    );
+    // top_k on the OpenAI wire only when asked for.
+    let no_k = crate::session::PairTuning {
+        temperature: Some(0.0),
+        ..Default::default()
+    };
+    assert!(
+        local::request(local::Api::OpenAi, &params("S", &no_k), &convo())
+            .body
+            .get("top_k")
+            .is_none()
+    );
+    let a = local::request(local::Api::Anthropic, &params("S", &all), &convo()).body;
+    assert_eq!(
+        (
+            a["temperature"].as_f64(),
+            a["top_p"].as_f64(),
+            a["top_k"].as_u64()
+        ),
+        (Some(0.0), Some(0.8), Some(20))
+    );
+    for k in ["seed", "presence_penalty", "frequency_penalty"] {
+        assert!(a.get(k).is_none(), "{k} has no Anthropic field");
+    }
+    // The Anthropic wire's temperature tops out at 1.
+    let hot = crate::session::PairTuning {
+        temperature: Some(1.7),
+        ..Default::default()
+    };
+    assert_eq!(
+        local::request(local::Api::Anthropic, &params("S", &hot), &convo()).body["temperature"],
+        1.0
+    );
+}
+
+/// An ask about a file outside the workspace is read-only prose over the
+/// selected rows only.
+#[test]
+fn external_selection_turn_is_read_only_and_scoped() {
+    let t =
+        compose_external_selection_turn("/usr/include/x.h", (1, 2), "what is this", "a\nb\nc\nd");
+    assert!(t.contains("OUTSIDE the workspace"));
+    assert!(t.contains("1|b") && t.contains("2|c"));
+    assert!(!t.contains("0|a") && !t.contains("3|d"));
+    assert!(t.contains("Do NOT emit EDIT or NOTE"));
+}
+
+/// A box's Forget drops each answer found in its text with the turn that
+/// prompted it, and leaves the rest of the conversation alone.
+#[test]
+fn forgetting_a_box_removes_its_answers_and_their_prompts() {
+    use super::history::forget_exchange;
+    use serde_json::json;
+    let mut msgs = vec![
+        json!({ "role": "user", "content": "ask about foo" }),
+        json!({ "role": "assistant", "content": "foo does X" }),
+        json!({ "role": "user", "content": "ask about bar" }),
+        json!({ "role": "assistant", "content": "bar does Y" }),
+        json!({ "role": "user", "content": "reply on foo" }),
+        json!({ "role": "assistant", "content": "More on foo." }),
+    ];
+    let gone = forget_exchange(
+        &mut msgs,
+        "you: ask about foo\nfoo does X\nyou: reply on foo\nMore on foo.",
+    );
+    assert_eq!(gone, 4);
+    assert_eq!(
+        msgs,
+        vec![
+            json!({ "role": "user", "content": "ask about bar" }),
+            json!({ "role": "assistant", "content": "bar does Y" }),
+        ]
+    );
+    assert_eq!(forget_exchange(&mut msgs, "something else"), 0);
+}
+
+/// Models copy the prompt's `<file>:<row>>>>` template and close the header
+/// with four `>`: that must still open the fence (it used to show the raw
+/// `<<<NOTE` / `<<<END>>>` text in the comment box). Two do not.
+#[test]
+fn headers_closed_with_extra_angle_brackets_still_open_the_fence() {
+    for chunk in [1, 4, 100] {
+        let events = run_chunks("<<<NOTE a.cpp:0>>>>\nremark\n<<<END>>>\n", chunk);
+        assert!(
+            events.iter().any(
+                |e| matches!(e, FenceEvent::NoteStart { file, row } if file == "a.cpp" && *row == 0)
+            ),
+            "chunk {chunk}"
+        );
+        assert_eq!(note_body_of(&events), "remark");
+        assert!(!commentary_of(&events).contains("<<<"));
+        let events = run_chunks("<<<EDIT a.cpp:0:0-0:0>>>>\nx\n<<<END>>>\n", chunk);
+        assert_eq!(body_of(&events), "x");
+    }
+    // A single `>` is not a closer.
+    let events = run_chunks("<<<NOTE a.cpp:0>\nremark\n<<<END>>>\n", 100);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, FenceEvent::NoteStart { .. }))
+    );
+}
+
+/// A header closed with only two `>` (and a space before them) still opens.
+#[test]
+fn headers_with_a_short_closer_still_open_the_fence() {
+    for chunk in [1, 7, 100] {
+        let events = run_chunks("<<<NOTE a.cpp:293 >>\nbody\n<<<END>>>\n", chunk);
+        assert!(
+            events.iter().any(
+                |e| matches!(e, FenceEvent::NoteStart { file, row } if file == "a.cpp" && *row == 293)
+            ),
+            "chunk {chunk}"
+        );
+        assert_eq!(note_body_of(&events), "body", "chunk {chunk}");
+    }
+}
+
+/// `~/` in `instructions_file` is the home directory.
+#[test]
+fn instructions_file_expands_the_home_directory() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("ru.md"), "HOMEFILE").unwrap();
+    let list = super::providers::parse(
+        "[s]\nbase_url = \"http://localhost:1\"\ninstructions_file = \"~/ru.md\"\n",
+    )
+    .unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let got = list[0].instructions_text_in(ws.path(), Some(home.path().to_path_buf()));
+    assert_eq!(got.as_deref(), Some("HOMEFILE"));
+}
+
+/// Every fence of a turn counts against the snapshot: the second edit keeps
+/// its snapshot rows although the first one changed the line count.
+#[test]
+fn later_fences_keep_snapshot_coordinates() {
+    let text = "a\nb\nc\nd\ne";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    state.lock().unwrap().begin_turn("demo.txt", text, false);
+    let fence = |start: (usize, usize), end: (usize, usize), body: &str| {
+        apply_fence_event(
+            &state,
+            FenceEvent::EditStart {
+                file: String::from("demo.txt"),
+                start,
+                end,
+            },
+        );
+        apply_fence_event(&state, FenceEvent::EditBody(body.to_string()));
+        apply_fence_event(&state, FenceEvent::EditEnd);
+    };
+    // "b" (row 1) becomes three rows; then "d" (row 3 of the SNAPSHOT) becomes "D".
+    fence((1, 0), (1, 1), "B1\nB2\nB3");
+    fence((3, 0), (3, 1), "D");
+    let doc = state
+        .lock()
+        .unwrap()
+        .session
+        .doc_text("demo.txt")
+        .unwrap()
+        .to_string();
+    assert_eq!(doc, "a\nB1\nB2\nB3\nc\nD\ne");
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+fn params<'a>(
+    system: &'a str,
+    sampler: &'a crate::session::PairTuning,
+) -> local::RequestParams<'a> {
+    local::RequestParams {
+        model: "m",
+        system,
+        cap: 1000,
+        reasoning: None,
+        sampler,
+    }
+}
+
+/// A server's own instructions (text and file) and `.croft/pair.<server>.md`
+/// ride after the shared ones, in that order; another server's file and an
+/// entry name that is not a plain word add nothing.
+#[test]
+fn project_prompt_adds_the_servers_own_instructions() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".croft")).unwrap();
+    std::fs::write(dir.path().join("ru.md"), "Keep code as is.\n").unwrap();
+    std::fs::write(dir.path().join(".croft/pair.md"), "SHARED\n").unwrap();
+    std::fs::write(dir.path().join(".croft/pair.fastflow.md"), "LOCALFILE\n").unwrap();
+    std::fs::write(dir.path().join(".croft/pair.other.md"), "NOT-MINE\n").unwrap();
+    let list = super::providers::parse(
+        "[fastflow]\nbase_url = \"http://localhost:52625\"\n\
+         instructions = \"Отвечай по-русски.\"\ninstructions_file = \"ru.md\"\n",
+    )
+    .unwrap();
+    let p = project_prompt(dir.path(), list.first());
+    let at = |needle: &str| {
+        p.find(needle)
+            .unwrap_or_else(|| panic!("{needle} missing in {p}"))
+    };
+    assert!(at("Отвечай по-русски.") < at("Keep code as is."));
+    assert!(at("Keep code as is.") < at("SHARED"));
+    assert!(at("SHARED") < at("LOCALFILE"));
+    assert!(!p.contains("NOT-MINE"));
+    // Without the provider only the shared file is read.
+    let q = project_prompt(dir.path(), None);
+    assert!(q.contains("SHARED") && !q.contains("LOCALFILE") && !q.contains("Отвечай"));
+    assert_eq!(super::provider::provider_prompt_file("../x"), None);
+    assert_eq!(
+        super::provider::provider_prompt_file("fast-flow_2").as_deref(),
+        Some(".croft/pair.fast-flow_2.md")
+    );
+}
+
+/// The workspace's `.croft/pair.md` and `CONTEXT.md` ride in the system
+/// prompt after the protocol; absent or empty files add nothing.
+#[test]
+fn project_prompt_reads_the_editable_files() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(project_prompt(dir.path(), None), "");
+    std::fs::create_dir_all(dir.path().join(".croft")).unwrap();
+    std::fs::write(dir.path().join(".croft/pair.md"), "Prefer small diffs.\n").unwrap();
+    std::fs::write(dir.path().join("CONTEXT.md"), "  \n").unwrap();
+    let p = project_prompt(dir.path(), None);
+    assert!(p.contains("PROJECT INSTRUCTIONS") && p.contains("Prefer small diffs."));
+    assert!(
+        !p.contains("SAVED CONTEXT"),
+        "a blank CONTEXT.md adds nothing"
+    );
+    std::fs::write(dir.path().join("CONTEXT.md"), "## Goal\nport to vulkan\n").unwrap();
+    let p = project_prompt(dir.path(), None);
+    assert!(p.contains("SAVED CONTEXT") && p.contains("port to vulkan"));
+    // A huge file is cut, not sent whole in every request.
+    std::fs::write(dir.path().join("CONTEXT.md"), "z".repeat(100_000)).unwrap();
+    assert!(project_prompt(dir.path(), None).len() < 60_000);
+}
+
+/// An answer the model left through its note tool joins the thread it was
+/// asked in, and a prose twin of a tool note opens no second box.
+#[test]
+fn reply_notes_fold_into_their_thread_and_twins_are_found() {
+    if !is_on_path("python3") {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    }
+    let harness = OwnerHarness::start("hello world\nsecond line");
+    let script = harness._dir.path().join("fake_claude.py");
+    std::fs::write(&script, FAKE_CLAUDE).unwrap();
+    let log = harness._dir.path().join("stdin.log");
+    let mut cmd = Command::new("python3");
+    cmd.arg(&script).arg(&log).arg("notes");
+    let host = crate::pair_host::PairHost::spawn_cmd(&harness.socket, "nav", None, cmd).unwrap();
+
+    let thread = host.add_note("demo.txt", 0, "question").unwrap();
+    assert_eq!(host.note_with_body("demo.txt", " question\n"), Some(thread));
+    assert_eq!(host.note_with_body("demo.txt", "other"), None);
+
+    let since = host.note_watermark();
+    let answer = host.add_note("demo.txt", 0, "the answer").unwrap();
+    assert!(answer >= since);
+    let folded = host.fold_notes_into(thread, since);
+    assert_eq!(folded, vec!["the answer".to_string()]);
+    let expected = vec![(thread, 0, "question\nthe answer".to_string())];
+    assert_eq!(
+        settle(&expected, || host.notes_snapshot("demo.txt")),
+        expected,
+        "one box, with the answer inside"
+    );
+    drop(host);
+}
+
+/// The save instruction names the sections and, when a file exists, asks for
+/// an update of it.
+#[test]
+fn save_context_instruction_updates_an_existing_file() {
+    let fresh = save_context_instruction(None);
+    assert!(fresh.contains("## Decisions") && !fresh.contains("CURRENT CONTEXT.md"));
+    let upd = save_context_instruction(Some("old notes"));
+    assert!(upd.contains("UPDATE it") && upd.contains("old notes"));
 }

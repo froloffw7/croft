@@ -211,6 +211,75 @@ fn misspelled_subcommand_suggestions_and_exclusions() {
     assert_eq!(typo_error(&["croft", "atach"], dir.path()), None);
 }
 
+/// #943: opening a file under the current directory (`croft store/store.go`
+/// from the repo root) roots the workspace at the current directory rather
+/// than shrinking it to the file's immediate subfolder, as Vim, Neovim and
+/// Helix do. The root is read from the paths alone, before the first frame,
+/// so no project marker is looked for: a file opened from elsewhere, or
+/// from a broad directory such as `/`, still roots at its own folder.
+#[test]
+fn file_in_subfolder_roots_at_cwd_not_subfolder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+
+    // `croft store/store.go` from the root of a Go project.
+    let goproj = base.join("goproj");
+    std::fs::create_dir_all(goproj.join(".git")).unwrap();
+    std::fs::create_dir_all(goproj.join("store")).unwrap();
+    std::fs::write(goproj.join("go.mod"), "module example.com/goproj\n").unwrap();
+    let store_go = goproj.join("store/store.go");
+    std::fs::write(&store_go, "package store\n").unwrap();
+    let (root, open, _) =
+        resolve_workspace_from(Path::new("store/store.go"), None, &goproj).unwrap();
+    assert_eq!(root, goproj);
+    assert_eq!(open, Some(store_go.clone()));
+
+    assert_eq!(launch_root(&store_go, &goproj), Some(goproj.clone()));
+    let (_, explicit, at) = split_launch_location(
+        Path::new("store/store.go"),
+        Some(PathBuf::from("store/store.go:12:2")),
+        &goproj,
+    );
+    assert_eq!(at, Some((11, 1)));
+    let (root, opened, _) =
+        resolve_workspace_from(Path::new("store/store.go"), explicit, &goproj).unwrap();
+    assert_eq!(root, goproj);
+    assert_eq!(opened, Some(store_go.clone()));
+
+    // A file not written yet in a subfolder keeps the same root.
+    let (root, open, _) =
+        resolve_workspace_from(Path::new("store/new_file.go"), None, &goproj).unwrap();
+    assert_eq!(root, goproj);
+    assert_eq!(open, Some(goproj.join("store/new_file.go")));
+
+    // A folder with no project marker at all roots the same way.
+    let plain = base.join("plain");
+    std::fs::create_dir_all(plain.join("sub")).unwrap();
+    let note = plain.join("sub/notes.txt");
+    std::fs::write(&note, "hello\n").unwrap();
+    let (root, open, _) = resolve_workspace_from(Path::new("sub/notes.txt"), None, &plain).unwrap();
+    assert_eq!(root, plain);
+    assert_eq!(open, Some(note.clone()));
+
+    // The current directory wins over a repository below it: markers are
+    // never looked for.
+    let (root, open, _) =
+        resolve_workspace_from(Path::new("goproj/store/store.go"), None, &base).unwrap();
+    assert_eq!(root, base);
+    assert_eq!(open, Some(store_go.clone()));
+
+    // From a directory that does not contain the file, or from `/`, the file
+    // roots at its own folder, as a stray document does.
+    let other = base.join("elsewhere");
+    std::fs::create_dir_all(&other).unwrap();
+    let (root, open, _) = resolve_workspace_from(&store_go, None, &other).unwrap();
+    assert_eq!(root, goproj.join("store"));
+    assert_eq!(open, Some(store_go.clone()));
+    let (root, open, _) = resolve_workspace_from(&note, None, Path::new("/")).unwrap();
+    assert_eq!(root, plain.join("sub"));
+    assert_eq!(open, Some(note));
+}
+
 /// #1157: `resolve_workspace` handles directories, existing files (with and
 /// without an explicit `--open-file`), unwritten new files in existing folders,
 /// `.code-workspace` folder sets, and rejects missing parents or malformed
@@ -747,6 +816,12 @@ fn parses_pair_subcommand_flags_repl_task_and_providers() {
             task: None,
             provider: None,
             base_url: None,
+            api: None,
+            max_tokens: None,
+            context: None,
+            reasoning: None,
+            timeout: None,
+            endpoint: None,
             off: false,
             repl: false,
             ..
@@ -946,30 +1021,6 @@ fn pair_provider_resolution_normalisation_and_validation() {
     }
 }
 
-#[test]
-fn endpoint_names_a_server_from_the_list() {
-    let cli = Cli::parse_from([
-        "croft",
-        "pair",
-        "--endpoint",
-        "opencode",
-        "--model",
-        "glm-5.3-flash",
-    ]);
-    match cli.command {
-        Some(CliCommand::Pair {
-            endpoint,
-            provider,
-            base_url,
-            ..
-        }) => {
-            assert_eq!(endpoint.as_deref(), Some("opencode"));
-            assert!(provider.is_none() && base_url.is_none());
-        }
-        _ => panic!("expected Pair"),
-    }
-}
-
 /// The default caret name follows the backend; a chosen name is kept.
 #[test]
 fn the_default_seat_name_follows_the_backend() {
@@ -1000,4 +1051,28 @@ fn the_default_seat_name_follows_the_backend() {
         pair_seat_name(Some("claude".into()), Some("local"), Some("ollama"), None),
         "claude"
     );
+}
+
+#[test]
+fn endpoint_names_a_server_from_the_list() {
+    let cli = Cli::parse_from([
+        "croft",
+        "pair",
+        "--endpoint",
+        "opencode",
+        "--model",
+        "glm-5.3-flash",
+    ]);
+    match cli.command {
+        Some(CliCommand::Pair {
+            endpoint,
+            provider,
+            base_url,
+            ..
+        }) => {
+            assert_eq!(endpoint.as_deref(), Some("opencode"));
+            assert!(provider.is_none() && base_url.is_none());
+        }
+        _ => panic!("expected Pair"),
+    }
 }

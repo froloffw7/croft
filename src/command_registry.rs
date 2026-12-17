@@ -2915,6 +2915,18 @@ commands! {
         title: "Navigator: Hide Comment",
         hint: "Cmd+F4",
     }
+    /// Diff the saved file on disk against the active buffer (#993).
+    CompareActiveFileWithSaved {
+        id: "compare_active_file_with_saved",
+        title: "File: Compare Active File with Saved",
+        hint: "Cmd+K Cmd+D",
+    }
+    /// Diff the current clipboard text against the active buffer (#993).
+    CompareActiveFileWithClipboard {
+        id: "compare_active_file_with_clipboard",
+        title: "File: Compare Active File with Clipboard",
+        hint: "Cmd+K Cmd+C",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,

@@ -461,12 +461,13 @@ fn pair_persists_backend_and_name_across_off_and_reactivation() {
             .arg("--workspace")
             .arg(ws)
             .env("HOME", home)
+            .env_remove("XDG_STATE_HOME")
             .assert()
             .success();
         String::from_utf8(out.get_output().stdout.clone()).unwrap()
     };
     let read_record = |home: &std::path::Path| {
-        let dir = home.join(".cache/croft/sessions");
+        let dir = home.join(".local/state/croft/pair");
         let path = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())

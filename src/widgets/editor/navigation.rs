@@ -25,6 +25,7 @@ impl Editor {
     pub(super) fn end_caret_action(&mut self) {
         self.last_edit_kind = None;
         self.vertical_goal = None;
+        self.prune_auto_closers_for_caret();
     }
 
     pub fn move_up(&mut self) {
@@ -37,6 +38,7 @@ impl Editor {
             self.land_on_goal(goal);
         }
         self.last_edit_kind = None;
+        self.prune_auto_closers_for_caret();
     }
 
     pub fn move_down(&mut self) {
@@ -53,6 +55,7 @@ impl Editor {
             }
         }
         self.last_edit_kind = None;
+        self.prune_auto_closers_for_caret();
     }
 
     /// The column a vertical move from the caret should aim for: the one an
@@ -73,6 +76,73 @@ impl Editor {
             .get(self.cursor_row)
             .map_or(0, |line| floor_grapheme_col(line, goal));
         self.vertical_goal = Some((self.cursor_row, self.cursor_col, goal));
+    }
+
+    /// Record a carried vertical column (`curswant`) at the current cursor
+    /// position, e.g. `usize::MAX` for Vim's `$` motion (#1041).
+    pub fn set_vertical_goal(&mut self, goal: usize) {
+        self.vertical_goal = Some((self.cursor_row, self.cursor_col, goal));
+    }
+
+    /// Clamp `cursor_col` to at most `max_col`, keeping any active
+    /// `vertical_goal` anchored at the clamped column so subsequent
+    /// `move_up`/`move_down` calls preserve the carried `curswant` (#1041).
+    pub fn clamp_cursor_col_keeping_goal(&mut self, max_col: usize) {
+        let before = self.cursor_col;
+        if self.cursor_col > max_col {
+            self.cursor_col = max_col;
+            if let Some((row, col, goal)) = self.vertical_goal
+                && row == self.cursor_row
+                && col == before
+            {
+                self.vertical_goal = Some((row, self.cursor_col, goal));
+            }
+        }
+    }
+
+    /// Char column of the start of the last extended grapheme cluster on
+    /// `row`, or `0` if `row` is empty or out of bounds (#1041).
+    pub fn last_grapheme_col(&self, row: usize) -> usize {
+        self.lines
+            .get(row)
+            .map_or(0, |line| prev_grapheme_col(line, line.chars().count()))
+    }
+
+    /// Char column of the extended grapheme cluster boundary before `col` on
+    /// `row` (#1041).
+    pub fn prev_grapheme_col_at(&self, row: usize, col: usize) -> usize {
+        self.lines
+            .get(row)
+            .map_or(0, |line| prev_grapheme_col(line, col))
+    }
+
+    /// Char column of the extended grapheme cluster boundary after `col` on
+    /// `row`, saturating at the line's end (#1041).
+    pub fn next_grapheme_col_at(&self, row: usize, col: usize) -> usize {
+        self.lines
+            .get(row)
+            .map_or(0, |line| next_grapheme_col(line, col))
+    }
+
+    /// [`next_grapheme_col_n`] on `row`: `n` clusters right of `col`, no
+    /// further than `limit`, with the number of clusters stepped (#1041).
+    pub fn next_grapheme_col_n_at(
+        &self,
+        row: usize,
+        col: usize,
+        n: usize,
+        limit: usize,
+    ) -> (usize, usize) {
+        self.lines
+            .get(row)
+            .map_or((col, 0), |line| next_grapheme_col_n(line, col, n, limit))
+    }
+
+    /// [`prev_grapheme_col_n`] on `row`: `n` clusters left of `col` (#1041).
+    pub fn prev_grapheme_col_n_at(&self, row: usize, col: usize, n: usize) -> usize {
+        self.lines
+            .get(row)
+            .map_or(0, |line| prev_grapheme_col_n(line, col, n))
     }
 
     /// The Up arrow: [`Self::move_up`], and on the first line (or wrapped
@@ -718,6 +788,11 @@ impl Editor {
     /// Reply/Ignore footer unreachable with a line-granular top. Pulls the
     /// cursor along like `scroll_view_to`.
     pub(super) fn nonwrap_set_top(&mut self, row: usize) {
+        self.nonwrap_set_top_inner(row, false);
+    }
+
+    fn nonwrap_set_top_inner(&mut self, row: usize, preserve_caret: bool) {
+        let old_scroll = (self.scroll, self.scroll_sub);
         let viewport = self.text_rows();
         if viewport == 0 || self.lines.is_empty() {
             self.scroll = 0;
@@ -757,6 +832,11 @@ impl Editor {
             self.scroll
         };
         let floor = self.caret_floor_row().max(first_visible).min(last_visible);
+        if preserve_caret && !(floor..=last_visible).contains(&self.cursor_row) {
+            // The sticky header can raise the floor even for a visible line.
+            (self.scroll, self.scroll_sub) = old_scroll;
+            return;
+        }
         // A reply field whose box left the screen no longer holds the keys.
         if let Some(focus) = &self.comment_focus {
             let anchor = self
@@ -835,7 +915,15 @@ impl Editor {
         if line_row >= top && end <= top + viewport {
             return;
         }
-        self.nonwrap_set_top(end.saturating_sub(viewport).min(line_row));
+        let new_top = end.saturating_sub(viewport).min(line_row);
+        // An answer lands on its own: it must not drag the caret along. When
+        // the user has since moved off (the caret would fall outside the new
+        // view and be clamped onto another line), leave the view alone.
+        let caret_row = self.cursor_row + self.box_rows_between(0, self.cursor_row, bw);
+        if caret_row < new_top || caret_row >= new_top + viewport {
+            return;
+        }
+        self.nonwrap_set_top_inner(new_top, true);
     }
 
     /// Release the reply field's focus, keeping a non-empty draft for when
@@ -991,6 +1079,59 @@ pub(super) fn next_grapheme_col(line: &str, col: usize) -> usize {
         }
     }
     end
+}
+
+/// Char column `n` grapheme cluster boundaries after `col` on `line`, never
+/// past `limit`, and how many clusters were actually stepped over. One pass
+/// over the line however large `n` is, so a counted `l` or `x` costs the
+/// line's length, not the count times it (#1041).
+pub(super) fn next_grapheme_col_n(
+    line: &str,
+    col: usize,
+    n: usize,
+    limit: usize,
+) -> (usize, usize) {
+    if line.is_ascii() {
+        let steps = n.min(line.len().min(limit).saturating_sub(col));
+        return (col + steps, steps);
+    }
+    let (mut cur, mut steps, mut pos) = (col, 0, 0);
+    for g in line.graphemes(true) {
+        if steps == n {
+            break;
+        }
+        let end = pos + g.chars().count();
+        if end > cur {
+            if end > limit {
+                break;
+            }
+            cur = end;
+            steps += 1;
+        }
+        pos = end;
+    }
+    (cur, steps)
+}
+
+/// Char column `n` grapheme cluster boundaries before `col` on `line`,
+/// stopping at `0`, in one pass over the line (#1041).
+pub(super) fn prev_grapheme_col_n(line: &str, col: usize, n: usize) -> usize {
+    if n == 0 {
+        return col;
+    }
+    if line.is_ascii() {
+        return col.saturating_sub(n);
+    }
+    let mut starts = Vec::new();
+    let mut start = 0;
+    for g in line.graphemes(true) {
+        if start >= col {
+            break;
+        }
+        starts.push(start);
+        start += g.chars().count();
+    }
+    starts.len().checked_sub(n).map_or(0, |i| starts[i])
 }
 
 /// `col` moved back to the start of the grapheme cluster it falls inside, so

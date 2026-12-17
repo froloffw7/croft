@@ -25,6 +25,7 @@ impl App {
         label: &str,
         id: &str,
     ) {
+        self.arm_model_switch_offer();
         let mut card = MessageCard::new(title, text);
         card.offer = Some(crate::widgets::message_card::Offer {
             label: label.to_string(),
