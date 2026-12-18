@@ -1389,6 +1389,7 @@ fn js_arg_builders_escape_anchor_and_scope_vitest_and_jest() {
                 name: String::from("src/math.test.js::add::works"),
                 exact: true,
                 suite: false,
+                file: None,
             },
         ),
         [
@@ -1427,6 +1428,7 @@ fn coverage_args_scopes_install_offers_and_hoisted_lookup() {
         name: name.into(),
         exact,
         suite,
+        file: None,
     };
     assert_eq!(
         coverage_scope_args(Runner::Cargo, &scope("parse", false, true)),
@@ -2141,4 +2143,310 @@ fn vitest_projects_are_found_in_the_config_or_a_workspace_file() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("vite.config.mts"), "test: { projects: [] }").unwrap();
     assert!(vitest_has_projects(tmp.path()));
+}
+
+/// #1080 review: a run-at-cursor title from `.each`/`.for` is a template;
+/// its placeholders match what the runner filled in, so the cases it
+/// generated run, while plain text stays escaped.
+#[test]
+fn an_each_title_filters_on_the_names_its_cases_get() {
+    assert_eq!(title_filter_regex("doubles %i"), "doubles .*");
+    assert_eq!(title_filter_regex("adds $a + $b"), r"adds .* \+ .*");
+    assert_eq!(title_filter_regex("$row.user.name is ok."), r".* is ok\.");
+    assert_eq!(title_filter_regex("case %# of %$"), "case .* of .*");
+    assert_eq!(title_filter_regex("index $#"), "index .*");
+    assert_eq!(title_filter_regex("100%% sure"), "100%%? sure");
+    assert_eq!(title_filter_regex("costs $5 (net)"), r"costs \$5 \(net\)");
+    assert_eq!(title_filter_regex("50% off"), "50% off");
+    assert_eq!(title_filter_regex("equal values"), "equal values");
+
+    // The expansions vitest and jest report all match; a sibling does not.
+    let re = regex::Regex::new(&title_filter_regex("adds $a + $b = %i")).unwrap();
+    assert!(re.is_match("math adds 1 + 2 = 3"));
+    assert!(!re.is_match("math adds 1 - 2 = 3"));
+
+    assert_eq!(
+        vitest_filter_args("src/m.test.ts::doubles %i", false),
+        vec![
+            "run",
+            "src/m.test.ts",
+            "-t",
+            "doubles .*",
+            "--reporter=tap-flat"
+        ]
+    );
+    assert_eq!(
+        jest_filter_args("src/m.test.ts::doubles %i", false),
+        vec![
+            "--runTestsByPath",
+            "src/m.test.ts",
+            "-t",
+            "doubles .*",
+            "--json"
+        ]
+    );
+}
+
+/// #1080 review: run-at-cursor with coverage narrows a JS title to the
+/// caret's file, as its plain run does, so a title other files share adds
+/// neither their tests nor their coverage. Exact names, suites and other
+/// runners are as they were.
+#[test]
+fn a_coverage_run_at_cursor_keeps_to_the_carets_file() {
+    let root = Path::new("/w");
+    let at_cursor = CoverageScope {
+        name: String::from("equal values"),
+        exact: false,
+        suite: false,
+        file: Some(PathBuf::from("/w/src/math.test.ts")),
+    };
+    let scoped = scope_to_file(root, Runner::Vitest, &at_cursor);
+    assert_eq!(scoped.name, "src/math.test.ts::equal values");
+    assert_eq!(
+        coverage_scope_args(Runner::Vitest, &scoped),
+        vec!["src/math.test.ts", "-t", "equal values"]
+    );
+    assert_eq!(
+        scope_to_file(root, Runner::Jest, &at_cursor).name,
+        "src/math.test.ts::equal values"
+    );
+    assert_eq!(
+        scope_to_file(root, Runner::Pytest, &at_cursor),
+        at_cursor,
+        "only vitest and jest take a file::title name"
+    );
+    let exact = CoverageScope {
+        name: String::from("src/math.test.ts::equal values"),
+        exact: true,
+        ..at_cursor.clone()
+    };
+    assert_eq!(scope_to_file(root, Runner::Vitest, &exact), exact);
+    let no_file = CoverageScope {
+        file: None,
+        ..at_cursor.clone()
+    };
+    assert_eq!(scope_to_file(root, Runner::Vitest, &no_file), no_file);
+}
+
+/// #1383: running a single Rust doctest passes `cargo test --doc` with a
+/// whitespace-free filter, the doctest's `<line>)` (for item and crate-level
+/// doctests alike), without `--exact`, while regular unit tests still run
+/// with `-- --exact`.
+#[test]
+fn cargo_one_args_routes_doctests_through_doc_without_exact() {
+    assert_eq!(
+        cargo_one_args("src/lib.rs - add (line 3)"),
+        vec!["test", "--doc", "--color=never", "--", "3)"]
+    );
+    assert_eq!(
+        cargo_one_args("src/lib.rs - Foo::bar (line 12) - compile fail"),
+        vec!["test", "--doc", "--color=never", "--", "12)"]
+    );
+    assert_eq!(
+        cargo_one_args("src/lib.rs - (line 3)"),
+        vec!["test", "--doc", "--color=never", "--", "3)"]
+    );
+    assert_eq!(
+        cargo_one_args("tests::adds"),
+        vec!["test", "tests::adds", "--color=never", "--", "--exact"]
+    );
+    assert_eq!(
+        coverage_scope_args(
+            Runner::Cargo,
+            &CoverageScope {
+                name: String::from("src/lib.rs - add (line 3)"),
+                exact: true,
+                suite: false,
+                file: None,
+            },
+        ),
+        vec![
+            String::from("--doc"),
+            String::from("--"),
+            String::from("3)"),
+        ]
+    );
+    assert_eq!(
+        coverage_scope_args(
+            Runner::Cargo,
+            &CoverageScope {
+                name: String::from("src/lib.rs - (line 3)"),
+                exact: true,
+                suite: false,
+                file: None,
+            },
+        ),
+        vec![
+            String::from("--doc"),
+            String::from("--"),
+            String::from("3)"),
+        ]
+    );
+}
+
+/// #1383: the doctests a filter also catches are each skipped by a token the
+/// selected doctest's name lacks, so the skips can never catch it: a longer
+/// line number ending in its own, an item's other example, the same line in
+/// another file. One skip that already covers a doctest is not repeated.
+#[test]
+fn cargo_doctest_skips_leave_only_the_selected_doctest() {
+    let listed = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    // Greptile's case: the crate-level doctest at line 2 and a failing one at
+    // line 12 that its `2)` filter also selects.
+    assert_eq!(
+        cargo_doctest_skips(
+            "src/lib.rs - (line 2)",
+            &listed(&[
+                "src/lib.rs - (line 2)",
+                "src/lib.rs - beta (line 12)",
+                "src/lib.rs - gamma (line 112)",
+                "src/other.rs - (line 2)",
+            ]),
+        ),
+        vec!["--skip", "12)", "--skip", "src/other.rs"]
+    );
+    // An item's second example: its first one (line 2) is not even listed for
+    // `12)`, and a doctest at line 112 is skipped by its own line.
+    assert_eq!(
+        cargo_doctest_skips(
+            "src/lib.rs - add (line 12)",
+            &listed(&["src/lib.rs - add (line 12)", "src/lib.rs - add (line 112)"]),
+        ),
+        vec!["--skip", "112)"]
+    );
+    // Nothing else selected: nothing to skip.
+    assert!(
+        cargo_doctest_skips("src/lib.rs - (line 2)", &listed(&["src/lib.rs - (line 2)"]))
+            .is_empty()
+    );
+}
+
+/// #1383: running one doctest in a multi-doctest crate (including a crate-level
+/// doctest and a failing sibling its filter also catches) runs only the
+/// requested case: every case the run reports is forwarded here, so a
+/// sibling that ran would show up.
+#[test]
+fn single_doctest_run_selects_item_and_crate_level_without_unrelated_failures() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(
+        tmp.path().join("Cargo.toml"),
+        "[package]\nname = \"doctest_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("src/lib.rs"),
+        concat!(
+            "//! Crate doc\n",
+            "//! ```\n",
+            "//! assert_eq!(1 + 1, 2);\n",
+            "//! ```\n",
+            "\n",
+            "/// Alpha\n",
+            "/// ```\n",
+            "/// assert_eq!(2 + 2, 4);\n",
+            "/// ```\n",
+            "pub fn alpha() {}\n",
+            "/// Beta (line 12 shares the `2)` suffix with the crate-level test)\n",
+            "/// ```\n",
+            "/// assert_eq!(1, 2);\n",
+            "/// ```\n",
+            "pub fn beta() {}\n",
+        ),
+    )
+    .unwrap();
+
+    let run = |name: &str| -> (bool, Vec<TestCase>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let control = RunControl::default();
+        let etx = EpochTx {
+            tx: &tx,
+            epoch: 0,
+            codeql: Path::new("codeql"),
+            extensions: Path::new(NO_EXTENSIONS),
+            control: &control,
+            request: 1,
+            owners: None,
+            tag: None,
+        };
+        let target = tmp.path().join("target");
+        let filter = cargo_doctest_filter(name).expect("a doctest name");
+        let mut list = cargo_doctest_list_cmd(tmp.path(), filter);
+        list.env("CARGO_TARGET_DIR", &target);
+        let skips = cargo_doctest_skip_args(&etx, list, name).expect("the doctests listed");
+        let mut args = cargo_one_args(name);
+        args.extend(skips.iter().map(String::as_str));
+        let mut cmd = cargo_cmd(tmp.path(), &args);
+        cmd.env("CARGO_TARGET_DIR", &target);
+        let ok = run_streaming(&etx, cmd, one(parse_test_line)).unwrap_or(false);
+        let cases: Vec<TestCase> = rx
+            .try_iter()
+            .filter_map(|(_, r)| match r {
+                TestResponse::Case(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        (ok, cases)
+    };
+
+    let (ok_alpha, cases_alpha) = run("src/lib.rs - alpha (line 7)");
+    assert!(ok_alpha, "alpha passes without beta poisoning it");
+    assert_eq!(
+        cases_alpha,
+        vec![TestCase {
+            name: String::from("src/lib.rs - alpha (line 7)"),
+            status: TestStatus::Passed,
+        }]
+    );
+
+    let (ok_crate, cases_crate) = run("src/lib.rs - (line 2)");
+    assert!(
+        ok_crate,
+        "crate-level doctest runs and passes even when line 12 fails"
+    );
+    assert_eq!(
+        cases_crate,
+        vec![TestCase {
+            name: String::from("src/lib.rs - (line 2)"),
+            status: TestStatus::Passed,
+        }]
+    );
+
+    let (ok_beta, cases_beta) = run("src/lib.rs - beta (line 12)");
+    assert!(!ok_beta, "failing doctest reports failure");
+    assert_eq!(
+        cases_beta,
+        vec![TestCase {
+            name: String::from("src/lib.rs - beta (line 12)"),
+            status: TestStatus::Failed,
+        }]
+    );
+
+    // A doctest no substring can tell apart still runs; its result is kept
+    // off the selected row and out of its verdict. Shown here by the bare
+    // `2)` filter, which also runs the failing line-12 doctest.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let control = RunControl::default();
+    let etx = EpochTx {
+        tx: &tx,
+        epoch: 0,
+        codeql: Path::new("codeql"),
+        extensions: Path::new(NO_EXTENSIONS),
+        control: &control,
+        request: 1,
+        owners: None,
+        tag: None,
+    };
+    let name = "src/lib.rs - (line 2)";
+    let mut cmd = cargo_cmd(tmp.path(), &cargo_one_args(name));
+    cmd.env("CARGO_TARGET_DIR", tmp.path().join("target"));
+    assert_eq!(run_cargo_doctest_cmd(&etx, cmd, name), Some(true));
+    let names: Vec<String> = rx
+        .try_iter()
+        .filter_map(|(_, r)| match r {
+            TestResponse::Case(c) => Some(c.name),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, vec![name.to_string()]);
 }

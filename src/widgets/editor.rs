@@ -19,6 +19,17 @@ pub use crate::sheet::SheetCellEdit;
 pub use crate::text_edit::TextSpanEdit;
 use crate::widgets::scrollbar;
 
+/// An auto-inserted closing bracket or quote eligible for type-over (#986).
+/// Tracked while edits stay inside `(open_col, close_col]` on `row` and
+/// `auto_closers_seq == edit_seq` (VS Code `editor.autoClosingOvertype: "auto"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoCloser {
+    row: usize,
+    open_col: usize,
+    close_col: usize,
+    ch: char,
+}
+
 mod align;
 mod brackets;
 mod comments;
@@ -62,6 +73,7 @@ pub use disk::SaveCleanup;
 pub use disk::SaveOutcome;
 pub use disk::decode_blob;
 pub use disk::is_permission_denied;
+pub use disk::read_regular_text_bytes;
 pub use disk::read_text_for_listing;
 use disk::*;
 pub use gutter::GitMark;
@@ -389,10 +401,6 @@ pub struct Editor {
     /// re-running the search (a regex compile included) over the whole buffer
     /// per frame is input lag on a large file.
     ruler_search_cache: Option<(u64, String, crate::search::SearchOpts, Vec<usize>)>,
-    /// Overview ruler: each line's first visual row in wrap mode, text rows
-    /// only, keyed by `(edit_seq, wrap width)`. Comment-box rows are few and
-    /// change without an edit, so they are added at mapping time instead.
-    ruler_starts_cache: Option<(u64, usize, Vec<usize>)>,
     /// The caret's bracket-match highlight, keyed by `(edit_seq,
     /// highlight_generation, caret, protected_current)`: see
     /// `cached_bracket_match_pair`.
@@ -412,11 +420,21 @@ pub struct Editor {
     /// HEAD baseline for the git gutter: the committed version's lines. Set by
     /// the app (read off the workspace git root once per file / HEAD change).
     /// `None` when the file is untracked, outside a repo, or not yet fetched.
-    pub git_head_lines: Option<PackedLines>,
+    pub git_head_lines: Option<std::sync::Arc<PackedLines>>,
+    /// Index (staged) baseline for the git gutter: the index version's lines.
+    /// `None` when the file is untracked, outside a repo, or not in the index.
+    pub git_index_lines: Option<std::sync::Arc<PackedLines>>,
+    /// Identity of the original bytes used to compute index-relative marks.
+    pub git_index_fingerprint: Option<[u8; 32]>,
+    staged_diff: Option<std::sync::Arc<gutter::StagedDiff>>,
     /// The path `git_head_lines` was fetched for. The app refetches when this
     /// stops matching `path` (the tab switched files) so the gutter can never
     /// show another file's diff.
     pub git_baseline_for: Option<PathBuf>,
+    /// The path `git_index_lines` was fetched for, its own marker: staging
+    /// moves the index without the file path or HEAD changing, so the index
+    /// sweep is gated separately from the HEAD sweep (see `git_baseline_for`).
+    pub git_index_for: Option<PathBuf>,
     /// Per 0-based buffer line, how it differs from HEAD. Recomputed from
     /// `git_head_lines` vs `lines` whenever `edit_seq` moves (the diff is a
     /// whole-file Myers pass, so it runs once per edit-batch, not per frame).
@@ -424,6 +442,8 @@ pub struct Editor {
     /// The `edit_seq` `git_marks` was computed at; `u64::MAX` forces a first
     /// recompute once a baseline arrives.
     git_marks_seq: u64,
+    /// In-flight background git-gutter diff for large changed bands (>512 lines).
+    git_marks_job: Option<gutter::GitMarksJob>,
     /// Auto-closing pairs (#121): typing an opener/quote inserts the pair,
     /// closers type over, selections surround, and backspace eats an empty
     /// pair. Synced from the app's persisted preference like `blame_enabled`.
@@ -446,6 +466,13 @@ pub struct Editor {
     /// there with no edits since — a pre-existing `()` in the file must
     /// never lose both sides to one backspace (#122 review).
     auto_pair_at: Option<(usize, usize, u64)>,
+    /// Auto-inserted closing brackets/quotes still eligible for type-over
+    /// (#986): pre-existing or manually typed closers are never typed over.
+    auto_closers: Vec<AutoCloser>,
+    /// `edit_seq` at which `auto_closers` was last synchronized; any untracked
+    /// edit (undo, paste, newline, reload, formatting) bumps `edit_seq` and
+    /// immediately invalidates the list.
+    auto_closers_seq: u64,
     /// The `edit_seq` and caret places after the last multi-cursor
     /// keystroke that inserted pairs (#1597): while nothing has edited or
     /// moved since, a multi-cursor Backspace inside an empty pair takes both
@@ -513,12 +540,21 @@ pub struct Editor {
     /// to the new floor rather than the view back up (see
     /// `App::keep_caret_below_sticky`).
     pub view_scrolled: bool,
+    /// The `edit_seq` the last frame saw: an edit since then brings the
+    /// caret's own row into view even when a tall comment box fills the
+    /// viewport (wheeling there deliberately hides the caret).
+    seen_edit_seq: u64,
     /// Cached total visual-row counts for soft-wrap, one `(width, total)` entry
     /// per width probed this frame (the renderer tests both the wide and the
     /// vbar-narrowed width, so a single slot would thrash). Cleared when the
     /// buffer changes (alongside `hscroll_content_cols`). Drives the vertical
     /// scrollbar's extent in wrap mode without an O(total chars) sweep/frame.
     wrap_total_cache: Vec<(usize, usize)>,
+    /// Fenwick trees (Binary Indexed Trees) of per-line wrapped row counts for
+    /// up to two active widths (e.g. `W` and `W - 1` when probing vertical
+    /// scrollbar overflow), keyed by `(edit_seq, width, fold_sig)` for O(log N)
+    /// prefix sums, binary-lifting row lookups, and single-line typing updates.
+    wrap_fenwick: std::cell::RefCell<[Option<WrapFenwick>; 2]>,
     /// Horizontal scroll offset in CHARACTERS. Long lines (e.g. minified
     /// JS, base64 blobs in HTML) need to scroll right so search hits and
     /// cursor positions deep in a line are reachable. The render slices
@@ -585,6 +621,12 @@ pub struct Editor {
     /// vertical viewport math (page size, vertical thumb) reads this so the
     /// cursor never hides behind the horizontal bar.
     last_text_rows: u16,
+    /// `(scroll_rect, self.scroll)` from the previous non-wrap text frame, used
+    /// to emit a [`crate::ansi_backend::ScrollHint`] for hardware scroll regions.
+    last_scroll_frame: Option<(Rect, usize)>,
+    /// Scroll hint produced by the latest `Editor::render` pass, consumed once
+    /// by `CroftScreen::draw_with_scroll`.
+    pending_scroll_hint: Option<crate::ansi_backend::ScrollHint>,
     /// Cached longest-line width in CHARACTERS. Recomputing it every frame is
     /// O(total chars), so it is invalidated (set `None`) only when the buffer
     /// content changes (`open`/`mark_buffer_changed`) and recomputed lazily.
@@ -927,8 +969,22 @@ pub struct Editor {
     highlight_requests: u64,
     /// The text `highlights` and `bracket_colors` describe, line for line:
     /// what an edit is diffed against to carry them over. Packed (#1707):
-    /// a second `Vec<String>` of a large file cost twice its text.
-    highlight_base: PackedLines,
+    /// a second `Vec<String>` of a large file cost twice its text. Shared via
+    /// `Arc` with `syntax_tree` so keeping the parsed tree costs no second copy.
+    highlight_base: std::sync::Arc<PackedLines>,
+    /// Retained tree-sitter parse tree and the exact packed source text it was
+    /// parsed from, enabling incremental `Tree::edit` reparsing, O(1) theme
+    /// restyling, instant viewport window scrolling, and zero-reparse outline
+    /// extraction.
+    syntax_tree: Option<(
+        LangKind,
+        std::sync::Arc<tree_sitter::Tree>,
+        std::sync::Arc<PackedLines>,
+    )>,
+    /// When highlighting a very large file in windowed mode, the `[lo, hi)`
+    /// line range currently materialized in `highlights`. `None` means the
+    /// entire file is materialized.
+    highlight_window: Option<(usize, usize)>,
     /// How long the last pass took. An edit waits for its pass only when the
     /// last one fit the budget, so a small file still colors each keystroke
     /// in the same frame and a large one never makes it wait.
@@ -1212,19 +1268,25 @@ impl Editor {
             mirrored_step: None,
             mirror_caret: None,
             ruler_search_cache: None,
-            ruler_starts_cache: None,
             bracket_pair_cache: None,
             collab_synced_seq: 0,
             collab_doc_gen: 0,
             git_head_lines: None,
+            git_index_lines: None,
+            git_index_fingerprint: None,
+            staged_diff: None,
             git_baseline_for: None,
+            git_index_for: None,
             git_marks: std::collections::HashMap::new(),
             git_marks_seq: u64::MAX,
+            git_marks_job: None,
             auto_close_pairs: true,
             overwrite: false,
             save_cleanup: SaveCleanup::default(),
             auto_close_tags: true,
             auto_pair_at: None,
+            auto_closers: Vec::new(),
+            auto_closers_seq: 0,
             multi_auto_pair: None,
             multi_typing: None,
             conflicts: Vec::new(),
@@ -1241,7 +1303,9 @@ impl Editor {
             scroll: 0,
             scroll_sub: 0,
             view_scrolled: false,
+            seen_edit_seq: 0,
             wrap_total_cache: Vec::new(),
+            wrap_fenwick: std::cell::RefCell::new([None, None]),
             scroll_col: 0,
             caret_scroll_allowed: false,
             vertical_goal: None,
@@ -1262,6 +1326,8 @@ impl Editor {
             last_scrollbar: Rect::default(),
             last_hscrollbar: Rect::default(),
             last_text_rows: 0,
+            last_scroll_frame: None,
+            pending_scroll_hint: None,
             hscroll_content_cols: None,
             last_wrap_rows: Vec::new(),
             last_gutter_width: 0,
@@ -1338,7 +1404,9 @@ impl Editor {
             log_spans: std::collections::HashMap::new(),
             highlight_job: None,
             highlight_requests: 0,
-            highlight_base: PackedLines::default(),
+            highlight_base: std::sync::Arc::new(PackedLines::default()),
+            syntax_tree: None,
+            highlight_window: None,
             highlight_cost: std::time::Duration::ZERO,
             highlight_budget: (!cfg!(test)).then_some(HIGHLIGHT_INLINE_BUDGET),
             highlight_generation: 0,
@@ -1438,17 +1506,43 @@ impl Editor {
         self.sync_bookmarks_to_buffer();
     }
 
+    /// Like [`Self::mark_buffer_changed`] when only logical line `row` was
+    /// modified in place without changing `self.lines.len()`: preserves and
+    /// updates fresh `self.wrap_fenwick` slots in O(log N) instead of forcing
+    /// an O(N) wrap rebuild on the next render. Deferred during bulk paste
+    /// (`bookmark_sync_paused`) so long single-line pastes do not re-wrap
+    /// quadratically per inserted character.
+    pub(super) fn mark_single_line_changed(&mut self, row: usize) {
+        let prev_seq = self.edit_seq;
+        self.mark_buffer_changed();
+        if !self.bookmark_sync_paused {
+            self.update_wrap_fenwick_line(row, prev_seq);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn lines_for_test(&self) -> &[String] {
         &self.lines
     }
 
     fn line_char_len(&self, row: usize) -> usize {
-        self.lines.get(row).map(|s| s.chars().count()).unwrap_or(0)
+        self.lines
+            .get(row)
+            .map(|s| {
+                if s.is_ascii() {
+                    s.len()
+                } else {
+                    s.chars().count()
+                }
+            })
+            .unwrap_or(0)
     }
 
     fn byte_index(&self, row: usize, col: usize) -> usize {
         let line = &self.lines[row];
+        if line.is_ascii() {
+            return col.min(line.len());
+        }
         line.char_indices()
             .nth(col)
             .map(|(i, _)| i)
@@ -1509,9 +1603,16 @@ impl Editor {
 /// What a background syntax pass computed, and for which text.
 struct HighlightPass {
     kind: LangKind,
+    styles_only: bool,
     /// The text highlighted, line for line: the base the result is carried
     /// from when edits landed while it ran.
-    lines: PackedLines,
+    lines: std::sync::Arc<PackedLines>,
+    /// Retained tree-sitter AST parsed from `lines` (for incremental reparsing,
+    /// viewport scrolling, theme restyling, and shared outline extraction).
+    tree: Option<std::sync::Arc<tree_sitter::Tree>>,
+    /// If windowed highlighting was used for a large file, the `[lo, hi)` line
+    /// range currently materialized in `spans`.
+    window: Option<(usize, usize)>,
     spans: Vec<Vec<HiSpan>>,
     brackets: BracketColors,
     /// Byte ranges of the strings and comments the grammar found (#844).

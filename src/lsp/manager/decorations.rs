@@ -17,13 +17,15 @@ pub struct InlayHintItem {
     pub label: String,
 }
 
-/// A fresh, complete set of inlay hints for one document. `seq` echoes the
-/// edit sequence the request was fired for; the app drops a reply whose seq
-/// no longer matches the buffer (the hints were computed against old text).
+/// A fresh, complete set of inlay hints for one document (or an inclusive line
+/// window when `range` is `Some`). `seq` echoes the edit sequence the request
+/// was fired for; the app drops a reply whose seq no longer matches the buffer
+/// (the hints were computed against old text).
 #[derive(Debug)]
 pub struct InlayHintsUpdate {
     pub path: PathBuf,
     pub seq: u64,
+    pub range: Option<(u32, u32)>,
     pub hints: Vec<InlayHintItem>,
 }
 
@@ -138,8 +140,30 @@ impl LspManager {
     /// [`drain_inlay_hints`] tagged with `seq` so the app can drop a stale
     /// batch. A no-op when no spawned server advertises an `inlayHintProvider`.
     /// `end` is where the document ends ([`document_end`]).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn request_inlay_hints(&self, path: PathBuf, end: Position, seq: u64) {
-        let _ = self.cmd_tx.send(Cmd::RequestInlayHints { path, end, seq });
+        self.request_inlay_hints_range(path, 0, end, seq, false);
+    }
+
+    /// Ask for inlay hints scoped to `[start_line..end]` so large files only
+    /// query hints around the visible viewport. When `partial` is `true`, the
+    /// reply carries `range: Some((start_line, end.line))` so the editor
+    /// replaces only hints inside that window.
+    pub fn request_inlay_hints_range(
+        &self,
+        path: PathBuf,
+        start_line: u32,
+        end: Position,
+        seq: u64,
+        partial: bool,
+    ) {
+        let _ = self.cmd_tx.send(Cmd::RequestInlayHints {
+            path,
+            start_line,
+            end,
+            seq,
+            partial,
+        });
     }
 
     pub fn drain_inlay_hints(&self) -> Option<InlayHintsUpdate> {
@@ -221,11 +245,26 @@ impl LspManager {
 }
 
 impl WorkerState {
+    #[cfg(test)]
     pub(super) async fn request_inlay_hints(
         &mut self,
         path: PathBuf,
         end: Position,
         seq: u64,
+        tx: &std_mpsc::Sender<InlayHintsUpdate>,
+    ) {
+        self.request_inlay_hints_range(path, 0, end, seq, false, tx)
+            .await;
+    }
+
+    /// Request inlay hints over `[start_line..end]` from the document's server.
+    pub(super) async fn request_inlay_hints_range(
+        &mut self,
+        path: PathBuf,
+        start_line: u32,
+        end: Position,
+        seq: u64,
+        partial: bool,
         tx: &std_mpsc::Sender<InlayHintsUpdate>,
     ) {
         let Ok((server_name, client_arc)) =
@@ -237,9 +276,11 @@ impl WorkerState {
             return;
         };
         let tx = tx.clone();
-        tokio::spawn(async move {
+        let path_key = path.clone();
+        let range = partial.then_some((start_line, end.line));
+        self.spawn_latest_decoration(path_key, "inlay_hints", async move {
             let mut client = client_arc.lock().await.requests();
-            let resp = client.inlay_hints(uri, end).await;
+            let resp = client.inlay_hints_range(uri, start_line, end).await;
             drop(client);
             let hints = match resp {
                 Ok(Some(hints)) => hints.into_iter().map(normalise_inlay_hint).collect(),
@@ -254,7 +295,12 @@ impl WorkerState {
                 path.display(),
                 hints.len()
             ));
-            let _ = tx.send_to_ui(InlayHintsUpdate { path, seq, hints });
+            let _ = tx.send_to_ui(InlayHintsUpdate {
+                path,
+                seq,
+                range,
+                hints,
+            });
         });
     }
 
@@ -275,7 +321,8 @@ impl WorkerState {
             return;
         };
         let tx = tx.clone();
-        tokio::spawn(async move {
+        let path_key = path.clone();
+        self.spawn_latest_decoration(path_key, "document_links", async move {
             let mut client = client_arc.lock().await.requests();
             let resp = client.document_links(uri).await;
             drop(client);
@@ -336,7 +383,8 @@ impl WorkerState {
             return;
         };
         let tx = tx.clone();
-        tokio::spawn(async move {
+        let path_key = path.clone();
+        self.spawn_latest_decoration(path_key, "code_lens", async move {
             // Detached, and bounded: the worker loop's did-change for every
             // keystroke waits on this client's lock, so the lock is held only
             // to take a handle, and a server that never answers a resolve
@@ -430,7 +478,8 @@ impl WorkerState {
             return;
         };
         let tx = tx.clone();
-        tokio::spawn(async move {
+        let path_key = path.clone();
+        self.spawn_latest_decoration(path_key, "folding_ranges", async move {
             let mut client = client_arc.lock().await.requests();
             let resp = client.folding_ranges(uri).await;
             drop(client);
@@ -466,7 +515,8 @@ impl WorkerState {
             return;
         };
         let tx = tx.clone();
-        tokio::spawn(async move {
+        let path_key = path.clone();
+        self.spawn_latest_decoration(path_key, "document_colors", async move {
             let mut client = client_arc.lock().await.requests();
             let resp = client.document_color(uri).await;
             drop(client);

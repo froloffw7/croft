@@ -189,9 +189,19 @@ impl EditorTabs {
     /// `skip` exempts paths from the sweep: a collab guest never reloads
     /// shared files from disk — its replica is authoritative, and the
     /// owner's own reload reaches it as ops (docs/MULTIPLAYER.md, Phase D).
+    #[cfg(test)]
     pub fn reload_externally_changed_tabs(
         &mut self,
         skip: &dyn Fn(&Path) -> bool,
+    ) -> ExternalReloadReport {
+        self.reload_externally_changed_tabs_with(skip, &mut |_| {})
+    }
+
+    /// Observe changed tabs at the point of reload, including inactive groups.
+    pub fn reload_externally_changed_tabs_with(
+        &mut self,
+        skip: &dyn Fn(&Path) -> bool,
+        observe: &mut dyn FnMut(&Editor),
     ) -> ExternalReloadReport {
         let mut report = ExternalReloadReport::default();
         for ed in &mut self.editors {
@@ -204,7 +214,7 @@ impl EditorTabs {
                 continue;
             }
             let path = ed.path.clone();
-            match ed.reload_or_flag_conflict() {
+            match ed.reload_or_flag_conflict_with(observe) {
                 ExternalChange::Reloaded => {
                     if let Some(p) = path {
                         report.reloaded.push(p);
@@ -1269,6 +1279,60 @@ impl EditorTabs {
         self.editors[self.active].focused = false;
         self.active = pos;
         Ok(())
+    }
+
+    /// Open a side-by-side comparison diff tab beside the active tab (never
+    /// replacing a text editor tab, clean or dirty), reusing an existing diff
+    /// tab with the same `(left_label, right)` pair (#993).
+    pub fn open_compare_diff_tab(
+        &mut self,
+        left_label: PathBuf,
+        left_text: &str,
+        right_text: &str,
+        right: &Path,
+        right_is_unsaved: bool,
+        text_encoding: &'static encoding_rs::Encoding,
+    ) {
+        let left_lines: Vec<String> = left_text.lines().map(str::to_string).collect();
+        let right_lines: Vec<String> = right_text.lines().map(str::to_string).collect();
+        let mut data = crate::widgets::diff::DiffData::build_with_byte_check(
+            left_label.clone(),
+            right.to_path_buf(),
+            left_lines,
+            right_lines,
+            Some(left_text),
+            Some(right_text),
+        );
+        data.set_whitespace_mode(self.diff_ws_default);
+        if let Some(row) = data.first_change_row() {
+            data.scroll_to_row(row);
+        }
+        data.left_is_git_head = false;
+        data.right_is_unsaved = right_is_unsaved;
+        data.text_encoding = text_encoding;
+        data.source = crate::widgets::diff::DiffSource::Static;
+        let mut e = Editor::new();
+        e.focused = self.editors[self.active].focused;
+        e.preview = false;
+        e.path = Some(right.to_path_buf());
+        e.diff = Some(data);
+        if self.is_blank_initial() {
+            self.replace_tab(self.active, e);
+            return;
+        }
+        if let Some(idx) = self.editors.iter().position(|tab| {
+            tab.diff
+                .as_ref()
+                .is_some_and(|d| d.left_path == left_label && d.right_path == right)
+        }) {
+            self.replace_tab(idx, e);
+            self.select(idx);
+            return;
+        }
+        let pos = self.active + 1;
+        self.editors.insert(pos, e);
+        self.editors[self.active].focused = false;
+        self.active = pos;
     }
 
     /// Open a single-pane unified diff that paints every line of

@@ -24,7 +24,7 @@ caret: hidden
 15|   │└──────────────────────────────────────────────────────────────────────┘   C|
 16|   │                              │                            All ▾   Grouped  |
 17|   │                              │▾  main.rs src  1                           |
-18|   └──────────────────────────────┘    unused variable: `count` rust-analyzer [|
+18|   └──────────────────────────────┘    unused variable: `count` [Ln 21, Col 9] |
 19|    ▸ OUTLINE                                                                   |
 20|  ────────────────────────────────                                             |
 21|    ▸ TIMELINE                                                                  |
@@ -250,7 +250,8 @@ r18 c000-002 fg=reset bg=#ffffff
 r18 c003-034 fg=darkgray bg=#ffffff
 r18 c035-039 fg=#8a5b00 bg=#ffffff
 r18 c040-063 fg=#3b3b3b bg=#ffffff
-r18 c064-079 fg=#c8c8c8 bg=#ffffff
+r18 c064-078 fg=#c8c8c8 bg=#ffffff
+r18 c079-079 fg=reset bg=#ffffff
 r19 c000-003 fg=reset bg=#ffffff
 r19 c004-005 fg=#c8c8c8 bg=#ffffff
 r19 c006-012 fg=#3b3b3b bg=#ffffff mod=BOLD

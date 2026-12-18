@@ -976,7 +976,7 @@ impl App {
             KeyCode::Enter | KeyCode::F(2) => {
                 if editable {
                     if row_count > 0 {
-                        let value = data.cell(data.cur_row, data.cur_col).to_string();
+                        let value = data.cell_value(data.cur_row, data.cur_col).to_string();
                         let cursor = value.len();
                         sheet.editing = Some(crate::sheet::CellEdit { value, cursor });
                     }
@@ -1682,6 +1682,7 @@ pub(super) fn sheet_tab_state(ed: &Editor) -> Option<crate::session_state::OpenT
         scroll_col: 0,
         dirty: true,
         unsaved_text,
+        workbook_coordinates: !sheet_cells.is_empty(),
         sheet_cells,
     })
 }

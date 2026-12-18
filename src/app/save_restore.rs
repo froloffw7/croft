@@ -373,6 +373,7 @@ impl App {
                 dirty,
                 unsaved_text,
                 sheet_cells: Vec::new(),
+                workbook_coordinates: false,
             });
         }
         // The other editor groups too: their tabs are not in `self.editor`,
@@ -420,6 +421,7 @@ impl App {
                     dirty: true,
                     unsaved_text: unsaved,
                     sheet_cells: Vec::new(),
+                    workbook_coordinates: false,
                 });
             }
         }
@@ -706,7 +708,8 @@ impl App {
         if ed.sheet.is_some() {
             // A grid's edits go back into the grid (#1593); the text side
             // of a sheet tab is never its content.
-            let unapplied = ed.restore_sheet_edits(unsaved, &tab.sheet_cells);
+            let unapplied =
+                ed.restore_sheet_edits(unsaved, &tab.sheet_cells, tab.workbook_coordinates);
             return Some((ed, unapplied));
         }
         if tab.dirty && !tab.sheet_cells.is_empty() {
@@ -736,17 +739,53 @@ impl App {
         self.editor_language_supports(crate::lsp::LspManager::language_supports_formatting)
     }
 
+    /// Whether formatting `path` is supported by an active language server (#1089).
+    pub(super) fn path_language_supports_formatting(&self, path: &Path) -> bool {
+        let Some(lang) = crate::lsp::Language::from_path(path) else {
+            return false;
+        };
+        self.lsp
+            .manager
+            .as_ref()
+            .and_then(|lsp| lsp.language_supports_formatting(lang))
+            .unwrap_or(false)
+    }
+
+    /// Whether `tab` should format before writing: the pref is on for its
+    /// language scope, a formatter is available, and the tab is a real
+    /// editable code file (not a diff/sheet/image preview).
+    pub(super) fn tab_format_on_save_eligible(
+        &self,
+        tab: &crate::widgets::editor::Editor,
+        supports_formatting: bool,
+    ) -> bool {
+        self.format_on_save_for(editor_scope_id(tab))
+            && supports_formatting
+            && tab.path.is_some()
+            && tab.diff.is_none()
+            && tab.sheet.is_none()
+            && tab.image.is_none()
+    }
+
     /// Whether `Cmd+S` should format before writing: the pref is on, a
     /// formatter is available, and the active tab is a real editable code file
     /// (not a diff/sheet/image preview). `supports_formatting` is passed in so
     /// the decision is pure and unit-testable.
     pub(super) fn format_on_save_eligible(&self, supports_formatting: bool) -> bool {
-        self.format_on_save_for(editor_scope_id(&self.editor))
-            && supports_formatting
-            && self.editor.path.is_some()
-            && self.editor.diff.is_none()
-            && self.editor.sheet.is_none()
-            && self.editor.image.is_none()
+        self.tab_format_on_save_eligible(&self.editor, supports_formatting)
+    }
+
+    /// The formatter the settings name for `path` when croft does not run it
+    /// (#1499), e.g. `biomejs.biome` for a TypeScript file.
+    pub(super) fn foreign_formatter_for_path(&self, path: &Path, prettier: bool) -> Option<String> {
+        let lang = crate::lsp::Language::from_path(path).map(|l| l.lsp_id());
+        crate::default_formatter::foreign(
+            self.default_formatter.as_deref(),
+            &self.language_formatters,
+            lang,
+        )
+        .filter(|f| !(prettier && f.eq_ignore_ascii_case("esbenp.prettier-vscode")))
+        .map(str::to_owned)
     }
 
     /// The formatter the settings name for the active file when croft does
@@ -755,19 +794,10 @@ impl App {
     /// Prettier (#1255), so the Prettier extension named for it is not
     /// foreign.
     pub(super) fn foreign_formatter(&self, prettier: bool) -> Option<String> {
-        let lang = self
-            .editor
+        self.editor
             .path
             .as_deref()
-            .and_then(crate::lsp::Language::from_path)
-            .map(|l| l.lsp_id());
-        crate::default_formatter::foreign(
-            self.default_formatter.as_deref(),
-            &self.language_formatters,
-            lang,
-        )
-        .filter(|f| !(prettier && f.eq_ignore_ascii_case("esbenp.prettier-vscode")))
-        .map(str::to_owned)
+            .and_then(|p| self.foreign_formatter_for_path(p, prettier))
     }
 
     /// Save the active file as typed because the project formats it with
@@ -797,35 +827,115 @@ impl App {
     /// instead. It goes to disk unformatted, which is the honest outcome once
     /// its formatter reply can no longer arrive.
     pub(super) fn arm_deferred_save(&mut self) {
+        let Some(path) = self.editor.path.clone() else {
+            return;
+        };
+        let buffer_id = self.editor.tab_id;
+        self.arm_deferred_save_for(path, Some(buffer_id), false);
+    }
+
+    /// Arm the deferred write for `(path, buffer_id)` ahead of its format
+    /// request. When `automatic` is true (focus-change auto-save, #1089),
+    /// completing the write uses auto-save semantics.
+    pub(super) fn arm_deferred_save_for(
+        &mut self,
+        path: PathBuf,
+        buffer_id: Option<u64>,
+        automatic: bool,
+    ) {
+        self.auto_format_save_queue
+            .retain(|(id, p)| match buffer_id {
+                Some(bid) => *id != bid,
+                None => p != &path,
+            });
+        let prev_auto = std::mem::take(&mut self.save_after_format_auto);
+        let prev_buf = self.save_after_format_buffer.take();
         if let Some(pending) = std::mem::take(&mut self.save_after_format)
-            && self.editor.path.as_deref() != Some(pending.as_path())
+            && (pending != path
+                || (prev_buf.is_some() && buffer_id.is_some() && prev_buf != buffer_id))
         {
-            self.write_tab_to_disk(&pending);
+            self.abandon_format_request();
+            self.prettier_job = None;
+            self.prettier_job_buffer = None;
+            self.write_tab_to_disk_for(&pending, prev_buf, prev_auto);
         }
-        self.save_after_format = self.editor.path.clone();
+        self.save_after_format = Some(path);
+        self.save_after_format_buffer = buffer_id;
+        self.save_after_format_auto = automatic;
         self.format_save_deadline = Some(std::time::Instant::now() + FORMAT_ON_SAVE_TIMEOUT);
     }
 
     /// Write the deferred buffer to disk once its format reply has landed.
-    /// A no-op unless [`Self::save`] armed `save_after_format`.
+    /// A no-op unless [`Self::save`] or focus-change auto-save armed
+    /// `save_after_format`.
     pub(super) fn complete_pending_save(&mut self) {
         self.format_save_deadline = None;
+        let automatic = std::mem::take(&mut self.save_after_format_auto);
+        let buffer_id = self.save_after_format_buffer.take();
         let Some(path) = std::mem::take(&mut self.save_after_format) else {
             return;
         };
-        // Write the tab the save was ASKED for. The reply can land long after
-        // the user moved on, and `write_current_to_disk` targets whatever is
-        // active — which wrote an unrequested file and left this one dirty.
-        if self.editor.path.as_deref() == Some(path.as_path()) {
+        if automatic {
+            self.write_tab_to_disk_for(&path, buffer_id, true);
+        } else if self.editor.path.as_deref() == Some(path.as_path())
+            && !self.editor.has_non_text_view()
+            && buffer_id.is_none_or(|id| self.editor.tab_id == id)
+        {
+            // Write the tab the save was ASKED for. The reply can land long
+            // after the user moved on, and `write_current_to_disk` targets
+            // whatever is active — which wrote an unrequested file and left
+            // this one dirty.
             self.write_current_to_disk();
         } else {
-            self.write_tab_to_disk(&path);
+            self.write_tab_to_disk_for(&path, buffer_id, false);
         }
         // As in `save`: the file's other tabs hold the text just written.
         self.sync_symbol_views();
         if let Some((op, root)) = self.scm_after_format_save.take() {
             self.finish_scm_after_save(op, &root);
         }
+        if self.save_after_format.is_none() {
+            self.start_next_auto_format_save();
+        }
+    }
+
+    /// Start the next queued focus-change auto-format-save, writing directly
+    /// if its formatter is no longer available so no dirty buffer is dropped
+    /// (#1089). Returns true when any format request or fallback write ran.
+    pub(super) fn start_next_auto_format_save(&mut self) -> bool {
+        let mut progressed = false;
+        while let Some((buffer_id, path)) = self.auto_format_save_queue.pop_front() {
+            let eligible = self
+                .find_open_tab_for_format(&path, Some(buffer_id))
+                .is_some_and(|e| {
+                    e.dirty
+                        && !e.scratch
+                        && !e.has_non_text_view()
+                        && !e.disk_conflict
+                        && !e.deleted_on_disk()
+                        && !e.encoding_loss
+                        && !e.write_protected
+                        && !e.merge.as_ref().is_some_and(|m| m.unresolved_count() > 0)
+                        && !e.disk_changed_externally()
+                });
+            if !eligible {
+                continue;
+            }
+            self.arm_deferred_save_for(path.clone(), Some(buffer_id), true);
+            if self.start_format_document_for(path.clone(), Some(buffer_id)) {
+                return true;
+            }
+            // Formatter stopped between queueing and starting: flush now so
+            // the file still saves unformatted rather than hanging dirty.
+            self.format_save_deadline = None;
+            self.save_after_format = None;
+            self.save_after_format_buffer = None;
+            self.save_after_format_auto = false;
+            self.write_tab_to_disk_for(&path, Some(buffer_id), true);
+            self.sync_symbol_views();
+            progressed = true;
+        }
+        progressed
     }
 
     /// The auto-save delay after the last edit, VS Code's
@@ -861,12 +971,22 @@ impl App {
     #[inline(never)]
     pub fn on_window_focus_lost(&mut self) -> bool {
         let left_chord = self.cmd_k_leader.take().is_some();
+        let reverted_theme = if self
+            .list_picker
+            .as_ref()
+            .is_some_and(|p| p.purpose == crate::widgets::list_picker::ListPurpose::ColorTheme)
+        {
+            self.dismiss_list_picker();
+            true
+        } else {
+            false
+        };
         if !self.auto_save_on_focus_change {
-            return left_chord;
+            return left_chord || reverted_theme;
         }
         // An auto save: the caret lines keep their trailing whitespace,
         // since the user may be mid-word when they alt-tab away (#1455).
-        self.sweep_dirty_buffers(false, false, true) || left_chord
+        self.sweep_dirty_buffers(false, false, true) || left_chord || reverted_theme
     }
 
     /// Sample the current focus (pane, active tab, active path) and report
@@ -943,6 +1063,9 @@ impl App {
         // owner is the single writer (docs/MULTIPLAYER.md, Phase D).
         let guest = self.is_collab_guest();
         let root = self.tree.root.clone();
+        let pending_format = self.save_after_format.clone();
+        let pending_format_buf = self.save_after_format_buffer;
+        let queued_format = self.auto_format_save_queue.clone();
         let due = |e: &crate::widgets::editor::Editor| {
             e.dirty
                 && e.path.is_some()
@@ -976,10 +1099,60 @@ impl App {
                     && e.path
                         .as_ref()
                         .is_some_and(|p| collab_file_key(&root, p).is_some()))
+                // Do not overwrite a buffer whose format-on-save reply is
+                // already in flight or queued (#1089). An automatic write
+                // spares the file's other splits too: the deferred write
+                // would meet the disk they changed and report a conflict
+                // croft caused itself.
+                && !(pending_format.as_deref() == e.path.as_deref()
+                    && (automatic || pending_format_buf.is_none_or(|id| id == e.tab_id)))
+                && !queued_format.iter().any(|(id, p)| {
+                    *id == e.tab_id || (automatic && e.path.as_ref() == Some(p))
+                })
                 && (!require_delay
                     || e.last_edit_at
                         .is_some_and(|t| t.elapsed() >= Self::AUTO_SAVE_DELAY))
         };
+        // Focus-change (and window-focus-lost) auto-saves run Format on Save
+        // when enabled and a formatter is available (#1089), matching VS Code.
+        // `afterDelay` (`require_delay == true`) deliberately skips formatting.
+        let mut to_format: Vec<(u64, PathBuf)> = Vec::new();
+        let mut foreign_notes: Vec<(PathBuf, String)> = Vec::new();
+        if automatic && !require_delay {
+            let mut collect = |editors: &[crate::widgets::editor::Editor], skip: Option<usize>| {
+                for (i, e) in editors.iter().enumerate() {
+                    if Some(i) == skip || !due(e) {
+                        continue;
+                    }
+                    let Some(path) = e.path.as_ref() else {
+                        continue;
+                    };
+                    if to_format
+                        .iter()
+                        .any(|(id, p)| *id == e.tab_id || (mirrored.contains(p) && p == path))
+                        || e.disk_changed_externally()
+                    {
+                        continue;
+                    }
+                    let prettier = crate::prettier::for_file(path).is_some();
+                    let supports = prettier || self.path_language_supports_formatting(path);
+                    if !self.tab_format_on_save_eligible(e, supports) {
+                        continue;
+                    }
+                    if let Some(formatter) = self.foreign_formatter_for_path(path, prettier) {
+                        if !foreign_notes.iter().any(|(p, _)| p == path) {
+                            foreign_notes.push((path.clone(), formatter));
+                        }
+                        continue;
+                    }
+                    to_format.push((e.tab_id, path.clone()));
+                }
+            };
+            collect(&self.editor.editors, keep_focused);
+            for group in self.editor_layout.inactive_groups() {
+                collect(&group.editors, None);
+            }
+        }
         let mut conflicted: Vec<PathBuf> = Vec::new();
         // "name (encoding)" per refused tab: the refusal message names each
         // tab's OWN encoding, which need not be the active tab's.
@@ -993,6 +1166,12 @@ impl App {
                 .filter(|(i, e)| Some(*i) != skip && due(e))
             {
                 let _ = i;
+                if to_format.iter().any(|(id, p)| {
+                    *id == e.tab_id
+                        || (mirrored.contains(p) && e.path.as_deref() == Some(p.as_path()))
+                }) {
+                    continue;
+                }
                 if e.path.as_ref().is_some_and(|p| {
                     mirrored.contains(p) && saved_paths.iter().any(|(q, ..)| q == p)
                 }) {
@@ -1076,17 +1255,46 @@ impl App {
                 lossy.join(", ")
             );
         }
+        for (path, formatter) in foreign_notes {
+            if self.path_is_saved(&path) && self.foreign_formatters_noted.insert(formatter.clone())
+            {
+                self.status = format!(
+                    "Saved {} without formatting: this project formats with {formatter}, which croft does not run",
+                    self.status_path(&path)
+                );
+            }
+        }
+        let mut started_format = false;
+        if !to_format.is_empty() {
+            for (buf_id, path) in to_format {
+                let in_flight = self.pending_format_save_matches(&path, Some(buf_id));
+                if !in_flight
+                    && !self
+                        .auto_format_save_queue
+                        .iter()
+                        .any(|(id, _)| *id == buf_id)
+                {
+                    self.auto_format_save_queue.push_back((buf_id, path));
+                }
+            }
+            if self.save_after_format.is_none() {
+                started_format = self.start_next_auto_format_save();
+            }
+        }
         if saved_paths.is_empty() {
-            // A conflict-only (or refusal-only) tick still changed the UI:
-            // returning false would defer it to the next incidental redraw.
-            return settled || had_conflicts || had_lossy;
+            // A conflict-only (or refusal-only) or format-started tick still
+            // changed the UI: returning false would defer it to the next
+            // incidental redraw.
+            return settled || had_conflicts || had_lossy || started_format;
         }
         // Mirror the explicit-save path: a config file written by auto save
         // must take effect exactly like one written by Cmd+S — including one
         // saved in a background tab or an inactive split.
         for (path, ..) in &saved_paths {
             self.reload_config_for_path(path);
+            self.note_saved_file_for_project_check(path);
             self.invalidate_blame_for(path);
+            self.refresh_dependencies_if_manifest(path);
         }
         if let Some(lsp) = self.lsp.manager.as_ref() {
             for ((path, ..), text) in saved_paths.iter().zip(saved_texts) {
@@ -1100,8 +1308,8 @@ impl App {
     }
 
     /// File: Save All (#852, `Cmd+Opt+S` / `Ctrl+Alt+S`): the active tab
-    /// saves exactly as `Cmd+S` would (format on save, hex and sheet edits,
-    /// the overwrite prompt), then every other dirty buffer in every split
+    /// saves with formatting, hex and sheet edits, but cannot confirm a
+    /// workbook warning. Every other dirty buffer in every split
     /// is written by the auto-save rules, which leave a tab that must not
     /// be written blind (a disk conflict, a lossy encoding, an unresolved
     /// merge, a hex or sheet edit) to its own `Cmd+S`.
@@ -1113,7 +1321,8 @@ impl App {
         }
         // A scratch tab (#951) has nothing to save, nor a refusal to report.
         if self.editor.dirty && !self.editor.scratch {
-            self.save();
+            self.save_active_tab(false);
+            self.sync_symbol_views();
         }
         let active_status = self.status.clone();
         self.sweep_dirty_buffers(false, true, false);
@@ -1163,7 +1372,7 @@ impl App {
     }
 
     pub(super) fn save(&mut self) {
-        self.save_active_tab();
+        self.save_active_tab(true);
         // The saved text is every same-file tab's text: settle them now, so
         // none reads as dirty or as changed on disk before the next tick
         // (#369). A format-on-save write lands later and settles them in
@@ -1172,8 +1381,8 @@ impl App {
     }
 
     /// Save only the active tab; its same-file siblings are left as they
-    /// are. Callers go through [`Self::save`].
-    pub(super) fn save_active_tab(&mut self) {
+    /// are. Only the explicit Save command can confirm workbook warnings.
+    fn save_active_tab(&mut self, direct_save: bool) {
         // A hex tab with pending overwrites saves through its own byte
         // path (#173) — never `write_buffer_to_disk`, whose #185 guard
         // refuses every preview kind. Same disk-conflict double-press
@@ -1191,6 +1400,7 @@ impl App {
                         let described = self.editor.bytes_for_disk();
                         self.record_history_snapshot_of(&path, seats, described);
                         self.invalidate_blame_for(&path);
+                        self.refresh_dependencies_if_manifest(&path);
                     }
                 }
                 Ok(SaveOutcome::DiskConflict) => {
@@ -1201,8 +1411,9 @@ impl App {
                         .as_ref()
                         .map(|p| p.display().to_string())
                         .unwrap_or_default();
+                    let save = Self::save_chord_label();
                     self.status = format!(
-                        "{name} changed on disk since you opened it - press Cmd+S again to overwrite the changed bytes"
+                        "{name} changed on disk since you opened it - press {save} again to overwrite the changed bytes"
                     );
                 }
                 Ok(_) => unreachable!("hex_save reports Saved or DiskConflict"),
@@ -1223,11 +1434,7 @@ impl App {
         if self.editor.sheet.as_ref().is_some_and(|v| v.dirty) {
             use crate::widgets::editor::SaveOutcome;
             let force = std::mem::take(&mut self.force_save_armed);
-            // Distinct consents (#194 review): overwriting an external
-            // disk change and replacing a FORMULA are different
-            // decisions, each armed by its own refusal message.
-            let overwrite_formulas = std::mem::take(&mut self.formula_overwrite_armed);
-            match self.editor.sheet_save(force, overwrite_formulas) {
+            match self.editor.sheet_save(force && direct_save, direct_save) {
                 Ok(SaveOutcome::Saved) => {
                     self.status = self.editor.status.clone();
                     if let Some(path) = self.editor.path.clone() {
@@ -1235,12 +1442,7 @@ impl App {
                         let described = self.editor.bytes_for_disk();
                         self.record_history_snapshot_of(&path, seats, described);
                         self.invalidate_blame_for(&path);
-                    }
-                    // Formula cells held back (#178): the NEXT Cmd+S is
-                    // the explicit consent, same double-press contract
-                    // as disk conflicts.
-                    if self.editor.sheet.as_ref().is_some_and(|v| v.dirty) {
-                        self.formula_overwrite_armed = true;
+                        self.refresh_dependencies_if_manifest(&path);
                     }
                 }
                 Ok(SaveOutcome::DiskConflict) => {
@@ -1251,8 +1453,9 @@ impl App {
                         .as_ref()
                         .map(|p| p.display().to_string())
                         .unwrap_or_default();
+                    let save = Self::save_chord_label();
                     self.status = format!(
-                        "{name} changed on disk since you opened it - press Cmd+S again to overwrite"
+                        "{name} changed on disk since you opened it - press {save} again to overwrite"
                     );
                 }
                 Ok(_) => unreachable!("sheet_save reports Saved or DiskConflict"),
@@ -1306,8 +1509,16 @@ impl App {
         // strands the offline work in RAM for the whole outage. And when
         // the owner left (#1147): there is nobody to save for this guest.
         if self.owner_saves_active_file() {
-            self.status =
-                String::from("Shared file: the session owner saves (your edits are already live)");
+            if self.editor.path.as_ref().is_some_and(|p| !p.exists()) {
+                self.open_save_as_prompt();
+                self.status = String::from(
+                    "Shared file no longer exists on disk — use Save As to keep your edits",
+                );
+            } else {
+                self.status = String::from(
+                    "Shared file: the session owner saves (your edits are already live)",
+                );
+            }
             return;
         }
         // A save refused for want of permission arms the sudo route for the
@@ -1333,7 +1544,9 @@ impl App {
                         let seats = self.editor.provenance_to_record();
                         let described = self.editor.bytes_for_disk();
                         self.record_history_snapshot_of(&path, seats, described);
+                        self.note_saved_file_for_project_check(&path);
                         self.invalidate_blame_for(&path);
+                        self.refresh_dependencies_if_manifest(&path);
                     }
                     self.lsp_notify_saved();
                     self.reload_config_if_needed();
@@ -1359,7 +1572,13 @@ impl App {
         }
         // Saved again while the formatter has still not answered: write now
         // rather than wait on it a second time (#1491).
-        if self.save_after_format.is_some() && self.save_after_format == self.editor.path {
+        if self
+            .editor
+            .path
+            .as_deref()
+            .is_some_and(|p| self.pending_format_save_matches(p, Some(self.editor.tab_id)))
+        {
+            self.save_after_format_auto = false;
             self.save_without_formatting("saved again before the formatter answered");
             return;
         }
@@ -1400,16 +1619,36 @@ impl App {
         }
     }
 
-    /// Save the open tab for `path` wherever it lives — background tab of the
-    /// focused group, or any inactive split — without disturbing the focus.
-    /// Used by the deferred format-on-save write when the user has moved on.
-    pub(super) fn write_tab_to_disk(&mut self, path: &std::path::Path) {
+    /// Save the open tab for `(path, buffer_id)` using explicit or auto-save
+    /// semantics (#1089, #1455). When `buffer_id` is `Some`, matches only that
+    /// exact tab instance so another split's clean copy cannot shadow a dirty
+    /// split.
+    pub(super) fn write_tab_to_disk_for(
+        &mut self,
+        path: &std::path::Path,
+        buffer_id: Option<u64>,
+        automatic: bool,
+    ) {
         use crate::widgets::editor::SaveOutcome;
+        // The editable buffer, not a diff or preview of the same file, which
+        // carries its path but refuses to be saved (#993).
         let found = self
             .editor_layout
             .all_groups_mut(&mut self.editor)
             .flat_map(|g| g.editors.iter_mut())
-            .find(|e| e.path.as_deref() == Some(path));
+            .find(|e| match buffer_id {
+                Some(id) => {
+                    e.tab_id == id
+                        && !e.has_non_text_view()
+                        && e.path.as_deref().is_some_and(|p| {
+                            p == path
+                                || p.canonicalize().ok().is_some_and(|cp| {
+                                    path.canonicalize().ok().as_deref() == Some(cp.as_path())
+                                })
+                        })
+                }
+                None => e.path.as_deref() == Some(path) && !e.has_non_text_view(),
+            });
         let Some(editor) = found else {
             // The tab was closed while the formatter was thinking; there is no
             // buffer left to write and the disk file is untouched.
@@ -1417,7 +1656,12 @@ impl App {
             return;
         };
         editor.save_cleanup = self.save_cleanup;
-        match editor.save_to_disk() {
+        let outcome = if automatic {
+            editor.auto_save_to_disk()
+        } else {
+            editor.save_to_disk()
+        };
+        match outcome {
             Ok(SaveOutcome::Saved) => {
                 let seats = editor.provenance_to_record();
                 let described = editor.bytes_for_disk();
@@ -1428,11 +1672,15 @@ impl App {
                     lsp.save_doc(path.to_path_buf(), text);
                 }
                 self.reload_config_for_path(path);
+                self.note_saved_file_for_project_check(path);
                 self.invalidate_blame_for(path);
+                self.refresh_dependencies_if_manifest(path);
             }
             Ok(SaveOutcome::DiskConflict) => {
+                let save = Self::save_chord_label();
+                let compare = Self::compare_saved_chord_label();
                 self.status = format!(
-                    "{} changed on disk since you opened it - open the tab and press Cmd+S twice to overwrite, or close it to keep the disk version",
+                    "{} changed on disk since you opened it - open the tab and press {save} twice to overwrite, or {compare} to compare with saved",
                     path.display()
                 );
             }
@@ -1458,6 +1706,25 @@ impl App {
         }
     }
 
+    /// Platform-native spelling of the Save shortcut for status messages (#993).
+    pub(super) const fn save_chord_label() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "Cmd+S"
+        } else {
+            "Ctrl+S"
+        }
+    }
+
+    /// Platform-native spelling of Compare Active File with Saved for status
+    /// messages (#993).
+    pub(super) const fn compare_saved_chord_label() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "Cmd+K Cmd+D"
+        } else {
+            "Ctrl+K Ctrl+D"
+        }
+    }
+
     pub(super) fn write_current_to_disk(&mut self) {
         use crate::widgets::editor::SaveOutcome;
         self.editor.save_cleanup = self.save_cleanup;
@@ -1465,10 +1732,15 @@ impl App {
             Ok(SaveOutcome::Saved) => {
                 self.status = self.editor.status.clone();
                 if let Some(path) = self.editor.path.clone() {
+                    let active_buf = self.editor.tab_id;
+                    self.auto_format_save_queue
+                        .retain(|(id, _)| *id != active_buf);
                     let seats = self.editor.provenance_to_record();
                     let described = self.editor.bytes_for_disk();
                     self.record_history_snapshot_of(&path, seats, described);
+                    self.note_saved_file_for_project_check(&path);
                     self.invalidate_blame_for(&path);
+                    self.refresh_dependencies_if_manifest(&path);
                 }
                 self.lsp_notify_saved();
                 self.reload_config_if_needed();
@@ -1481,8 +1753,10 @@ impl App {
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
+                let save = Self::save_chord_label();
+                let compare = Self::compare_saved_chord_label();
                 self.status = format!(
-                    "{name} changed on disk since you opened it - press Cmd+S again to overwrite, or close the tab to keep the disk version"
+                    "{name} changed on disk since you opened it - press {save} again to overwrite, or {compare} to compare with saved"
                 );
             }
             Ok(SaveOutcome::EncodingLoss) => self.prompt_encoding_loss(),
@@ -1551,8 +1825,13 @@ impl App {
         // `save`.
         let overwrite = std::mem::take(&mut self.force_save_armed);
         if self.owner_saves_active_file() {
-            self.status =
-                String::from("Shared file: the session owner saves (your edits are already live)");
+            self.status = if self.editor.path.as_ref().is_some_and(|p| !p.exists()) {
+                String::from(
+                    "Shared file no longer exists on disk — use File: Save As to keep your edits",
+                )
+            } else {
+                String::from("Shared file: the session owner saves (your edits are already live)")
+            };
             return;
         }
         if self.editor.has_non_text_view() {
@@ -1582,8 +1861,10 @@ impl App {
             self.editor.disk_conflict = true;
             self.force_save_armed = true;
             self.sudo_save_armed = Some(path.clone());
+            let save = Self::save_chord_label();
+            let compare = Self::compare_saved_chord_label();
             self.status = format!(
-                "{} changed on disk since you opened it - press Cmd+S again to overwrite it with sudo, or close the tab to keep the disk version",
+                "{} changed on disk since you opened it - press {save} again to overwrite it with sudo, or {compare} to compare with saved",
                 self.status_path(&path)
             );
             return;
@@ -1688,6 +1969,7 @@ impl App {
         // The same follow-ups as every other save path.
         for (path, seats, described, text) in saved {
             self.reload_config_for_path(&path);
+            self.note_saved_file_for_project_check(&path);
             self.approve_saved_edit(&path);
             if let Some(lsp) = self.lsp.manager.as_ref() {
                 lsp.save_doc(path.clone(), text);
@@ -2518,6 +2800,7 @@ impl App {
         // The same follow-ups as every other save path.
         for (path, ..) in &saved {
             self.reload_config_for_path(path);
+            self.note_saved_file_for_project_check(path);
         }
         if let Some(lsp) = self.lsp.manager.as_ref() {
             for ((path, ..), text) in saved.iter().zip(saved_texts) {
@@ -2614,6 +2897,7 @@ impl App {
                 let seats = self.editor.provenance_to_record();
                 let described = self.editor.bytes_for_disk();
                 self.record_history_snapshot_of(path, seats, described);
+                self.note_saved_file_for_project_check(path);
                 self.sync_open_file_poll_mtime();
                 if let Some(idx) = path.parent().and_then(|d| self.tree.index_of_dir(d)) {
                     self.tree.refresh_children(idx);

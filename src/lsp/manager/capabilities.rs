@@ -152,7 +152,7 @@ pub(super) fn build_client_capabilities() -> ClientCapabilities {
                     // of ms even on a cold workspace, so croft fires one on open
                     // for instant first paint of on-screen code.
                     range: Some(true),
-                    full: Some(SemanticTokensFullOptions::Bool(true)),
+                    full: Some(SemanticTokensFullOptions::Delta { delta: Some(true) }),
                 },
                 token_types: standard_semantic_token_types(),
                 token_modifiers: standard_semantic_token_modifiers(),
@@ -375,6 +375,7 @@ pub(super) struct ServerSupport {
     pub(super) supports_workspace_diagnostics: bool,
     pub(super) diagnostic_identifier: Option<String>,
     pub(super) save_notify: SaveNotify,
+    pub(super) supports_incremental_sync: bool,
     pub(super) supports_document_diagnostics: bool,
     pub(super) supports_hover: bool,
     pub(super) supports_definition: bool,
@@ -398,6 +399,7 @@ pub(super) struct ServerSupport {
     pub(super) supports_code_action: bool,
     pub(super) semantic_legend: Option<Arc<Vec<String>>>,
     pub(super) semantic_supports_range: bool,
+    pub(super) semantic_supports_delta: bool,
     pub(super) supports_inlay_hints: bool,
     pub(super) supports_document_link: bool,
     pub(super) supports_code_lens: bool,
@@ -425,6 +427,7 @@ pub(super) fn server_support(caps: &ServerCapabilities, type_hierarchy: bool) ->
     let supports_document_diagnostics = caps.diagnostic_provider.is_some();
     let diagnostic_identifier = diagnostic_identifier_of(&caps.diagnostic_provider);
     let save_notify = save_notify_of(&caps.text_document_sync);
+    let supports_incremental_sync = supports_incremental_sync_of(&caps.text_document_sync);
     let supports_hover = hover_supported(&caps.hover_provider);
     let supports_definition = one_of_supported(&caps.definition_provider);
     let supports_document_symbol = one_of_supported(&caps.document_symbol_provider);
@@ -453,6 +456,7 @@ pub(super) fn server_support(caps: &ServerCapabilities, type_hierarchy: bool) ->
     let supports_code_action = code_action_supported(&caps.code_action_provider);
     let semantic_legend = semantic_legend_of(caps).map(Arc::new);
     let semantic_supports_range = semantic_tokens_range_supported(caps);
+    let semantic_supports_delta = semantic_tokens_delta_supported(caps);
     let supports_inlay_hints = one_of_supported(&caps.inlay_hint_provider);
     let supports_document_link = caps.document_link_provider.is_some();
     let supports_code_lens = caps.code_lens_provider.is_some();
@@ -485,6 +489,7 @@ pub(super) fn server_support(caps: &ServerCapabilities, type_hierarchy: bool) ->
         supports_workspace_diagnostics,
         diagnostic_identifier,
         save_notify,
+        supports_incremental_sync,
         supports_document_diagnostics,
         supports_hover,
         supports_definition,
@@ -508,6 +513,7 @@ pub(super) fn server_support(caps: &ServerCapabilities, type_hierarchy: bool) ->
         supports_code_action,
         semantic_legend,
         semantic_supports_range,
+        semantic_supports_delta,
         supports_inlay_hints,
         supports_document_link,
         supports_code_lens,
@@ -517,5 +523,18 @@ pub(super) fn server_support(caps: &ServerCapabilities, type_hierarchy: bool) ->
         supports_document_color,
         will_rename,
         did_rename,
+    }
+}
+
+/// Whether the server advertised `TextDocumentSyncKind::INCREMENTAL` so
+/// `didChange` can send minimal UTF-16 range deltas instead of full-file text.
+pub(super) fn supports_incremental_sync_of(
+    sync: &Option<lsp_types::TextDocumentSyncCapability>,
+) -> bool {
+    use lsp_types::{TextDocumentSyncCapability as Cap, TextDocumentSyncKind as Kind};
+    match sync {
+        Some(Cap::Kind(Kind::INCREMENTAL)) => true,
+        Some(Cap::Options(o)) => o.change == Some(Kind::INCREMENTAL),
+        _ => false,
     }
 }

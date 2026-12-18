@@ -1371,6 +1371,7 @@ fn hot_exit_holds_second_copy_of_duplicate_file_and_restores_other_buffers() {
             scroll_col: 0,
             unsaved_text: Some(String::from("zbravo\n")),
             sheet_cells: Vec::new(),
+            workbook_coordinates: false,
         },
         disk_stamp: None,
     };
@@ -1460,6 +1461,7 @@ fn a_backup_at_this_crofts_own_path_is_moved_aside_before_restoring() {
             scroll_col: 0,
             unsaved_text: Some(String::from("zbravo\n")),
             sheet_cells: Vec::new(),
+            workbook_coordinates: false,
         },
         disk_stamp: None,
     };
@@ -2435,4 +2437,22 @@ fn discarded_edits_leave_no_history_behind() {
     tabs.open_pinned(&a).unwrap();
     assert_eq!(tabs.lines[0], "value = 1");
     assert!(!tabs.undo(), "nothing to undo in the file as it is on disk");
+}
+
+#[test]
+fn idle_sleep_respects_secret_reveal_and_hot_exit_deadlines() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let app = app_with_open_file(tmp.path(), "a.txt", "alpha\n");
+    let mut app = with_hot_exit(app, cache.path());
+    app.auto_save = false;
+    type_keys(&mut app, "x");
+    app.editor.last_edit_at =
+        Some(Instant::now() - App::HOT_EXIT_DELAY + Duration::from_millis(30));
+    assert!(app.next_idle_wait(0) <= Duration::from_millis(30));
+    app.redaction_reveal_until = Some(Instant::now() + Duration::from_millis(5));
+    assert!(app.next_idle_wait(0) <= Duration::from_millis(5));
+    app.redaction_reveal_until = Some(Instant::now());
+    assert_eq!(app.next_idle_wait(1), Duration::ZERO);
 }

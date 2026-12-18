@@ -32,7 +32,7 @@ fn explicit_max_tokens() -> Option<u64> {
     std::env::var("CROFT_PAIR_MAX_TOKENS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .or_else(|| TUNING.lock().ok().and_then(|t| t.max_tokens))
+        .or_else(|| TUNING.with_borrow(|t| t.max_tokens))
 }
 
 /// Which wire a local endpoint speaks.
@@ -76,22 +76,21 @@ fn pinned_api() -> Option<Api> {
     std::env::var("CROFT_PAIR_API")
         .ok()
         .and_then(|v| spelled(&v))
-        .or_else(|| {
-            TUNING
-                .lock()
-                .ok()
-                .and_then(|t| t.api.as_deref().and_then(spelled))
-        })
+        .or_else(|| TUNING.with_borrow(|t| t.api.as_deref().and_then(spelled)))
 }
 
-/// The workspace record's wire, reply cap and reasoning effort, set when the
-/// seat is created; the environment variables override them.
-static TUNING: Mutex<crate::session::PairTuning> = Mutex::new(crate::session::PairTuning::EMPTY);
+thread_local! {
+    // An editor or CLI owns its settings. Each queued turn carries a
+    // snapshot to its HTTP worker, so other seats cannot change it.
+    static TUNING: std::cell::RefCell<crate::session::PairTuning> = Default::default();
+}
 
 pub(crate) fn configure(tuning: &crate::session::PairTuning) {
-    if let Ok(mut t) = TUNING.lock() {
-        *t = tuning.clone();
-    }
+    TUNING.with_borrow_mut(|t| t.clone_from(tuning));
+}
+
+pub(super) fn turn_tuning() -> crate::session::PairTuning {
+    TUNING.with_borrow(Clone::clone)
 }
 
 /// `reasoning_effort` for the OpenAI wire: `CROFT_PAIR_REASONING`, else the
@@ -101,7 +100,7 @@ fn reasoning_effort() -> Option<String> {
         .ok()
         .map(|v| v.trim().to_lowercase())
         .filter(|v| !v.is_empty())
-        .or_else(|| TUNING.lock().ok().and_then(|t| t.reasoning.clone()))
+        .or_else(|| TUNING.with_borrow(|t| t.reasoning.clone()))
 }
 
 /// The sampler settings of this turn: the record's, each overridden by its
@@ -111,7 +110,7 @@ fn sampler() -> crate::session::PairTuning {
     fn env<T: std::str::FromStr>(name: &str) -> Option<T> {
         std::env::var(name).ok().and_then(|v| v.trim().parse().ok())
     }
-    let mut t = TUNING.lock().map(|t| t.clone()).unwrap_or_default();
+    let mut t = turn_tuning();
     t.temperature = env("CROFT_PAIR_TEMPERATURE").or(t.temperature);
     t.top_p = env("CROFT_PAIR_TOP_P").or(t.top_p);
     t.top_k = env("CROFT_PAIR_TOP_K").or(t.top_k);
@@ -259,6 +258,10 @@ pub(crate) fn trusted_wire_base(configured: &str, wire_base: &str) -> bool {
     let (Some(c), Some(w)) = (origin(configured), origin(wire_base)) else {
         return false;
     };
+    // A listed route carries the prompt and buffer even without a key.
+    if c.0 == "https" && w.0 != "https" {
+        return false;
+    }
     // A destination that has its own providers.toml entry is one the user
     // configured (and its key is its own).
     c == w
@@ -777,7 +780,7 @@ fn stream_turn_with(
                 // reasoning is kept for **Navigator: Show Thinking**.
                 for key in ["reasoning_content", "reasoning"] {
                     if let Some(text) = choice["delta"][key].as_str() {
-                        thinking.push_str(text);
+                        append_thinking(&mut thinking, text);
                         emit_thinking(
                             state,
                             &thinking,
@@ -816,7 +819,7 @@ fn stream_turn_with(
                     if v["delta"]["type"] == "thinking_delta"
                         && let Some(text) = v["delta"]["thinking"].as_str()
                     {
-                        thinking.push_str(text);
+                        append_thinking(&mut thinking, text);
                         emit_thinking(
                             state,
                             &thinking,
@@ -950,16 +953,7 @@ fn log_reply(base_url: &str, system: &str, asked: &str, reply: &str, failure: Op
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let outcome = failure.unwrap_or("ok");
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // The log holds the submitted buffers: owner-only, however the
-        // umask is set.
-        opts.mode(0o600);
-    }
-    let Ok(mut f) = opts.open(path) else {
+    let Ok(mut f) = open_reply_log(std::path::Path::new(&path)) else {
         return;
     };
     #[cfg(unix)]
@@ -981,6 +975,66 @@ fn log_reply(base_url: &str, system: &str, asked: &str, reply: &str, failure: Op
     );
 }
 
+/// Raw prompts and replies belong to the user running the navigator.
+fn open_reply_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn raw_pair_logs_are_private_and_refuse_shared_files() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("turn.log");
+    let log = open_reply_log(&path).unwrap();
+    assert_eq!(log.metadata().unwrap().permissions().mode() & 0o077, 0);
+    let link = dir.path().join("linked");
+    symlink(&path, &link).unwrap();
+    assert!(open_reply_log(&link).is_err());
+    log.set_permissions(std::fs::Permissions::from_mode(0o644))
+        .unwrap();
+    assert!(open_reply_log(&path).is_err());
+}
+
+#[test]
+fn queued_tuning_is_independent_of_other_seats() {
+    let previous = turn_tuning();
+    let saved = crate::session::PairTuning {
+        max_tokens: Some(4321),
+        ..Default::default()
+    };
+    configure(&saved);
+    let snapshot = turn_tuning();
+    std::thread::spawn(move || {
+        assert_eq!(turn_tuning(), Default::default());
+        configure(&snapshot);
+        assert_eq!(turn_tuning().max_tokens, Some(4321));
+        configure(&Default::default());
+    })
+    .join()
+    .unwrap();
+    assert_eq!(turn_tuning(), saved);
+    configure(&previous);
+}
+
 /// Default total wall-clock ceiling for one turn.
 const TURN_DEADLINE_SECS: u64 = 600;
 
@@ -992,7 +1046,7 @@ fn turn_timeout() -> Duration {
     let secs = std::env::var("CROFT_PAIR_TIMEOUT")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .or_else(|| TUNING.lock().ok().and_then(|t| t.timeout))
+        .or_else(|| TUNING.with_borrow(|t| t.timeout))
         .unwrap_or(TURN_DEADLINE_SECS);
     Duration::from_secs(secs.clamp(10, 86_400))
 }
@@ -1102,9 +1156,32 @@ pub(crate) fn plan_for_test(
     (p.base_url, wire, p.max_tokens, p.unsupported)
 }
 
-/// Send the reasoning so far as a `Thinking` event: at most every 150 ms while
-/// the stream runs, and once more with `force` when it ends so the view holds
-/// the whole text. The event carries the full text; the receiver replaces.
+/// A sequence of small SSE events can greatly exceed the per-line limit.
+/// Bound the display copy as well, preserving the answer stream separately.
+fn append_thinking(display: &mut String, delta: &str) {
+    const LIMIT: usize = 1024 * 1024;
+    const END: &str = "\n[Display truncated]";
+    let room = LIMIT.saturating_sub(display.len());
+    if delta.len() <= room {
+        display.push_str(delta);
+    } else if display.len() <= LIMIT {
+        display.push_str(&delta[..delta.floor_char_boundary(room)]);
+        display.push_str(END);
+    }
+}
+
+#[test]
+fn thinking_display_bounds_unicode_streams() {
+    let mut text = "a".repeat(1024 * 1024 - 1);
+    append_thinking(&mut text, "界");
+    assert!(text.ends_with("[Display truncated]"));
+    let length = text.len();
+    append_thinking(&mut text, "more");
+    assert_eq!(text.len(), length);
+}
+
+/// Send the displayed portion of the turn while it streams, at most every
+/// 150 ms, and flush any remaining text when the stream ends.
 fn emit_thinking(
     state: &crate::pair::Mutex<PairState>,
     thinking: &str,
@@ -1112,7 +1189,7 @@ fn emit_thinking(
     sent_len: &mut usize,
     force: bool,
 ) {
-    if thinking.len() == *sent_len || thinking.trim().is_empty() {
+    if thinking.len() == *sent_len {
         return;
     }
     if !force && last.elapsed() < std::time::Duration::from_millis(150) {
@@ -1120,6 +1197,9 @@ fn emit_thinking(
     }
     *last = std::time::Instant::now();
     *sent_len = thinking.len();
+    if thinking.trim().is_empty() {
+        return;
+    }
     let sink = state.lock().unwrap().events.clone();
     if let Some(tx) = sink {
         let _ = tx.send(crate::pair_host::PairEvent::Thinking(thinking.to_string()));
@@ -1129,6 +1209,22 @@ fn emit_thinking(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_route_must_not_downgrade_the_prompt_to_http() {
+        assert!(!trusted_wire_base(
+            "https://gateway.example",
+            "http://gateway.example/v1"
+        ));
+        assert!(trusted_wire_base(
+            "https://gateway.example",
+            "https://gateway.example/v1"
+        ));
+        assert!(trusted_wire_base(
+            "http://localhost:11434",
+            "http://localhost:11434/v1"
+        ));
+    }
 
     /// Only the GLOBAL timeout is the turn ceiling. The 5 second connect
     /// timeout also surfaces as `Error::Timeout`; reporting it as "exceeded

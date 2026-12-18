@@ -2001,15 +2001,15 @@ fn non_utf8_files_get_git_gutter_marks() {
         .unwrap();
     app.sync_git_gutters();
     assert_eq!(
-        app.editor.git_head_lines,
-        Some(crate::packed_lines::PackedLines::from(
+        app.editor.git_head_lines.as_deref(),
+        Some(&crate::packed_lines::PackedLines::from(
             &["name;city", "Müller;Köln", "José;Málaga"][..]
         ))
     );
     draw(&mut app, 100, 30);
     assert_eq!(
         app.editor.git_mark_at(3),
-        Some(crate::widgets::editor::GitMark::Added)
+        Some(crate::widgets::editor::GitMark::Added { staged: false })
     );
     assert_eq!(app.editor.git_mark_at(1), None);
 
@@ -2021,13 +2021,13 @@ fn non_utf8_files_get_git_gutter_marks() {
     app2.editor.open_pinned(&f2).unwrap();
     app2.sync_git_gutters();
     assert_eq!(
-        app2.editor.git_head_lines,
-        Some(crate::packed_lines::PackedLines::from(&["one", "two"][..]))
+        app2.editor.git_head_lines.as_deref(),
+        Some(&crate::packed_lines::PackedLines::from(&["one", "two"][..]))
     );
     draw(&mut app2, 100, 30);
     assert_eq!(
         app2.editor.git_mark_at(2),
-        Some(crate::widgets::editor::GitMark::Added)
+        Some(crate::widgets::editor::GitMark::Added { staged: false })
     );
 }
 

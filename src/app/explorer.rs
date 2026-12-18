@@ -400,6 +400,18 @@ impl App {
                     .and_then(crate::widgets::editor::sqlite_wal_path)
             });
         paths.extend(wal);
+        // Only the left path lives in Editor.path for a two-file diff.
+        paths.extend(
+            self.editor_layout
+                .all_groups(&self.editor)
+                .flat_map(|g| g.editors.iter())
+                .filter_map(|e| e.diff.as_ref())
+                .map(|diff| &diff.right_path)
+                .filter(|p| {
+                    !p.as_os_str().is_empty() && p.as_path() != std::path::Path::new("/dev/null")
+                })
+                .cloned(),
+        );
         paths
     }
 
@@ -429,9 +441,31 @@ impl App {
         let guest = self.is_collab_guest();
         let root = self.tree.root.clone();
         let skip = |p: &Path| guest && collab_file_key(&root, p).is_some();
-        let mut report = self.editor.reload_externally_changed_tabs(&skip);
+        let started = self.agent_work_started();
+        if started.is_none() {
+            self.pre_agent_dirs = None;
+            self.pre_agent_buffers.clear();
+        }
+        let buffers = &mut self.pre_agent_buffers;
+        let mut observe = |ed: &crate::widgets::editor::Editor| {
+            if let Some(started) = started
+                && let Some((stamp, size)) = ed.disk_stamp()
+                && stamp < started
+                && size <= crate::agent_lane::MAX_HASH_BYTES
+                && let Some(path) = &ed.path
+                && let std::collections::hash_map::Entry::Vacant(slot) =
+                    buffers.entry(pre_agent_key(path))
+                && let Some(bytes) = ed.bytes_before_external_change()
+                && bytes.len() as u64 <= crate::agent_lane::MAX_HASH_BYTES
+            {
+                slot.insert(bytes);
+            }
+        };
+        let mut report = self
+            .editor
+            .reload_externally_changed_tabs_with(&skip, &mut observe);
         for group in self.editor_layout.inactive_groups_mut() {
-            let extra = group.reload_externally_changed_tabs(&skip);
+            let extra = group.reload_externally_changed_tabs_with(&skip, &mut observe);
             report.reloaded.extend(extra.reloaded);
             report.conflicts.extend(extra.conflicts);
             report.failed.extend(extra.failed);
@@ -557,9 +591,11 @@ impl App {
             InputPrompt::new(
                 InputPurpose::ReloadConflict { paths },
                 title,
-                "type reload to discard your unsaved edits",
+                "type reload to discard edits, or compare to diff",
             )
-            .with_hint("reload + Enter discards your edits · anything else keeps them"),
+            .with_hint(
+                "reload + Enter discards your edits \u{b7} compare + Enter diffs disk vs buffer \u{b7} anything else keeps them",
+            ),
         );
     }
 
@@ -582,6 +618,11 @@ impl App {
             if poll.finder_relevant {
                 self.kick_file_finder_index_rebuild();
             }
+        }
+        // A root manifest no watch covers (the root is a boundary dir on
+        // macOS) refreshes Dependencies through the same debounce (#1074).
+        if poll.manifest_changed {
+            self.schedule_dependencies_refresh();
         }
         // Git used outside croft writes only to git's own folder, which the
         // watcher skips: a few stamps there, on the same cadence (#2577).
@@ -765,6 +806,7 @@ impl App {
             // Here, not at the spawn: only a hint that was actually WARRANTED
             // spends the one-shot.
             self.project_check_hinted = true;
+            self.project_check_auto_too_large = true;
         }
         // A whole-project check finished: its rows and its verdict land
         // together, so the status cannot describe a different run's result.
@@ -772,11 +814,23 @@ impl App {
             changed = true;
         }
         if hinted_now {
-            // Appended, so the outcome the user asked for still leads.
-            self.status.push_str(
-                " - too large for the whole-project check to run on its own; \
-                 set it to always in Problems: Whole-Project Check Auto-Run",
-            );
+            if self.status.is_empty() {
+                self.status = String::from(
+                    "Whole-project check: workspace too large to run on its own; \
+                     set it to always in Problems: Whole-Project Check Auto-Run",
+                );
+            } else {
+                // Appended, so the outcome the user asked for still leads.
+                self.status.push_str(
+                    " - too large for the whole-project check to run on its own; \
+                     set it to always in Problems: Whole-Project Check Auto-Run",
+                );
+            }
+            changed = true;
+        }
+        // Start a debounced startup or post-save whole-project check once due
+        // and any in-flight check has settled (#1105).
+        if self.tick_auto_project_check() {
             changed = true;
         }
         // A CodeQL database's folder size landed; drop one for a database
@@ -854,9 +908,21 @@ impl App {
         // is hidden and dropped from the ⋯ menu (the rule every reference editor
         // follows). The fetch only fires when the section is actually shown. ---
         // Compared in place: the root is copied only when it moved (#2062).
+        if self
+            .deps_refresh_at
+            .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            self.invalidate_dependencies();
+        }
         if self.deps_fetched.as_ref() != Some(&self.tree.root) {
+            self.deps_refresh_at = None;
+            self.deps_refetch_queued = false;
             let root = self.tree.root.clone();
             self.deps_fetched = Some(root.clone());
+            // Stamped before detection reads them, so a write from here on
+            // is seen by the poll even where no watch covers the root (#1074).
+            self.fs_watch
+                .watch_manifests(&crate::dependencies::root_manifest_paths(&root));
             self.dep_ecosystems = crate::dependencies::detect_ecosystems(&root);
             self.dependencies
                 .set_header(crate::widgets::dependencies::header_label(
@@ -899,6 +965,19 @@ impl App {
                 Some(deps) => self.dependencies.set_deps(deps),
                 None => self.dependencies.set_failed(),
             }
+            changed = true;
+            // A manifest change arrived while this lookup was still running:
+            // run one fresh lookup now that the previous job finished instead
+            // of spawning overlapping `cargo metadata` processes (#1074).
+            if std::mem::take(&mut self.deps_refetch_queued) {
+                self.deps_fetched = None;
+            }
+        }
+
+        // --- AGENT LANE: the first frame drew its rows without their
+        // counts (#1051); one more frame, once that frame is up, adds them.
+        if self.lane_counts_deferred && !crate::startup_gate::first_frame_pending() {
+            self.lane_counts_deferred = false;
             changed = true;
         }
 
@@ -1113,7 +1192,7 @@ impl App {
         if now_visible {
             match view {
                 ExplorerView::Timeline => self.timeline_fetched = None,
-                ExplorerView::Dependencies => self.deps_fetched = None,
+                ExplorerView::Dependencies => self.invalidate_dependencies(),
                 _ => {}
             }
         }
@@ -1131,8 +1210,13 @@ impl App {
 
     /// The AGENT LANE rows (#345): each agent that changed files, then those
     /// files as the ledger orders them (unreviewed first), labelled relative
-    /// to their workspace root.
-    pub(super) fn agent_lane_panel_rows(&mut self) -> Vec<crate::widgets::agent_lane::LaneRow> {
+    /// to their workspace root. `with_counts` asks for each file's `+n −m`,
+    /// which reads the file and its baseline on a cache miss: only for rows
+    /// someone will see.
+    pub(super) fn agent_lane_panel_rows(
+        &mut self,
+        with_counts: bool,
+    ) -> Vec<crate::widgets::agent_lane::LaneRow> {
         use crate::widgets::agent_lane::LaneRow;
         let mut rows = Vec::new();
         let agents: Vec<String> = self
@@ -1150,18 +1234,16 @@ impl App {
                 .agent_ledger
                 .lane(&agent)
                 .into_iter()
-                .map(|f| {
-                    (
-                        f.path.clone(),
-                        f.reviewed_millis,
-                        f.current_hash,
-                        f.unreviewed(),
-                    )
-                })
+                .cloned()
                 .collect();
-            for (path, reviewed_millis, current_hash, unreviewed) in files {
-                let changes = reviewed_millis
-                    .and_then(|millis| self.lane_changes(&path, millis, current_hash));
+            for row in files {
+                let changes = if with_counts {
+                    self.lane_changes_for_row(&agent, &row)
+                } else {
+                    None
+                };
+                let unreviewed = row.unreviewed();
+                let path = row.path;
                 let label = self
                     .roots
                     .owning_root(&path)
@@ -1181,47 +1263,84 @@ impl App {
         rows
     }
 
-    /// Lines added and removed in `path` since the snapshot it was reviewed
-    /// against (#345), for its lane row. Rows render every frame, so the
-    /// count is kept until the snapshot, the agent's last write or the file
-    /// on disk changes. `None` when the snapshot or the file can't be read.
-    pub(super) fn lane_changes(
+    /// Lines added and removed in `row.path` since its reviewed snapshot (#345)
+    /// or implicit pre-agent baseline (#1051), for its lane row and picker:
+    /// the same two texts the row's diff shows, compared line by line as the
+    /// diff compares them. Rows render every frame, so the count is kept
+    /// until the baseline, the agent's last write, the encoding or the file
+    /// on disk changes. `None` when there is no baseline yet, or either side
+    /// cannot be read or decoded.
+    pub(super) fn lane_changes_for_row(
         &mut self,
-        path: &Path,
-        millis: u64,
-        current_hash: u64,
+        agent: &str,
+        row: &crate::agent_lane::LaneFile,
     ) -> Option<(usize, usize)> {
+        let path = &row.path;
         let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        let key = (millis, current_hash, mtime);
-        if let Some((k, counts)) = self.lane_change_counts.get(path)
+        let key = LaneCountKey {
+            reviewed_millis: row.reviewed_millis,
+            reviewed_hash: row.reviewed_hash,
+            pre_agent: row.pre_agent,
+            current_hash: row.current_hash,
+            encoding: self.lane_tab_encoding(path),
+            mtime,
+        };
+        let cache_key = (agent.to_string(), path.clone());
+        if let Some((k, counts)) = self.lane_change_counts.get(&cache_key)
             && *k == key
         {
             return *counts;
         }
-        let counts = (|| {
-            let snap = crate::history::snapshot_file_in(&self.history_root, path, millis)?;
-            let decode = |bytes: Vec<u8>| {
-                let enc = encoding_rs::Encoding::for_bom(&bytes)
-                    .map(|(e, _)| e)
-                    .unwrap_or(encoding_rs::UTF_8);
-                enc.decode(&bytes).0.into_owned()
-            };
-            let before = decode(std::fs::read(snap).ok()?);
-            let after = decode(std::fs::read(path).ok()?);
-            let diff = similar::TextDiff::from_lines(&before, &after);
-            let (mut added, mut removed) = (0, 0);
-            for change in diff.iter_all_changes() {
-                match change.tag() {
-                    similar::ChangeTag::Insert => added += 1,
-                    similar::ChangeTag::Delete => removed += 1,
-                    similar::ChangeTag::Equal => {}
-                }
-            }
-            Some((added, removed))
-        })();
-        self.lane_change_counts
-            .insert(path.to_path_buf(), (key, counts));
-        counts
+        if self.lane_count_job.is_some() {
+            return None;
+        }
+        let history_root = self.history_root.clone();
+        let row = row.clone();
+        let name = agent.to_owned();
+        let job = crate::jobs::Job::spawn("agent diff count", crate::jobs::Start::Now, move || {
+            Self::read_lane_texts(&history_root, key.encoding, &name, &row)
+                .ok()
+                .and_then(|texts| {
+                    let before: Vec<&str> = texts.before.lines().collect();
+                    let after: Vec<&str> = texts.after.lines().collect();
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(100);
+                    let diff = similar::TextDiff::configure()
+                        .deadline(deadline)
+                        .diff_slices(&before, &after);
+                    let (mut added, mut removed) = (0, 0);
+                    for change in diff.iter_all_changes() {
+                        match change.tag() {
+                            similar::ChangeTag::Insert => added += 1,
+                            similar::ChangeTag::Delete => removed += 1,
+                            similar::ChangeTag::Equal => {}
+                        }
+                    }
+                    (std::time::Instant::now() < deadline).then_some((added, removed))
+                })
+        })
+        .ok()?;
+        self.lane_count_job = Some(LaneCountJob {
+            row: cache_key,
+            key,
+            job,
+        });
+        None
+    }
+
+    pub(super) fn poll_lane_count(&mut self) -> bool {
+        let Some(pending) = &self.lane_count_job else {
+            return false;
+        };
+        let counts = match pending.job.poll() {
+            crate::jobs::Poll::Pending => return false,
+            crate::jobs::Poll::Done(result) => result,
+            crate::jobs::Poll::Died => None,
+        };
+        if let Some(done) = self.lane_count_job.take() {
+            self.lane_change_counts.insert(done.row, (done.key, counts));
+        }
+        true
     }
 
     /// Cmd+K V (#345): make the AGENT LANE section visible and open, on the
@@ -1253,7 +1372,13 @@ impl App {
         self.timeline.last_area = Rect::default();
         self.dependencies.last_area = Rect::default();
         self.agent_lane_panel.last_area = Rect::default();
-        let lane_rows = self.agent_lane_panel_rows();
+        // Counted only for a section on screen and open, and not while a
+        // launch is still drawing its first frame: each count reads the file
+        // and its baseline, and the restored rows are counted a frame later.
+        let lane_shown = self.explorer_views.is_visible(ExplorerView::AgentLane)
+            && !self.agent_lane_panel.collapsed;
+        self.lane_counts_deferred = lane_shown && crate::startup_gate::first_frame_pending();
+        let lane_rows = self.agent_lane_panel_rows(lane_shown && !self.lane_counts_deferred);
         self.agent_lane_panel.set_rows(lane_rows);
 
         // The sections share the Explorer's focus, as VS Code dims them
@@ -1398,6 +1523,23 @@ impl App {
             drain.vanished.extend(d.vanished);
             drain.rescan_dropped_events |= d.rescan_dropped_events;
         }
+        if drain.rescan_dropped_events {
+            self.pre_agent_dirs = None;
+        } else if let Some(known) = self.pre_agent_dirs.as_deref().and_then(|dirs| dirs.get()) {
+            // Quick Open omits ignored files and can be stale. Only a
+            // complete pre-work directory listing can prove absence.
+            for path in &drain.moved_in {
+                if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+                    && let Ok(parent) = parent.canonicalize()
+                    && known
+                        .get(&parent)
+                        .is_some_and(|names| !names.contains(name))
+                    && !drain.vanished.contains(path)
+                {
+                    drain.created_files.insert(path.clone());
+                }
+            }
+        }
         self.forward_disk_changes_to_lsp(&drain);
         if drain.dirs_changed {
             self.refresh_git_status_debounced();
@@ -1417,12 +1559,23 @@ impl App {
             // (#471): an agent rewriting the working file, or a save from a
             // sibling tab, re-diffs it in place.
             self.refresh_open_diff_views(false, &[], &drain.changed_files);
+            let touched_manifest = drain
+                .changed_files
+                .iter()
+                .chain(drain.created_files.iter())
+                .chain(drain.moved_in.iter())
+                .chain(drain.vanished.iter())
+                .any(|p| crate::dependencies::is_manifest_or_lockfile(&self.tree.root, p));
+            if touched_manifest {
+                self.schedule_dependencies_refresh();
+            }
         }
         // Attribute the writes to whichever agents were working when they
         // landed (#345). Done after the reload so an agent's write to the
         // ACTIVE tab is hashed from the content the user is about to see.
         if !drain.changed_files.is_empty()
-            && self.attribute_writes_to_working_agents(&drain.changed_files)
+            && self
+                .attribute_writes_to_working_agents_with(&drain.changed_files, &drain.created_files)
         {
             // Only when the ledger actually moved: the Explorer's dots must
             // match it, and a decoration that lags is worse than none.
@@ -1436,15 +1589,51 @@ impl App {
         // dropped writes may have landed a moment ago, while the pane's
         // sampled status has since flipped to idle.
         if drain.rescan_dropped_events {
+            // The events that would have spent the kept tab texts may be
+            // among those dropped.
+            self.pre_agent_buffers.clear();
             self.agent_ledger.note_dropped_events();
             if !self.working_agents().is_empty() {
                 self.status = String::from(
                     "File watcher overflowed: some agent changes may be missing from the review queue",
                 );
             }
+            self.schedule_dependencies_refresh();
         }
         let polled = self.poll_filesystem_changes();
-        drain.got_any || init_changed || polled
+        let baselines_landed = self.poll_pre_agent_reads();
+        let counts_landed = self.poll_lane_count();
+        if counts_landed || baselines_landed {
+            self.refresh_lane_picker();
+        }
+        counts_landed || drain.got_any || init_changed || polled || baselines_landed
+    }
+
+    /// Schedule a debounced refresh of the Explorer's Dependencies section
+    /// after an external manifest/lockfile change on disk (#1074).
+    pub(super) fn schedule_dependencies_refresh(&mut self) {
+        const DEPS_REFRESH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
+        self.deps_refresh_at = Some(std::time::Instant::now() + DEPS_REFRESH_DEBOUNCE);
+    }
+
+    /// Trigger a Dependencies refresh without spawning a concurrent lookup
+    /// while one is already running for the current workspace root (#1074).
+    pub(super) fn invalidate_dependencies(&mut self) {
+        self.deps_refresh_at = None;
+        if self.deps_fetch.is_some() && self.deps_fetched.as_ref() == Some(&self.tree.root) {
+            self.deps_refetch_queued = true;
+        } else {
+            self.deps_fetched = None;
+            self.deps_refetch_queued = false;
+        }
+    }
+
+    /// Immediately invalidate the cached Dependencies list when `path` is a
+    /// manifest or lockfile saved from croft (#1074).
+    pub(super) fn refresh_dependencies_if_manifest(&mut self, path: &Path) {
+        if crate::dependencies::is_manifest_or_lockfile(&self.tree.root, path) {
+            self.invalidate_dependencies();
+        }
     }
 
     /// Tell the language servers about files that changed on disk (#908):
@@ -1709,6 +1898,9 @@ impl App {
 
     pub(super) fn close_zoxide_jump(&mut self) {
         self.zoxide_add_folder = false;
+        self.zoxide_path_lister.forget();
+        self.zoxide_path_checker.forget();
+        self.zoxide_path_check = None;
         if self.zoxide_jump.take().is_some() {
             self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
@@ -1735,10 +1927,44 @@ impl App {
             return;
         };
         let needle = jump.query.clone();
+        // An Enter still waiting on its check was for other text, so it no
+        // longer applies (#949).
+        if self
+            .zoxide_path_check
+            .as_ref()
+            .is_some_and(|waiting| waiting.query != needle)
+        {
+            self.zoxide_path_check = None;
+            self.zoxide_path_checker.forget();
+        }
         // The background install may have advanced (Running -> Done/Failed)
         // since the popup opened; keep the unavailable message current.
         jump.install_state = crate::zoxide::install_state();
         jump.install_note = crate::zoxide::install_outcome();
+        if crate::widgets::zoxide_jump::looks_like_path(&needle) {
+            // Listing the folder a path names reads every entry, and the
+            // folder can be huge or on a slow mount: the lister lists it off
+            // the input thread, only ever for the newest query (#949). A
+            // listing stuck on a mount that does not answer holds up only
+            // itself, and at most three threads are ever at it, not one per
+            // key. Until it answers the list is empty, so Enter never takes
+            // a stale row.
+            jump.set_path_results(Vec::new());
+            jump.listing = true;
+            let typed = TypedPath {
+                text: needle,
+                base: self.tree.root.clone(),
+                home: std::env::var_os("HOME").map(PathBuf::from),
+                zoxide: jump.available,
+            };
+            if let Err(e) = self.zoxide_path_lister.ask(typed) {
+                jump.listing = false;
+                self.status = format!("Could not list the folder: {e}");
+            }
+            return;
+        }
+        jump.listing = false;
+        self.zoxide_path_lister.forget();
         match crate::zoxide::query(&needle) {
             Some(paths) if paths.is_empty() && !needle.trim().is_empty() => {
                 let ranked = crate::zoxide::fuzzy_rank(&needle, &jump.all_dirs);
@@ -1752,6 +1978,29 @@ impl App {
         }
     }
 
+    /// Show the listing of a typed path's folder once the lister has it
+    /// (#949). Whether anything changed.
+    pub(super) fn poll_zoxide_paths(&mut self) -> bool {
+        let listed = match self.zoxide_path_lister.poll() {
+            crate::jobs::Poll::Pending => return false,
+            crate::jobs::Poll::Done(listed) => Some(listed),
+            crate::jobs::Poll::Died => None,
+        };
+        let Some(jump) = self.zoxide_jump.as_mut() else {
+            return false;
+        };
+        jump.listing = false;
+        // Only the newest query's listing is handed back, and closing the
+        // popup or a query that is not a path lets go of it, so this is the
+        // current query's; the check keeps it so.
+        if let Some((needle, paths)) = listed
+            && needle == jump.query
+        {
+            jump.set_path_results(paths);
+        }
+        true
+    }
+
     pub(super) fn handle_zoxide_jump_key(&mut self, key: KeyEvent) {
         let Some(jump) = self.zoxide_jump.as_mut() else {
             return;
@@ -1761,6 +2010,17 @@ impl App {
                 self.close_zoxide_jump();
             }
             (KeyCode::Enter, _) => self.apply_zoxide_jump_selection(),
+            (KeyCode::Tab, _) => {
+                if let Some(selected) = jump.selected_path().map(Path::to_path_buf) {
+                    let mut text = crate::widgets::zoxide_jump::display_path(&selected);
+                    if !text.ends_with('/') {
+                        text.push('/');
+                    }
+                    jump.query = text;
+                    jump.move_cursor_end();
+                    self.refresh_zoxide_results();
+                }
+            }
             (KeyCode::Up, _) => jump.select_prev(),
             (KeyCode::Down, _) => jump.select_next(),
             (KeyCode::PageUp, _) => {
@@ -1872,30 +2132,86 @@ impl App {
     }
 
     /// Jump to (or add) the highlighted directory and dismiss the popup:
-    /// Enter's action, shared with a mouse click on a result row.
+    /// Enter's action, shared with a mouse click on a result row. With no
+    /// row, it takes a typed path. Either way the folder is checked off the
+    /// input thread, as it can be on a slow mount, and the Enter waits for
+    /// the check ([`App::poll_zoxide_path_check`]) while keys, Esc
+    /// included, carry on (#949). Only the newest Enter's check is
+    /// answered; one stuck on a mount that does not answer holds up only
+    /// itself, and Enters on such a mount keep at most three threads busy
+    /// between them.
     pub(super) fn apply_zoxide_jump_selection(&mut self) {
         let Some(jump) = self.zoxide_jump.as_ref() else {
             return;
         };
-        let path = jump.selected_path().map(|p| p.to_path_buf());
-        if let Some(path) = path {
-            let add = self.zoxide_add_folder;
-            self.close_zoxide_jump();
-            // A zoxide row is a bare line from its database, so it can name a
-            // directory in a spelling nothing else in croft uses (a symlinked
-            // `/var/…` for `/private/var/…`). Normalise it here, where the
-            // untrusted path enters, so both branches agree: the folder store
-            // keys on `roots.primary().display()`, and two spellings of one
-            // directory would file and restore under different keys.
-            // `add_workspace_folder` canonicalises internally; the re-root
-            // path must not, since its callers rely on the root being exactly
-            // what they passed.
-            let path = path.canonicalize().unwrap_or(path);
-            if add {
-                self.add_workspace_folder(path);
-            } else {
-                self.change_workspace_root(path);
+        let waiting = WaitingEnter {
+            query: jump.query.clone(),
+            row: jump.selected_path().map(Path::to_path_buf),
+        };
+        if (waiting.row.is_none() && !crate::widgets::zoxide_jump::looks_like_path(&waiting.query))
+            || self.zoxide_path_check.as_ref() == Some(&waiting)
+        {
+            return;
+        }
+        let asked = match &waiting.row {
+            Some(row) => PathToCheck::Row(row.clone()),
+            None => PathToCheck::Typed(TypedPath {
+                text: waiting.query.clone(),
+                base: self.tree.root.clone(),
+                home: std::env::var_os("HOME").map(PathBuf::from),
+                zoxide: false,
+            }),
+        };
+        let verb = zoxide_jump_verb(self.zoxide_add_folder);
+        let shown = waiting.shown();
+        match self.zoxide_path_checker.ask(asked) {
+            Ok(()) => {
+                self.status = format!("{verb}: checking '{shown}'\u{2026}");
+                self.zoxide_path_check = Some(waiting);
             }
+            Err(e) => {
+                self.zoxide_path_check = None;
+                self.status = format!("{verb}: could not check '{shown}': {e}");
+            }
+        }
+    }
+
+    /// Finish the Enter that waited on its folder's check (#949): add or
+    /// jump to the folder, or say a typed path is not one and leave the
+    /// popup open. Whether anything changed.
+    pub(super) fn poll_zoxide_path_check(&mut self) -> bool {
+        let checked = match self.zoxide_path_checker.poll() {
+            crate::jobs::Poll::Pending => return false,
+            crate::jobs::Poll::Done(checked) => Some(checked),
+            crate::jobs::Poll::Died => None,
+        };
+        let Some(waiting) = self.zoxide_path_check.take() else {
+            return false;
+        };
+        // Closing the popup or editing its text lets go of the check, so
+        // this answers the Enter on the text the popup still shows.
+        if self.zoxide_jump.is_none() {
+            return false;
+        }
+        let verb = zoxide_jump_verb(self.zoxide_add_folder);
+        let shown = waiting.shown();
+        match checked {
+            Some(Some(path)) => self.enter_zoxide_jump_folder(path),
+            Some(None) => self.status = format!("{verb}: not a directory — '{shown}'"),
+            None => self.status = format!("{verb}: could not check '{shown}'"),
+        }
+        true
+    }
+
+    /// Close the popup, then add `path` as a workspace folder or re-root
+    /// onto it, as the popup was opened to do.
+    fn enter_zoxide_jump_folder(&mut self, path: PathBuf) {
+        let add = self.zoxide_add_folder;
+        self.close_zoxide_jump();
+        if add {
+            self.add_workspace_folder(path);
+        } else {
+            self.change_workspace_root(path);
         }
     }
 
@@ -2153,9 +2469,11 @@ impl App {
     pub(super) fn open_add_folder_picker(&mut self) {
         self.zoxide_add_folder = true;
         self.open_zoxide_jump();
-        if self.zoxide_jump.is_some() {
-            self.status =
-                String::from("Add Folder to Workspace: pick a directory — Enter adds, Esc cancels");
+        if let Some(jump) = self.zoxide_jump.as_mut() {
+            jump.add_folder = true;
+            self.status = String::from(
+                "Add Folder to Workspace: type a path or pick a directory — Enter adds, Esc cancels",
+            );
         }
     }
 
@@ -2183,8 +2501,27 @@ impl App {
     }
 
     fn change_workspace_root_inner(&mut self, new_root: PathBuf, sync_terminals: bool) {
+        let leaving = agent_ledger_key(self.workspace_root());
+        if self
+            .pre_agent_jobs
+            .iter()
+            .any(|(owner, _, _)| *owner == leaving)
+        {
+            self.pending_ledgers
+                .insert(leaving, self.agent_ledger.clone());
+        }
+        self.pre_agent_buffers.clear();
+        self.pre_agent_dirs = None;
+        self.lane_change_counts.clear();
+        self.lane_count_job = None;
         // The review queue being left is saved under its own root first.
         self.persist_agent_ledger(true);
+        // A jump or Add Folder popup open over the workspace being left
+        // goes with it, and so do its folder listing and the Enter waiting
+        // on its check: they were asked for in the old workspace (a
+        // relative path read against its root), and must not fill the
+        // popup or add a folder in the new one (#949).
+        self.close_zoxide_jump();
         let display = new_root.display().to_string();
         // The remembered task belongs to the old workspace; Rerun Last Task
         // must rediscover, not rerun the old project's command here.
@@ -2274,6 +2611,7 @@ impl App {
             let _ = out.flush();
         }
         self.tree.set_root(new_root.clone());
+        self.arm_startup_project_check();
         self.tree_clipboard = None;
         self.compare_anchor = None;
         // The agent review queue belongs to the workspace that was left
@@ -2281,7 +2619,18 @@ impl App {
         // clears the ledger it is drawn from, so the two cannot come back
         // apart the moment an agent writes under the new root. The new
         // root's own saved queue comes back in its place.
-        self.agent_ledger = self.load_agent_ledger(&new_root);
+        let parked = self.pending_ledgers.remove(&agent_ledger_key(&new_root));
+        let retry = parked.is_some();
+        self.agent_ledger = parked.unwrap_or_else(|| self.load_agent_ledger(&new_root));
+        let generation = self.agent_ledger.generation();
+        self.agent_ledger_saved = (
+            if retry {
+                generation.wrapping_sub(1)
+            } else {
+                generation
+            },
+            std::time::Instant::now(),
+        );
         self.fs_watch.rebind(&new_root, &self.tree);
         // A re-root collapses the workspace to one folder: the secondary
         // watchers go with their roots (#147).
@@ -2584,10 +2933,26 @@ impl App {
 
     /// Re-point the tabs of a renamed or moved path in every editor group,
     /// not just the focused one: a tab in the other split kept the old path,
-    /// raised a disk conflict, and a save brought the old file back.
+    /// raised a disk conflict, and a save brought the old file back. When
+    /// running as the collab session owner (#1382), also re-keys shared docs
+    /// and broadcasts the rename so guests retarget their tabs instead of
+    /// dropping subsequent edits.
     pub(super) fn rename_open_path_everywhere(&mut self, old: &Path, new: &Path) {
         for group in self.editor_layout.all_groups_mut(&mut self.editor) {
             group.rename_open_path(old, new);
+        }
+        let root = self.tree.root.clone();
+        if let (Some(from), Some(to)) = (collab_file_key(&root, old), collab_file_key(&root, new))
+            && self
+                .collab
+                .session
+                .as_ref()
+                .is_some_and(|s| s.role == crate::collab::CollabRole::Owner)
+        {
+            if let Some(session) = self.collab.session.as_mut() {
+                session.rename_path(&from, &to);
+            }
+            self.rekey_collab_ui_state(&from, &to);
         }
     }
 
@@ -3271,4 +3636,132 @@ pub(super) fn moved_path(path: &Path, renames: &[crate::lsp::manager::FileRename
         .find_map(|r| path.strip_prefix(&r.old).ok().map(|rest| r.new.join(rest)))
         .map(|p| p.components().collect())
         .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// A path typed into the jump popup, with what it is read against (#949).
+pub(super) struct TypedPath {
+    pub(super) text: String,
+    /// The folder a relative path starts from: the Explorer's root.
+    pub(super) base: PathBuf,
+    /// What `~` stands for.
+    pub(super) home: Option<PathBuf>,
+    /// Whether zoxide is there to add its matches to a listing.
+    pub(super) zoxide: bool,
+}
+
+/// Lists the folder a typed path names, handing back the text it listed
+/// for with the folders (#949).
+pub(super) type PathLister = crate::jobs::Latest<TypedPath, (String, Vec<PathBuf>)>;
+
+/// What an Enter in the jump popup has checked before it acts (#949).
+pub(super) enum PathToCheck {
+    /// A path typed with no row to take: whether it names a folder.
+    Typed(TypedPath),
+    /// The highlighted row's folder.
+    Row(PathBuf),
+}
+
+/// An Enter in the jump popup waiting on its check (#949): the text the
+/// popup showed, and the row it took when one was highlighted.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct WaitingEnter {
+    pub(super) query: String,
+    pub(super) row: Option<PathBuf>,
+}
+
+impl WaitingEnter {
+    /// What the Enter took, for its status messages.
+    fn shown(&self) -> String {
+        match &self.row {
+            Some(row) => crate::widgets::zoxide_jump::display_path(row),
+            None => self.query.trim().to_string(),
+        }
+    }
+}
+
+/// Checks the folder an Enter in the jump popup takes, handing back the
+/// folder, or `None` when the typed path or row is not one (#949).
+pub(super) type PathChecker = crate::jobs::Latest<PathToCheck, Option<PathBuf>>;
+
+/// The jump popup's folder lister, for the newest query only (#949). No
+/// thread starts until a path is typed.
+pub(super) fn path_lister() -> PathLister {
+    crate::jobs::Latest::new("path-complete", |typed: TypedPath, unwanted| {
+        let paths = list_typed_path(
+            &typed.text,
+            &typed.base,
+            typed.home.as_deref(),
+            typed.zoxide,
+            unwanted,
+        );
+        (typed.text, paths)
+    })
+}
+
+/// The jump popup's check of the folder Enter takes, for the newest Enter
+/// only (#949).
+pub(super) fn path_checker() -> PathChecker {
+    crate::jobs::Latest::new("path-check", |asked: PathToCheck, _| match asked {
+        PathToCheck::Typed(typed) => crate::widgets::zoxide_jump::expand_path_query(
+            &typed.text,
+            &typed.base,
+            typed.home.as_deref(),
+        )
+        .and_then(checked_folder),
+        // A row can name a folder that has gone, or is a file now, since it
+        // was listed: it is checked as a typed path is (#949).
+        PathToCheck::Row(row) => checked_folder(row),
+    })
+}
+
+/// `path` in its canonical spelling when it is a folder (through a
+/// symlink too), or `None` (#949). A zoxide row is a bare line from its
+/// database, so it can name a directory in a spelling nothing else in croft
+/// uses (a symlinked `/var/…` for `/private/var/…`). Normalise it here,
+/// where the untrusted path enters, so both of Enter's actions agree: the
+/// folder store keys on `roots.primary().display()`, and two spellings of
+/// one directory would file and restore under different keys.
+/// `add_workspace_folder` canonicalises internally; the re-root path must
+/// not, since its callers rely on the root being exactly what they passed.
+fn checked_folder(path: PathBuf) -> Option<PathBuf> {
+    if !path.is_dir() {
+        return None;
+    }
+    Some(path.canonicalize().unwrap_or(path))
+}
+
+/// The directories a typed path completes to (#949), with zoxide's matches
+/// for the same text after them when zoxide is there, each folder once. It
+/// reads the filesystem and may run zoxide, so it runs on the popup's
+/// lister thread ([`path_lister`]).
+fn list_typed_path(
+    needle: &str,
+    base: &Path,
+    home: Option<&Path>,
+    zoxide: bool,
+    unwanted: &std::sync::atomic::AtomicBool,
+) -> Vec<PathBuf> {
+    let mut paths =
+        crate::widgets::zoxide_jump::complete_directory_paths(needle, base, home, unwanted);
+    if !zoxide || unwanted.load(std::sync::atomic::Ordering::Relaxed) {
+        return paths;
+    }
+    if let Some(zoxide_paths) = crate::zoxide::query(needle) {
+        let mut seen: std::collections::HashSet<PathBuf> = paths
+            .iter()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .collect();
+        for zp in zoxide_paths {
+            let key = zp.canonicalize().unwrap_or_else(|_| zp.clone());
+            if seen.insert(key) {
+                paths.push(zp);
+            }
+        }
+    }
+    paths
+}
+
+/// What the jump popup's Enter does, for its status messages (#949).
+fn zoxide_jump_verb(add_folder: bool) -> &'static str {
+    if add_folder { "Add Folder" } else { "Jump" }
 }
