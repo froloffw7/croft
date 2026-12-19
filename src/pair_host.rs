@@ -496,7 +496,7 @@ impl PairHost {
                         format!("{}{note_body}", crate::pair::FORGET_PREFIX),
                         Default::default(),
                     ))
-                        .is_ok(),
+                    .is_ok(),
                     "the local turn worker is gone"
                 );
                 Ok(())
