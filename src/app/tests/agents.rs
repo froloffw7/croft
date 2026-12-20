@@ -572,6 +572,30 @@ fn only_one_croft_self_appoints_the_navigator_owner_and_reroot_reannounces_refus
     );
 }
 
+/// A pair record that does not parse (here a duplicate key, as left by a
+/// hand edit) is reported with the parser's reason instead of silently
+/// reading as "no record".
+#[test]
+fn a_pair_record_that_does_not_parse_says_why() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.pair.record_path = tmp.path().join("x.pair.json");
+    app.pair.host_lock_path = tmp.path().join("x.pair-host.lock");
+    std::fs::write(
+        &app.pair.record_path,
+        br#"{"name":"n","enabled":true,"model":null,"context":null,"context":64000}"#,
+    )
+    .unwrap();
+    app.pair.last_check = None;
+    assert!(app.maybe_seat_navigator());
+    assert!(app.pair.host.is_none());
+    assert!(
+        app.status.contains("not valid") && app.status.contains("duplicate field"),
+        "{}",
+        app.status
+    );
+}
+
 #[test]
 fn new_navigator_conversation_uses_the_effective_local_address_and_respects_the_owner() {
     let tmp = tempfile::tempdir().unwrap();
