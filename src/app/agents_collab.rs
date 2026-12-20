@@ -1669,9 +1669,19 @@ impl App {
             self.pair.last_record_raw = raw.clone();
             self.pair.inline_recheck = true;
         }
-        let record: Option<crate::session::PairRecord> = raw
+        let parsed = raw
             .as_deref()
-            .and_then(|bytes| serde_json::from_slice(bytes).ok());
+            .map(serde_json::from_slice::<crate::session::PairRecord>);
+        // A record that does not parse (a hand edit with a duplicate key, a
+        // stray comma) says so and leaves the seat as it is, rather than
+        // unseating the navigator with no word on why.
+        if let Some(Err(e)) = &parsed {
+            if record_changed {
+                self.status = format!("Navigator record is not valid, kept as is: {e}");
+            }
+            return record_changed;
+        }
+        let record: Option<crate::session::PairRecord> = parsed.and_then(Result::ok);
         // The wire and reply cap travel with each turn. A different
         // context window changes the seat itself.
         if record_changed && let Some(r) = &record {
