@@ -175,6 +175,11 @@ pub fn search_workspace_streaming_filtered<F>(
     let walker = WalkBuilder::new(root)
         .git_ignore(true)
         .hidden(false)
+        // A symlink to a folder is searched like the folder it points to, as
+        // the Explorer opens it (and VS Code's `search.followSymlinks`).
+        // The walker reports a link back to an ancestor as an error, which
+        // the loop below skips.
+        .follow_links(true)
         .filter_entry(|entry| entry.depth() == 0 || !is_vcs_store(entry.file_name()))
         .build_parallel();
     let root = root.to_path_buf();

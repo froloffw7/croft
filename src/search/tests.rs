@@ -1552,6 +1552,22 @@ fn replace_in_file_preserves_permissions_hard_links_and_skips_non_utf8() {
     );
 }
 
+/// A symlink to a folder is searched like that folder, and a link back to
+/// its own ancestor does not loop.
+#[cfg(unix)]
+#[test]
+fn a_symlink_to_a_folder_is_searched() {
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir(tmp.path().join("real")).unwrap();
+    write(&tmp.path().join("real/a.txt"), "needle\n");
+    std::os::unix::fs::symlink("real", tmp.path().join("link")).unwrap();
+    std::os::unix::fs::symlink("..", tmp.path().join("real/up")).unwrap();
+    assert_eq!(
+        hit_paths(tmp.path(), "needle"),
+        ["link/a.txt", "real/a.txt"]
+    );
+}
+
 /// Security: a symlink planted at the replacement temp-file path is never
 /// written through.
 #[test]
