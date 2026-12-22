@@ -22,6 +22,10 @@ pub struct OpenTabState {
     /// its edits as `unsaved_text` instead, the text its save would write.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sheet_cells: Vec<crate::sheet::SheetCellEdit>,
+    /// Cell offsets include the worksheet origin (row zero is Excel row 2
+    /// since row 1 is the header). Old saves were relative to the value range.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workbook_coordinates: bool,
 }
 
 /// The slice of running-croft state worth carrying across a self-re-exec.
@@ -159,6 +163,21 @@ fn relocate_marks(
 /// backup) carry unsaved text, and a crash mid-write must not leave half.
 /// Creates `path`'s directory as needed.
 pub(crate) fn write_private_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_private(path, bytes, true, 0o600)
+}
+
+/// Publish a complete private file only if nothing else won the name.
+pub(crate) fn create_private_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_private(path, bytes, false, 0o600)
+}
+
+/// Publish a verified executable with owner-only access, without ever
+/// replacing an existing file or following a destination symlink.
+pub(crate) fn create_executable_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_private(path, bytes, false, 0o700)
+}
+
+fn publish_private(path: &Path, bytes: &[u8], replace: bool, mode: u32) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
@@ -176,11 +195,19 @@ pub(crate) fn write_private_atomically(path: &Path, bytes: &[u8]) -> Result<()> 
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        opts.mode(0o600);
+        opts.mode(mode);
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        if replace {
+            std::fs::rename(&tmp, path)
+        } else {
+            // A hard link to our sibling temporary cannot replace the
+            // destination. No cross-device link to the legacy file is needed.
+            std::fs::hard_link(&tmp, path)?;
+            let _ = std::fs::remove_file(&tmp);
+            Ok(())
+        }
     };
     write().map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -316,6 +343,7 @@ mod tests {
                     dirty: false,
                     unsaved_text: None,
                     sheet_cells: Vec::new(),
+                    workbook_coordinates: false,
                 },
                 OpenTabState {
                     path: Some(PathBuf::from("/work/repo/README.md")),
@@ -326,6 +354,7 @@ mod tests {
                     dirty: true,
                     unsaved_text: Some(String::from("edited\nbody")),
                     sheet_cells: Vec::new(),
+                    workbook_coordinates: false,
                 },
             ],
             active_tab: 1,

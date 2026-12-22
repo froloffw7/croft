@@ -123,10 +123,34 @@ pub(super) fn run_vitest(tx: &EpochTx, root: &Path, args: &[String]) -> Option<b
     let ok = run_streaming(tx, js_cmd(root, "vitest", &args), |_| Vec::new());
     let text = std::fs::read_to_string(&report).unwrap_or_default();
     let _ = std::fs::remove_file(&report);
-    for case in parse_jest_json(root, &text) {
-        tx.send(TestResponse::Case(case));
-    }
+    report_js(tx, root, &text);
     ok
+}
+
+/// A JSON report supplies the exact failure and frames for each test,
+/// including duplicate titles in different files or describe blocks.
+fn report_js(tx: &EpochTx, root: &Path, report: &str) {
+    for (case, message) in parse_jest_json(root, report) {
+        let detail = if case.status == TestStatus::Failed {
+            message
+                .as_deref()
+                .and_then(|text| crate::testing::failure_site::Failure::javascript(root, text))
+                .map(|failure| TestResponse::Failure(case.name.clone(), failure))
+        } else {
+            None
+        };
+        tx.send(TestResponse::Case(case));
+        if let Some(detail) = detail {
+            tx.send(detail);
+        }
+    }
+}
+
+pub(super) fn run_jest(tx: &EpochTx, root: &Path, cmd: Command) -> Option<bool> {
+    run_streaming(tx, cmd, |line| {
+        report_js(tx, root, line);
+        Vec::new()
+    })
 }
 
 /// vitest argv for one exact test: the file scopes the run and `-t` narrows
@@ -184,6 +208,64 @@ pub(super) fn suite_title_anchor(pattern: &str) -> Option<String> {
     full_name_regex(pattern).map(|joined| format!("^{joined}{JS_SUITE_JOIN}"))
 }
 
+/// `-t` regex for a run-at-cursor title: the title escaped, except that the
+/// placeholders vitest and jest fill in a `.each`/`.for` title (`%s`, `%i`,
+/// `%#`, `$name`, `$name.path`, ...) match whatever the runner put there,
+/// so `doubles %i` runs `doubles 1`, `doubles 2` and `doubles 3` (#1080).
+/// The title alone cannot say whether it came from `.each`, so a plain
+/// title holding such a token is read the same way: it still matches
+/// itself (`%%` matches `%` or `%%`), and at worst a sibling in the same
+/// file that differs only there. A name the Testing tree already lists
+/// never gets here: it runs by its exact full name.
+pub(super) fn title_filter_regex(title: &str) -> String {
+    const ANY: &str = ".*";
+    let chars: Vec<char> = title.chars().collect();
+    let ident_start = |c: char| c.is_ascii_alphabetic() || c == '_';
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(title.len());
+    let mut literal = String::new();
+    let flush = |literal: &mut String, out: &mut String, then: &str| {
+        out.push_str(&regex_escape(literal));
+        literal.clear();
+        out.push_str(then);
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        let next = chars.get(i + 1).copied();
+        match (chars[i], next) {
+            ('%', Some('%')) => {
+                flush(&mut literal, &mut out, "%%?");
+                i += 2;
+            }
+            ('%', Some(n)) if "psdifjoOc#$".contains(n) => {
+                flush(&mut literal, &mut out, ANY);
+                i += 2;
+            }
+            ('$', Some('#')) => {
+                flush(&mut literal, &mut out, ANY);
+                i += 2;
+            }
+            ('$', Some(n)) if ident_start(n) => {
+                flush(&mut literal, &mut out, ANY);
+                i += 1;
+                // `$name` and its key path, `$row.user.name`.
+                while i < chars.len()
+                    && (ident(chars[i])
+                        || (chars[i] == '.' && chars.get(i + 1).is_some_and(|&c| ident_start(c))))
+                {
+                    i += 1;
+                }
+            }
+            (c, _) => {
+                literal.push(c);
+                i += 1;
+            }
+        }
+    }
+    flush(&mut literal, &mut out, "");
+    out
+}
+
 /// vitest argv for a filter run: a suite click passes a node-ID prefix
 /// (`file` or `file::describe`), run-at-cursor a bare title. The file scopes
 /// the run when present; a describe chain (anchored, see
@@ -200,11 +282,11 @@ pub(super) fn vitest_filter_args(pattern: &str, suite: bool) -> Vec<String> {
             }
         } else if let Some(t) = title {
             args.push(String::from("-t"));
-            args.push(regex_escape(t));
+            args.push(title_filter_regex(t));
         }
     } else {
         args.push(String::from("-t"));
-        args.push(regex_escape(pattern));
+        args.push(title_filter_regex(pattern));
     }
     args.push(String::from("--reporter=tap-flat"));
     args
@@ -245,11 +327,11 @@ pub(super) fn jest_filter_args(pattern: &str, suite: bool) -> Vec<String> {
             }
         } else if let Some(t) = title {
             args.push(String::from("-t"));
-            args.push(regex_escape(t));
+            args.push(title_filter_regex(t));
         }
     } else {
         args.push(String::from("-t"));
-        args.push(regex_escape(pattern));
+        args.push(title_filter_regex(pattern));
     }
     args.push(String::from("--json"));
     args

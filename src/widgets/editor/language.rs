@@ -129,7 +129,7 @@ impl Editor {
     /// [`Editor::convert_indentation`] to rewrite existing lines.
     pub fn set_indent_style(&mut self, style: IndentStyle) {
         self.indent_override = Some(style);
-        self.hscroll_content_cols = None;
+        self.hscroll_content_cols = [None; 2];
     }
 
     /// The indentation unit as text for the active style: N spaces or one tab.
@@ -180,6 +180,10 @@ impl Editor {
     /// Re-runs tree-sitter highlighting under the new grammar; the app re-syncs
     /// the LSP separately off the changed language.
     pub fn set_language(&mut self, lang: Option<LangKind>) {
+        if self.lang != lang {
+            self.syntax_tree = None;
+            self.highlight_window = None;
+        }
         self.lang = lang;
         self.language_by_hand = false;
         self.recompute_highlights();

@@ -89,6 +89,7 @@ impl App {
         // expression, watch it, or copy the call stack (#1546).
         if in_tree
             && self.sidebar_view == SidebarView::RunDebug
+            && !rect_contains(self.run_debug.last_scrollbar, col, row)
             && let Some(idx) = self.run_debug.debug_row_at(row)
         {
             return Some(MenuTarget::DebugRow(idx));
@@ -198,10 +199,23 @@ impl App {
             MenuTarget::Problem { path, item } => {
                 self.context_menu = Some(ContextMenu::flat(
                     at,
-                    vec![(
-                        String::from("Fix with Navigator"),
-                        MenuAction::FixProblemWithNavigator { path, item },
-                    )],
+                    vec![
+                        (
+                            String::from("Copy"),
+                            MenuAction::CopyProblem {
+                                path: path.clone(),
+                                item: item.clone(),
+                            },
+                        ),
+                        (
+                            String::from("Copy Message"),
+                            MenuAction::CopyProblemMessage(item.message.clone()),
+                        ),
+                        (
+                            String::from("Fix with Navigator"),
+                            MenuAction::FixProblemWithNavigator { path, item },
+                        ),
+                    ],
                     self.tree.root.clone(),
                 ));
             }

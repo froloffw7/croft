@@ -3,17 +3,25 @@
 
 use super::*;
 
-/// How a buffer line differs from its committed (HEAD) version, for the git
-/// gutter. The colour carries the meaning, exactly like VS Code's gutter:
+/// How a buffer line differs from HEAD or the index, for the git gutter.
+/// The colour carries the meaning, exactly like VS Code's gutter:
 /// green added, blue modified, red where lines were deleted.
+/// The `staged` flag distinguishes index-vs-HEAD marks (dimmer colours)
+/// from working-tree-vs-index marks (vivid colours).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GitMark {
-    Added,
-    Modified,
+    Added {
+        staged: bool,
+    },
+    Modified {
+        staged: bool,
+    },
     /// One or more lines were removed just above this surviving line (or at
     /// end of file, on the last line). VS Code paints a triangle here; the
     /// gutter shows a red bar on the boundary line.
-    Deleted,
+    Deleted {
+        staged: bool,
+    },
 }
 
 /// What the inline blame says of the cursor's line (#1556).
@@ -73,7 +81,7 @@ pub(super) enum SignGlyph<'a> {
     /// The reader's bookmark.
     Bookmark,
     /// A test is defined on this line; a click runs the named test.
-    TestPlay(&'a str),
+    TestPlay(std::borrow::Cow<'a, str>),
 }
 
 /// The kind of breakpoint a [`SignGlyph::Breakpoint`] marks.
@@ -226,8 +234,15 @@ impl Editor {
     /// name — the app runs it. Same geometry as the fold chevron, one cell
     /// left (`inner.x`, the sign margin the breakpoint dot shares).
     pub fn test_glyph_at(&self, col: u16, row: u16) -> Option<String> {
-        match self.sign_glyph(self.sign_line_at(col, row)?) {
-            Some(SignGlyph::TestPlay(name)) => Some(name.to_owned()),
+        self.test_glyph_with_line_at(col, row).map(|(name, _)| name)
+    }
+
+    /// Like [`Self::test_glyph_at`], also returning the 0-based buffer line
+    /// index of the clicked test definition (#1071).
+    pub fn test_glyph_with_line_at(&self, col: u16, row: u16) -> Option<(String, usize)> {
+        let line = self.sign_line_at(col, row)?;
+        match self.sign_glyph(line) {
+            Some(SignGlyph::TestPlay(name)) => Some((name.into_owned(), line)),
             _ => None,
         }
     }
@@ -282,7 +297,7 @@ impl Editor {
         if self.is_bookmarked(line) {
             return Some(SignGlyph::Bookmark);
         }
-        crate::testing::locate::test_fn_on_line(self.path.as_deref(), &self.lines, line)
+        crate::testing::locate::test_on_line(self.path.as_deref(), &self.lines, line)
             .map(SignGlyph::TestPlay)
     }
 
@@ -529,7 +544,32 @@ impl Editor {
     /// whose mapping is unknown (a reload with no shadow) still never leaves
     /// a mark beyond the buffer.
     pub(super) fn sync_bookmarks_to_buffer(&mut self) {
+        self.sync_bookmarks_to_buffer_inner(None);
+    }
+
+    /// [`Self::sync_bookmarks_to_buffer`] with an optional hint that only
+    /// `single_row` was edited in place without changing `self.lines.len()`.
+    pub(super) fn sync_bookmarks_to_buffer_inner(&mut self, single_row: Option<usize>) {
         if self.bookmark_sync_paused {
+            return;
+        }
+        let len = self.lines.len();
+        if let Some(row) = single_row
+            && row < len
+            && self
+                .bookmark_shadow
+                .as_ref()
+                .is_some_and(|(p, s)| p.as_deref() == self.path.as_deref() && s.len() == len)
+        {
+            // An in-place single-line edit cannot shift, delete, or move any
+            // line to another row; just keep the shadow row in sync in O(line).
+            if self.has_line_marks(self.path.as_deref()) {
+                if let Some((_, shadow)) = self.bookmark_shadow.as_mut() {
+                    shadow[row].clone_from(&self.lines[row]);
+                }
+            } else {
+                self.bookmark_shadow = None;
+            }
             return;
         }
         let path = self.path.clone();
@@ -537,7 +577,6 @@ impl Editor {
             self.bookmark_shadow = None;
             return;
         }
-        let len = self.lines.len();
         let mut folds_moved = false;
         let mut shadow = match self.bookmark_shadow.take() {
             Some((shadow_path, old)) if shadow_path == path => {
@@ -570,7 +609,7 @@ impl Editor {
                 // edit that keeps the count (lines deleted on one side of a
                 // fold and as many inserted on the other) can still move a
                 // header, so remap whenever the text changed.
-                if !self.folded.is_empty() && old != self.lines {
+                if !self.folded.is_empty() {
                     let moved: std::collections::BTreeSet<usize> = self
                         .folded
                         .iter()
@@ -688,7 +727,22 @@ impl Editor {
     /// the per-line marks to recompute on the next render.
     pub fn set_git_head_lines(&mut self, path: PathBuf, head: Option<PackedLines>) {
         self.git_baseline_for = Some(path);
-        self.git_head_lines = head;
+        self.git_head_lines = head.map(std::sync::Arc::new);
+        self.staged_diff = None;
+        self.git_marks_seq = u64::MAX;
+        self.git_marks_job = None;
+    }
+
+    /// Install (or clear) the git-gutter index (staged) baseline for `path`.
+    /// The app calls this once per file with the index version's lines;
+    /// `None` means untracked / not in the index. Forces the per-line marks
+    /// to recompute on the next render.
+    pub fn set_git_index_lines(&mut self, path: PathBuf, index: Option<PackedLines>) {
+        self.git_index_for = Some(path);
+        self.git_index_fingerprint = None;
+        self.git_index_lines = index.map(std::sync::Arc::new);
+        self.staged_diff = None;
+        self.git_marks_job = None;
         self.git_marks_seq = u64::MAX;
     }
 
@@ -765,7 +819,7 @@ impl Editor {
         // edit while `blame` is only refetched per file / HEAD change).
         if matches!(
             self.git_mark_at(self.cursor_row),
-            Some(GitMark::Added | GitMark::Modified)
+            Some(GitMark::Added { staged: _ } | GitMark::Modified { staged: _ })
         ) {
             return Some(LineBlame::Uncommitted);
         }
@@ -797,51 +851,107 @@ impl Editor {
             .map(|(_, _, hash)| hash.as_str())
     }
 
-    /// Recompute the per-line git marks from the cached HEAD baseline if the
-    /// buffer has changed since they were last built. Cheap no-op when the
-    /// `edit_seq` is unchanged, so the render loop can call it every frame.
+    /// Poll any off-thread git-gutter diff job; returns `true` when fresh marks
+    /// landed and the gutter should repaint.
+    pub(super) fn poll_git_marks(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let Some(job) = self.git_marks_job.as_ref() else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok((seq, marks)) => {
+                self.git_marks_job = None;
+                if seq == self.edit_seq {
+                    self.git_marks = marks;
+                } else {
+                    self.git_marks_seq = u64::MAX;
+                }
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.git_marks_job = None;
+                self.git_marks_seq = u64::MAX;
+                true
+            }
+        }
+    }
+
+    /// Diff the buffer against the index (or HEAD until the index is loaded),
+    /// then project staged changes through that diff. Queue both passes
+    /// together so the two layers always describe the same snapshot.
     pub(super) fn refresh_git_marks(&mut self) {
-        use crate::diff::DiffRow;
+        self.refresh_git_marks_with(true);
+    }
+
+    pub(super) fn refresh_git_marks_with(&mut self, background: bool) {
         if self.git_marks_seq == self.edit_seq {
             return;
         }
         self.git_marks_seq = self.edit_seq;
+        self.git_marks_job = None;
+        // Hunk actions must never use marks from an earlier edit or baseline.
         self.git_marks.clear();
-        let Some(head) = self.git_head_lines.as_ref() else {
+        let Some(base) = self
+            .git_index_lines
+            .as_ref()
+            .or(self.git_head_lines.as_ref())
+        else {
             return;
         };
-        // `build_diff_rows` pairs consecutive delete+insert into `Replaced`, so
-        // a bare `Removed` run is a real deletion: attach a `Deleted` marker to
-        // the next surviving line (the gutter's deletion boundary, VS Code-style).
-        let head: Vec<&str> = head.iter().collect();
-        let rows = crate::diff::build_diff_rows(&head, &self.lines);
-        let mut pending_delete = false;
-        for row in &rows {
-            match *row {
-                DiffRow::Added { right } => {
-                    self.git_marks.insert(right, GitMark::Added);
-                    pending_delete = false;
-                }
-                DiffRow::Replaced { right, .. } => {
-                    self.git_marks.insert(right, GitMark::Modified);
-                    pending_delete = false;
-                }
-                DiffRow::Removed { .. } => pending_delete = true,
-                DiffRow::Equal { right, .. } => {
-                    if pending_delete {
-                        self.git_marks.insert(right, GitMark::Deleted);
-                        pending_delete = false;
-                    }
-                }
+        let (prefix, suffix) = GitBand::bounds(base, || self.lines.iter().map(String::as_str));
+        let removed = base.len() - prefix - suffix;
+        let added = self.lines.len() - prefix - suffix;
+        if self.staged_diff.is_none()
+            && let Some((head, index)) = self
+                .git_head_lines
+                .as_ref()
+                .zip(self.git_index_lines.as_ref())
+        {
+            self.staged_diff = Some(std::sync::Arc::new(StagedDiff {
+                head: head.clone(),
+                index: index.clone(),
+                changes: Default::default(),
+            }));
+        }
+        let staged = self.staged_diff.as_ref().filter(|s| !s.is_clean());
+        if staged.is_none() {
+            if removed == 0 && added == 0 {
+                return;
+            }
+            if removed == 1 && added == 1 {
+                self.git_marks
+                    .insert(prefix, GitMark::Modified { staged: false });
+                return;
             }
         }
-        // A deletion at end of file has no surviving line after it: mark the
-        // last line so a trailing removal still shows.
-        if pending_delete && !self.lines.is_empty() {
-            self.git_marks
-                .entry(self.lines.len() - 1)
-                .or_insert(GitMark::Deleted);
+        let buffer_len = self.lines.len();
+        if background && removed + added + staged.map_or(0, |s| s.cost()) > GIT_MARKS_BG_THRESHOLD {
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let task = GitMarksTask {
+                seq: self.edit_seq,
+                // Reuse the highlighter's packed text whenever it matches.
+                // An edit ahead of the highlighter needs one contiguous
+                // snapshot, never a String allocation per line or a copy
+                // of the index. The worker builds both slices.
+                baseline: base.clone(),
+                lines: self
+                    .highlight_base
+                    .shared_if_matching(&self.lines)
+                    .unwrap_or_else(|| std::sync::Arc::new(PackedLines::from(&self.lines[..]))),
+                staged: staged.cloned(),
+                cancel: std::sync::Arc::clone(&cancel),
+                tx,
+            };
+            if enqueue_git_marks_task(task) {
+                self.git_marks_job = Some(GitMarksJob { cancel, rx });
+                return;
+            }
         }
+        let work =
+            GitBand::from_bounds(base, self.lines.iter().map(String::as_str), prefix, suffix);
+        self.git_marks = compute_git_marks(&work, staged.map(|s| s.changes()), buffer_len);
     }
 
     /// The overview ruler's ticks for a track `track_rows` cells tall: one
@@ -867,46 +977,43 @@ impl Editor {
         track_rows: u16,
         wrap_width: Option<usize>,
     ) -> Vec<Option<OverviewMark>> {
+        let mut out = Vec::new();
+        self.fill_overview_ruler_rows_wrapped(track_rows, wrap_width, &mut out);
+        out
+    }
+
+    /// [`Self::overview_ruler_rows_wrapped`] writing into a caller-owned
+    /// scratch buffer so steady-state renders do not allocate per frame.
+    pub(super) fn fill_overview_ruler_rows_wrapped(
+        &mut self,
+        track_rows: u16,
+        wrap_width: Option<usize>,
+        out: &mut Vec<Option<OverviewMark>>,
+    ) {
         let rows = track_rows as usize;
-        let mut out = vec![None; rows];
+        out.clear();
+        out.resize(rows, None);
         if rows == 0 || self.lines.is_empty() {
-            return out;
+            return;
         }
         // Content position of each line's first row, plus the total. In wrap
         // mode the text rows come from a cache that only an edit or a width
         // change invalidates; comment-box rows (few) are added per call.
         let n = self.lines.len();
-        let (starts, boxes): (Vec<usize>, Vec<(usize, usize)>) = match wrap_width {
+        let (wrap_slot, boxes): (Option<usize>, Vec<(usize, usize)>) = match wrap_width {
             Some(w) => {
-                let fresh = matches!(
-                    &self.ruler_starts_cache,
-                    Some((seq, cw, _)) if *seq == self.edit_seq && *cw == w
-                );
-                if !fresh {
-                    let mut acc = 0;
-                    let text: Vec<usize> = (0..=n)
-                        .map(|l| {
-                            let at = acc;
-                            if l < n {
-                                acc += self.line_visual_rows(l, w);
-                            }
-                            at
-                        })
-                        .collect();
-                    self.ruler_starts_cache = Some((self.edit_seq, w, text));
-                }
-                let mut boxes: Vec<(usize, usize)> = (0..self.comment_boxes.len())
-                    .map(|i| (self.comment_boxes[i].line, self.comment_box_height(i, w)))
-                    .collect();
+                let slot = self.ensure_wrap_fenwick(w);
+                let mut boxes: Vec<(usize, usize)> = if self.comment_boxes.is_empty() {
+                    Vec::new()
+                } else {
+                    (0..self.comment_boxes.len())
+                        .map(|i| (self.comment_boxes[i].line, self.comment_box_height(i, w)))
+                        .collect()
+                };
                 boxes.sort_unstable();
-                let starts = self
-                    .ruler_starts_cache
-                    .as_ref()
-                    .map(|(_, _, t)| t.clone())
-                    .unwrap_or_default();
-                (starts, boxes)
+                (Some(slot), boxes)
             }
-            None => ((0..=n).collect(), Vec::new()),
+            None => (None, Vec::new()),
         };
         // Box rows hang under their line, so they push down every later line.
         let box_rows_before = |line: usize| -> usize {
@@ -916,46 +1023,57 @@ impl Editor {
                 .map(|(_, h)| h)
                 .sum()
         };
-        let total = (starts[n] + box_rows_before(n)).max(1);
+        let wf_borrow = self.wrap_fenwick.borrow();
+        let start_of = |line: usize| -> usize {
+            match wrap_slot {
+                Some(slot) => wf_borrow[slot]
+                    .as_ref()
+                    .map_or(line, |wf| wf.prefix_sum(line)),
+                None => line,
+            }
+        };
+        let total = (start_of(n) + box_rows_before(n)).max(1);
+        drop(wf_borrow);
         let last = n - 1;
         // Only lines the search panel would actually highlight count, so the
         // ruler and the yellow runs in the text can never disagree: both ask
-        // `split_for_highlight` the same question with the same options.
-        let search_hits: Vec<usize> = match self.search_highlight.clone().filter(|n| !n.is_empty())
-        {
+        // the same compiled matcher with the same options.
+        let has_search = match self.search_highlight.as_deref().filter(|s| !s.is_empty()) {
             Some(needle) => {
                 let opts = self.search_highlight_opts;
                 let fresh = matches!(
                     &self.ruler_search_cache,
-                    Some((seq, cn, co, _)) if *seq == self.edit_seq && *cn == needle && *co == opts
+                    Some((seq, cn, co, _)) if *seq == self.edit_seq && cn == needle && *co == opts
                 );
                 if !fresh {
-                    let hits = self
-                        .lines
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, line)| {
-                            crate::search::split_for_highlight(line, &needle, opts)
+                    let hits =
+                        crate::find::with_cached_find(needle, opts, |compiled| match compiled {
+                            Some(compiled) => self
+                                .lines
                                 .iter()
-                                // A zero-width match (`^`, `\b`, `q*`) paints no
-                                // cell in the text, so it gets no tick either.
-                                .any(|(text, is_match)| *is_match && !text.is_empty())
-                        })
-                        .map(|(i, _)| i)
-                        .collect();
-                    self.ruler_search_cache = Some((self.edit_seq, needle, opts, hits));
+                                .enumerate()
+                                .filter(|(_, line)| compiled.count_in_line(line, None) > 0)
+                                .map(|(i, _)| i)
+                                .collect(),
+                            None => Vec::new(),
+                        });
+                    self.ruler_search_cache = Some((self.edit_seq, needle.to_string(), opts, hits));
                 }
-                self.ruler_search_cache
-                    .as_ref()
-                    .map(|(_, _, _, h)| h.clone())
-                    .unwrap_or_default()
+                true
             }
-            None => Vec::new(),
+            None => false,
         };
         self.refresh_git_marks();
+        let wf_borrow = self.wrap_fenwick.borrow();
         let mut put = |line: usize, mark: OverviewMark| {
             let line = line.min(last);
-            let row = ((starts[line] + box_rows_before(line)) * rows / total).min(rows - 1);
+            let start = match wrap_slot {
+                Some(slot) => wf_borrow[slot]
+                    .as_ref()
+                    .map_or(line, |wf| wf.prefix_sum(line)),
+                None => line,
+            };
+            let row = ((start + box_rows_before(line)) * rows / total).min(rows - 1);
             out[row] = Some(out[row].map_or(mark, |cur: OverviewMark| cur.max(mark)));
         };
 
@@ -963,9 +1081,9 @@ impl Editor {
             put(
                 line,
                 match mark {
-                    GitMark::Added => OverviewMark::GitAdded,
-                    GitMark::Modified => OverviewMark::GitModified,
-                    GitMark::Deleted => OverviewMark::GitDeleted,
+                    GitMark::Added { .. } => OverviewMark::GitAdded,
+                    GitMark::Modified { .. } => OverviewMark::GitModified,
+                    GitMark::Deleted { .. } => OverviewMark::GitDeleted,
                 },
             );
         }
@@ -973,14 +1091,16 @@ impl Editor {
         // Only lines the search panel would actually highlight count, so the
         // ruler and the yellow runs in the text can never disagree: both ask
         // `split_for_highlight` the same question with the same options.
-        for &i in &search_hits {
-            put(i, OverviewMark::SearchMatch);
+        if has_search && let Some((_, _, _, search_hits)) = self.ruler_search_cache.as_ref() {
+            for &i in search_hits {
+                put(i, OverviewMark::SearchMatch);
+            }
         }
 
         // Diagnostics outrank everything, so they are applied last — `put`
         // keeps the max, but ordering the loops this way keeps the intent
         // readable rather than relying on the comparison alone.
-        for (i, spans) in self.diagnostic_spans.iter().enumerate() {
+        for (&i, spans) in &self.diagnostic_spans {
             for (_, _, severity) in spans {
                 let mark = match severity {
                     crate::lsp::manager::DiagnosticSeverity::Error => OverviewMark::Error,
@@ -992,7 +1112,6 @@ impl Editor {
                 put(i, mark);
             }
         }
-        out
     }
 
     /// Go to Next / Previous Change in an editor tab (#1352): the first
@@ -1034,6 +1153,17 @@ impl Editor {
     /// last computed marks (call after a render, or after `refresh_git_marks`).
     pub fn git_mark_at(&self, line: usize) -> Option<GitMark> {
         self.git_marks.get(&line).copied()
+    }
+
+    /// Commands must consume a finished result before deciding whether a
+    /// change exists. A pending diff is distinct from a clean file.
+    pub fn prepare_git_change(&mut self) -> Result<(), &'static str> {
+        self.refresh_git_marks();
+        self.poll_git_marks();
+        if self.git_marks_job.is_some() || self.git_marks_seq != self.edit_seq {
+            return Err("Computing Git changes. Try again in a moment.");
+        }
+        Ok(())
     }
 
     /// `git_mark_at` after bringing the marks up to date with the buffer,
@@ -1132,8 +1262,8 @@ pub(super) fn shift_bookmark_lines(
 
 /// Where each 1-based line of `old` lands in `new` after an edit, for any
 /// line-keyed marks (bookmarks, breakpoints): through [`shift_bookmark_lines`]'s
-/// diff when the line count changed, through [`follow_moved_bookmark_lines`]'s
-/// move tracking when it did not. None for a line deleted outright.
+/// diff when the line count changed, and by tracking uniquely moved lines across
+/// the changed span when it did not. None for a line deleted outright.
 pub(super) fn line_mapper<'a>(
     old: &'a [String],
     new: &'a [String],
@@ -1141,11 +1271,33 @@ pub(super) fn line_mapper<'a>(
     if old.len() != new.len() {
         shift_line_mapper(old, new)
     } else {
+        let Some(first) = old.iter().zip(new).position(|(a, b)| a != b) else {
+            return Box::new(Some);
+        };
+        let last = old.len()
+            - 1
+            - old
+                .iter()
+                .rev()
+                .zip(new.iter().rev())
+                .position(|(a, b)| a != b)
+                .unwrap_or(0);
+        if first == last {
+            // Only one row changed in place: its old text cannot appear
+            // elsewhere inside `first..=last`, so every mark stays put.
+            return Box::new(Some);
+        }
         Box::new(move |line| {
-            let one = std::collections::BTreeSet::from([line]);
-            follow_moved_bookmark_lines(&one, old, new)
-                .into_iter()
-                .next()
+            let row = line.checked_sub(1)?;
+            if !(first..=last).contains(&row) || old.get(row) == new.get(row) {
+                return Some(line);
+            }
+            let text = &old[row];
+            let mut hits = (first..=last).filter(|&j| &new[j] == text);
+            match (hits.next(), hits.next()) {
+                (Some(j), None) => Some(j + 1),
+                _ => Some(line),
+            }
         })
     }
 }
@@ -1239,43 +1391,6 @@ pub(super) fn shift_line_mapper<'a>(
     })
 }
 
-/// Marks after an edit that kept the line count: a marked line whose text
-/// now sits, once, elsewhere in the changed span moved there (Move Line
-/// Up/Down, a swap, undoing either); any other mark keeps its row, as a
-/// line edited in place does.
-pub(super) fn follow_moved_bookmark_lines(
-    marks: &std::collections::BTreeSet<usize>,
-    old: &[String],
-    new: &[String],
-) -> std::collections::BTreeSet<usize> {
-    let Some(first) = old.iter().zip(new).position(|(a, b)| a != b) else {
-        return marks.clone();
-    };
-    let last = old.len()
-        - 1
-        - old
-            .iter()
-            .rev()
-            .zip(new.iter().rev())
-            .position(|(a, b)| a != b)
-            .unwrap_or(0);
-    marks
-        .iter()
-        .map(|&line| {
-            let row = line - 1;
-            if !(first..=last).contains(&row) || old.get(row) == new.get(row) {
-                return line;
-            }
-            let text = &old[row];
-            let mut hits = (first..=last).filter(|&j| &new[j] == text);
-            match (hits.next(), hits.next()) {
-                (Some(j), None) => j + 1,
-                _ => line,
-            }
-        })
-        .collect()
-}
-
 /// Paint the overview ruler's ticks over an already-rendered scrollbar track.
 ///
 /// The tick is a foreground glyph, not a background fill, so the thumb still
@@ -1300,4 +1415,290 @@ pub(super) fn paint_overview_ruler(
         cell.set_symbol("\u{2501}"); // ━ heavy horizontal: a tick across the track
         cell.set_fg(mark.color(theme));
     }
+}
+
+/// Total changed-band line count across both passes above which
+/// [`Editor::refresh_git_marks`] offloads Myers diffing to a background worker
+/// so large pastes or reverts never stall the UI frame.
+pub(super) const GIT_MARKS_BG_THRESHOLD: usize = 512;
+
+/// Handle for an in-flight background git-gutter diff computation. Dropping
+/// the job cancels stale work before the worker starts it.
+pub(super) struct GitMarksJob {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: std::sync::mpsc::Receiver<(u64, std::collections::HashMap<usize, GitMark>)>,
+}
+
+impl Drop for GitMarksJob {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn git_commands_distinguish_pending_marks_from_an_empty_diff() {
+    let mut e = Editor::new();
+    e.git_marks_seq = e.edit_seq;
+    let (tx, rx) = std::sync::mpsc::channel();
+    e.git_marks_job = Some(GitMarksJob {
+        cancel: Default::default(),
+        rx,
+    });
+    assert!(e.prepare_git_change().is_err());
+    let mark = GitMark::Modified { staged: false };
+    tx.send((e.edit_seq, [(0, mark)].into_iter().collect()))
+        .unwrap();
+    e.prepare_git_change().unwrap();
+    assert_eq!(e.current_git_mark_at(0), Some(mark));
+    assert_eq!(e.git_change_from(0, true), Some(0));
+}
+
+/// A staged change is anchored to an index row. A deletion after the
+/// last index row is special: it always falls on the final buffer line.
+#[derive(Default)]
+struct StagedChanges {
+    marks: Vec<(usize, GitMark)>,
+    deleted_tail: bool,
+}
+
+/// HEAD and the index outlive individual keystrokes. Compute their diff
+/// once and project its changed rows through each successive working diff.
+pub(super) struct StagedDiff {
+    head: std::sync::Arc<PackedLines>,
+    index: std::sync::Arc<PackedLines>,
+    changes: std::sync::OnceLock<StagedChanges>,
+}
+
+impl StagedDiff {
+    fn cost(&self) -> usize {
+        self.changes.get().map_or_else(
+            || self.head.len() + self.index.len(),
+            |changes| changes.marks.len() + usize::from(changes.deleted_tail),
+        )
+    }
+
+    fn is_clean(&self) -> bool {
+        self.cost() == 0
+    }
+
+    fn changes(&self) -> &StagedChanges {
+        use crate::diff::DiffRow;
+        self.changes.get_or_init(|| {
+            let band = GitBand::between(&self.head, || self.index.iter());
+            let mut changes = StagedChanges::default();
+            let mut removed = false;
+            for row in crate::diff::build_diff_rows(&band.before, &band.after) {
+                let (right, mark) = match row {
+                    DiffRow::Removed { .. } => {
+                        removed = true;
+                        continue;
+                    }
+                    DiffRow::Added { right } => (right, GitMark::Added { staged: true }),
+                    DiffRow::Replaced { right, .. } => (right, GitMark::Modified { staged: true }),
+                    DiffRow::Equal { right, .. } if removed => {
+                        (right, GitMark::Deleted { staged: true })
+                    }
+                    DiffRow::Equal { .. } => continue,
+                };
+                removed = false;
+                changes.marks.push((band.prefix + right, mark));
+            }
+            if removed {
+                let row = band.prefix + band.after.len();
+                if row < self.index.len() {
+                    changes.marks.push((row, GitMark::Deleted { staged: true }));
+                } else {
+                    changes.deleted_tail = true;
+                }
+            }
+            changes
+        })
+    }
+}
+
+struct GitMarksTask {
+    seq: u64,
+    baseline: std::sync::Arc<PackedLines>,
+    lines: std::sync::Arc<PackedLines>,
+    staged: Option<std::sync::Arc<StagedDiff>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: std::sync::mpsc::Sender<(u64, std::collections::HashMap<usize, GitMark>)>,
+}
+
+/// Enqueue a large git-gutter diff on the persistent background worker. Returns
+/// `false` if the worker thread could not be spawned (caller falls back inline).
+fn enqueue_git_marks_task(task: GitMarksTask) -> bool {
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    #[derive(Default)]
+    struct Worker {
+        pending: Mutex<std::collections::VecDeque<GitMarksTask>>,
+        ready: Condvar,
+    }
+    static WORKER: OnceLock<Option<Arc<Worker>>> = OnceLock::new();
+    let Some(worker) = WORKER.get_or_init(|| {
+        let worker = Arc::new(Worker::default());
+        let run = Arc::clone(&worker);
+        std::thread::Builder::new()
+            .name("croft-git-gutter".into())
+            .spawn(move || {
+                loop {
+                    let item = {
+                        let mut pending = run.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        while pending.is_empty() {
+                            pending = run.ready.wait(pending).unwrap_or_else(|e| e.into_inner());
+                        }
+                        pending.pop_front().unwrap()
+                    };
+                    if item.cancel.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let staged = item.staged.as_ref().map(|s| s.changes());
+                    if item.cancel.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let work = GitBand::between(&item.baseline, || item.lines.iter());
+                    let marks = compute_git_marks(&work, staged, item.lines.len());
+                    if !item.cancel.load(Ordering::Relaxed)
+                        && item.tx.send((item.seq, marks)).is_ok()
+                    {
+                        crate::idle_wait::notify();
+                    }
+                }
+            })
+            .ok()
+            .map(|_| worker)
+    }) else {
+        return false;
+    };
+    let mut pending = worker.pending.lock().unwrap_or_else(|e| e.into_inner());
+    pending.retain(|old| !old.cancel.load(Ordering::Relaxed));
+    pending.push_back(task);
+    worker.ready.notify_one();
+    true
+}
+
+/// The changed band borrows both inputs after trimming their shared ends.
+struct GitBand<T> {
+    prefix: usize,
+    before: Vec<T>,
+    after: Vec<T>,
+}
+
+impl<'a> GitBand<&'a str> {
+    fn between<I>(base: &'a PackedLines, lines: impl Fn() -> I) -> Self
+    where
+        I: DoubleEndedIterator<Item = &'a str> + ExactSizeIterator,
+    {
+        let (prefix, suffix) = Self::bounds(base, &lines);
+        Self::from_bounds(base, lines(), prefix, suffix)
+    }
+
+    fn bounds<I>(base: &'a PackedLines, lines: impl Fn() -> I) -> (usize, usize)
+    where
+        I: DoubleEndedIterator<Item = &'a str> + ExactSizeIterator,
+    {
+        let len = lines().len();
+        let prefix = base.iter().zip(lines()).take_while(|(a, b)| a == b).count();
+        let suffix = base
+            .iter()
+            .rev()
+            .zip(lines().rev())
+            .take(base.len().min(len) - prefix)
+            .take_while(|(a, b)| a == b)
+            .count();
+        (prefix, suffix)
+    }
+
+    fn from_bounds(
+        base: &'a PackedLines,
+        lines: impl ExactSizeIterator<Item = &'a str>,
+        prefix: usize,
+        suffix: usize,
+    ) -> Self {
+        let len = lines.len();
+        Self {
+            prefix,
+            before: base.lines_in(prefix..base.len() - suffix).collect(),
+            after: lines.skip(prefix).take(len - prefix - suffix).collect(),
+        }
+    }
+}
+
+/// The unstaged pass builds a map for the changed part of the index. Outside
+/// that band the prefix is unchanged and the suffix shifts by a constant.
+fn compute_git_marks<T: AsRef<str>>(
+    work: &GitBand<T>,
+    staged: Option<&StagedChanges>,
+    buffer_len: usize,
+) -> std::collections::HashMap<usize, GitMark> {
+    use crate::diff::DiffRow;
+    let mut marks = std::collections::HashMap::new();
+    let mut mapped = staged.map(|_| vec![None; work.before.len()]);
+    let mut pending_delete = false;
+    let end = work.prefix + work.after.len();
+    for row in crate::diff::build_diff_rows(&work.before, &work.after) {
+        if let Some(lines) = mapped.as_mut()
+            && let DiffRow::Equal { left, right } | DiffRow::Replaced { left, right } = row
+        {
+            lines[left] = Some(work.prefix + right);
+        }
+        match row {
+            DiffRow::Removed { .. } => {
+                pending_delete = true;
+                continue;
+            }
+            DiffRow::Added { right } => {
+                marks.insert(work.prefix + right, GitMark::Added { staged: false });
+            }
+            DiffRow::Replaced { right, .. } => {
+                marks.insert(work.prefix + right, GitMark::Modified { staged: false });
+            }
+            DiffRow::Equal { right, .. } => {
+                if pending_delete {
+                    marks.insert(work.prefix + right, GitMark::Deleted { staged: false });
+                }
+            }
+        }
+        pending_delete = false;
+    }
+    if pending_delete && buffer_len > 0 {
+        marks
+            .entry(end.min(buffer_len - 1))
+            .or_insert(GitMark::Deleted { staged: false });
+    }
+
+    let (Some(staged), Some(mut mapped)) = (staged, mapped) else {
+        return marks;
+    };
+    // A removed index line belongs to the next surviving line or the last
+    // buffer line at EOF, just like a deletion in the working tree.
+    let mut next = buffer_len.checked_sub(1).map(|last| end.min(last));
+    for slot in mapped.iter_mut().rev() {
+        if slot.is_some() {
+            next = *slot;
+        } else {
+            *slot = next;
+        }
+    }
+    for &(index_line, mark) in &staged.marks {
+        let line = if index_line < work.prefix {
+            Some(index_line)
+        } else if let Some(&dest) = mapped.get(index_line - work.prefix) {
+            dest
+        } else {
+            Some(end + (index_line - work.prefix - mapped.len()))
+        };
+        // An unstaged edit takes precedence over a staged edit on that line.
+        if let Some(line) = line {
+            marks.entry(line).or_insert(mark);
+        }
+    }
+    if staged.deleted_tail && buffer_len > 0 {
+        marks
+            .entry(buffer_len - 1)
+            .or_insert(GitMark::Deleted { staged: true });
+    }
+    marks
 }

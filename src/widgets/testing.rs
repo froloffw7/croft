@@ -145,6 +145,8 @@ pub struct TestingPanel {
     rows: Vec<RenderRow>,
     first_row_y: u16,
     viewport_rows: u16,
+    /// Details for failed cases only, retained across unrelated scoped runs.
+    failures: std::collections::HashMap<String, crate::testing::failure_site::Failure>,
 }
 
 impl TestingPanel {
@@ -182,6 +184,7 @@ impl TestingPanel {
             rows: Vec::new(),
             first_row_y: 0,
             viewport_rows: 0,
+            failures: std::collections::HashMap::new(),
         }
     }
 
@@ -203,6 +206,7 @@ impl TestingPanel {
         self.progress = None;
         self.no_runner = false;
         self.scroll = 0;
+        self.failures.clear();
     }
 
     /// Forget everything (workspace re-root): the new project's tests are
@@ -231,6 +235,26 @@ impl TestingPanel {
         self.finished = None;
         // The watched names described the old project.
         self.watch.clear();
+        self.failures.clear();
+    }
+
+    pub fn set_failure(&mut self, name: String, failure: crate::testing::failure_site::Failure) {
+        self.failures.insert(name, failure);
+    }
+
+    pub fn failure(&self, name: &str) -> Option<&crate::testing::failure_site::Failure> {
+        let i = self
+            .cases
+            .binary_search_by(|c| c.name.as_str().cmp(name))
+            .ok()?;
+        if self.cases[i].status != TestStatus::Failed {
+            return None;
+        }
+        self.failures.get(name)
+    }
+
+    pub fn failure_reason(&self, name: &str) -> Option<&str> {
+        self.failure(name).map(|f| f.reason.as_str())
     }
 
     /// Update the live compile-progress line shown while busy.
@@ -298,7 +322,7 @@ impl TestingPanel {
         self.scoped = true;
         self.scope_filter = Some(pattern.to_string());
         for c in &mut self.cases {
-            if c.name.contains(pattern) {
+            if case_matches_filter(&c.name, pattern) {
                 self.prerun.push((c.name.clone(), Some(c.status)));
                 c.status = TestStatus::Running;
             }
@@ -321,7 +345,7 @@ impl TestingPanel {
                 None => self
                     .scope_filter
                     .as_deref()
-                    .is_some_and(|f| case.name.contains(f)),
+                    .is_some_and(|f| case_matches_filter(&case.name, f)),
             };
             if !keep {
                 return;
@@ -362,14 +386,23 @@ impl TestingPanel {
                 // mark, which `start_single` paints through this same call.
                 // Blocking it froze a fixed test on its old red row, hid the
                 // fact that a run had started, and then discarded the pass.
-                let downgrade = self.activity == Activity::Running
-                    && self.cases[i].status == TestStatus::Failed
+                let already_failed_in_run = self.activity == Activity::Running
+                    && self.cases[i].status == TestStatus::Failed;
+                let downgrade = already_failed_in_run
                     && !matches!(case.status, TestStatus::Failed | TestStatus::Running);
                 if !downgrade {
+                    if case.status != TestStatus::Running && !already_failed_in_run {
+                        self.failures.remove(&case.name);
+                    }
                     self.cases[i].status = case.status;
                 }
             }
-            Err(i) => self.cases.insert(i, case),
+            Err(i) => {
+                if case.status != TestStatus::Running {
+                    self.failures.remove(&case.name);
+                }
+                self.cases.insert(i, case);
+            }
         }
     }
 
@@ -383,6 +416,7 @@ impl TestingPanel {
     /// Running dot forever.
     pub fn on_finished(&mut self, ok: Option<bool>) {
         let discovery = self.activity == Activity::Discovering;
+        let single_run = self.scoped && self.scope_filter.is_none() && self.prerun.len() == 1;
         self.scoped = false;
         self.scope_filter = None;
         self.activity = Activity::Idle;
@@ -400,6 +434,13 @@ impl TestingPanel {
                 continue; // it reported: keep the fresh result
             }
             match old {
+                // Clean exit from a single-test run with no result for the
+                // requested case means the filter matched nothing: clear its
+                // stale prior status to NotRun instead of leaving a fixed or
+                // renamed test stuck red/green (#1383).
+                Some(_) if ok == Some(true) && single_run => {
+                    self.cases[i].status = TestStatus::NotRun;
+                }
                 Some(status) => self.cases[i].status = status,
                 None => {
                     self.cases.remove(i);
@@ -776,6 +817,10 @@ impl TestingPanel {
         let inner_x = self.last_area.x + 1;
         let shown = (y - self.first_row_y) as usize;
         let row = self.rows.get(self.scroll + shown)?;
+        // A worker result can replace the model before a hover refresh
+        // redraws these rows.
+        let (RenderRow::Header(i) | RenderRow::Case(i)) = row;
+        self.cases.get(*i)?;
         if x == self.cover_col() {
             return match row {
                 RenderRow::Case(idx) => Some(RowHit::CoverCase(self.cases[*idx].name.clone())),
@@ -825,20 +870,109 @@ impl TestingPanel {
         it.next().is_none().then(|| first.name.clone())
     }
 
-    /// Build the flat render-row list: a header per suite followed by its cases,
-    /// in the cases' sorted order.
+    /// Resolve a pytest test function `leaf` inside `rel_file` (with enclosing
+    /// `classes`, outermost first) against discovered cases (#1071). Matches
+    /// strictly by file identity (`case_file == rel_file`, or verified same
+    /// physical file when `file_identity` is supplied) so a newly added file
+    /// with a suffix-matching name never runs a different discovered file.
+    /// Returns `(node_id, exact)`: `exact` is true for a single unparametrized
+    /// case, false when parametrized cases matched (stripping `[...]` so pytest
+    /// runs every parameter set of that function and nothing else). Returns
+    /// `None` when no discovered case matches so the caller constructs the node
+    /// ID directly from `rel_file` + `classes` + `leaf`.
+    pub fn pytest_node_for_file_test(
+        &self,
+        rel_file: &str,
+        classes: &[String],
+        leaf: &str,
+        file_identity: Option<(&std::path::Path, &std::path::Path)>,
+    ) -> Option<(String, bool)> {
+        let active_canon = file_identity.and_then(|(_, active)| active.canonicalize().ok());
+        let test_root = file_identity.map(|(root, _)| root);
+        let matched: Vec<(&str, &str)> = self
+            .cases
+            .iter()
+            .filter_map(|c| {
+                let (file_prefix, _) = c.name.split_once(".py::")?;
+                let case_file = format!("{file_prefix}.py");
+                let file_ok = case_file == rel_file
+                    || match (test_root, active_canon.as_ref()) {
+                        (Some(root), Some(canon)) => {
+                            root.join(&case_file).canonicalize().ok().as_ref() == Some(canon)
+                        }
+                        _ => false,
+                    };
+                if !file_ok {
+                    return None;
+                }
+                let (suite, case_leaf) = c.suite_and_leaf();
+                let leaf_ok = case_leaf == leaf
+                    || case_leaf
+                        .strip_prefix(leaf)
+                        .is_some_and(|tail| tail.starts_with('['));
+                if !leaf_ok {
+                    return None;
+                }
+                let case_classes: Vec<&str> = suite
+                    .and_then(|s| s.split_once(".py::").map(|(_, cls)| cls))
+                    .map(|cls| cls.split("::").collect())
+                    .unwrap_or_default();
+                let classes_ok = case_classes.len() == classes.len()
+                    && case_classes
+                        .iter()
+                        .zip(classes.iter())
+                        .all(|(a, b)| *a == b.as_str());
+                classes_ok.then_some((c.name.as_str(), case_leaf))
+            })
+            .collect();
+        let &(first_name, first_leaf) = matched.first()?;
+        if matched.len() == 1 && first_leaf == leaf {
+            return Some((first_name.to_string(), true));
+        }
+        // Parametrized (or multiple cases sharing this node): strip `[...]`
+        // off the leaf to obtain the positional pytest node ID.
+        let (suite, _) = crate::testing::model::split_suite_and_leaf(first_name);
+        let node_id = match suite {
+            Some(s) => format!("{s}::{leaf}"),
+            None => first_name
+                .split('[')
+                .next()
+                .unwrap_or(first_name)
+                .to_string(),
+        };
+        Some((node_id, false))
+    }
+
+    /// Build the flat render-row list: one header per suite (in sorted
+    /// order) followed by all of that suite's cases (#982). Grouping by suite
+    /// rather than consecutive runs keeps a nested module (`tests::nested`)
+    /// from splitting its parent suite (`tests`) into duplicate headers.
     fn build_rows(&mut self) {
         self.rows.clear();
-        let mut last_suite: Option<String> = None;
+        let mut suites = std::collections::BTreeMap::<_, Vec<usize>>::new();
         for (i, case) in self.cases.iter().enumerate() {
-            let (suite, _) = case.suite_and_leaf();
-            let suite = suite.unwrap_or("(root)");
-            if last_suite.as_deref() != Some(suite) {
-                self.rows.push(RenderRow::Header(i));
-                last_suite = Some(suite.to_string());
-            }
-            self.rows.push(RenderRow::Case(i));
+            suites.entry(case.suite_and_leaf().0).or_default().push(i);
         }
+        for indices in suites.into_values() {
+            self.rows.push(RenderRow::Header(indices[0]));
+            self.rows.extend(indices.into_iter().map(RenderRow::Case));
+        }
+    }
+}
+
+/// Whether a discovered case name matches a filtered run's `pattern`. A
+/// positional pytest node ID (`file.py::test_split`, `file.py::Cls::test_a`)
+/// matches only that exact case, its parametrize variants (`[…]`), or its
+/// nested members (`::`), never a sibling sharing a prefix (`test_split_rounding`,
+/// #1071). Suite prefixes (`file.py::`) and other runners keep substring matching.
+fn case_matches_filter(case_name: &str, pattern: &str) -> bool {
+    if pattern.contains(".py::") && !pattern.ends_with("::") {
+        case_name == pattern
+            || case_name
+                .strip_prefix(pattern)
+                .is_some_and(|rest| rest.starts_with('[') || rest.starts_with("::"))
+    } else {
+        case_name.contains(pattern)
     }
 }
 
@@ -1156,13 +1290,29 @@ impl TestingPanel {
                         glyph.to_string(),
                         Style::default().fg(color),
                     );
+                    let name_budget = row_avail(inner.x + 4);
                     buf.set_stringn(
                         inner.x + 4,
                         y,
                         leaf,
-                        row_avail(inner.x + 4),
+                        name_budget,
                         Style::default().fg(cx.theme.ui(COLOR_CASE)),
                     );
+                    if case.status == TestStatus::Failed
+                        && let Some(reason) = self.failure_reason(&case.name)
+                    {
+                        let leaf_w = unicode_width::UnicodeWidthStr::width(leaf);
+                        if leaf_w + 4 < name_budget {
+                            let suffix = format!(" — {reason}");
+                            buf.set_stringn(
+                                inner.x + 4 + leaf_w as u16,
+                                y,
+                                &suffix,
+                                name_budget - leaf_w,
+                                Style::default().fg(cx.theme.git_deleted()),
+                            );
+                        }
+                    }
                     buf.set_string(cover_col, y, GLYPH_COVERAGE.to_string(), dim);
                     let scope = crate::testing::watch::WatchScope::Test(case.name.clone());
                     let (glyph, style) = eye(self.watch.is_watching(&scope));
@@ -1857,5 +2007,139 @@ mod tests {
             !kept.iter().any(|l| l.contains("No test runner detected")),
             "{kept:?}"
         );
+    }
+
+    /// #1383: when a single-test run exits cleanly (`ok == Some(true)`) without
+    /// reporting a result for the requested case (filter matched nothing), its
+    /// stale previous status is cleared to `NotRun` instead of staying Failed.
+    #[test]
+    fn unmatched_single_test_run_clears_stale_status_to_not_run() {
+        let mut p = TestingPanel::new();
+        p.on_busy_started(Activity::Running);
+        p.apply_case(TestCase {
+            name: "src/lib.rs - add (line 3)".into(),
+            status: TestStatus::Failed,
+        });
+        p.on_finished(Some(false));
+
+        // Clean exit with no case reported -> filter matched nothing -> NotRun.
+        p.start_single("src/lib.rs - add (line 3)");
+        p.on_finished(Some(true));
+        let case = p
+            .cases
+            .iter()
+            .find(|c| c.name == "src/lib.rs - add (line 3)")
+            .unwrap();
+        assert_eq!(
+            case.status,
+            TestStatus::NotRun,
+            "unmatched single-test run must clear stale Failed status"
+        );
+        assert_eq!(
+            p.run_outcome("add (line 3)", true, 0.2),
+            "add (line 3): no test ran (0.2 s)"
+        );
+    }
+
+    /// #982: a nested module sorting alphabetically between a suite's tests
+    /// (`tests::div_zero`, `tests::nested::inner_ok`, `tests::slow`) must emit
+    /// ONE `tests` header with all of its cases grouped together, and failed
+    /// rows show their inline failure reason when space permits.
+    #[test]
+    fn nested_module_does_not_split_parent_suite_and_failed_row_shows_reason() {
+        let mut p = TestingPanel::new();
+        for (name, status) in [
+            ("tests::adds", TestStatus::Passed),
+            ("tests::adds_wrong", TestStatus::Failed),
+            ("tests::div_zero", TestStatus::Passed),
+            ("tests::nested::inner_ok", TestStatus::Passed),
+            ("tests::slow", TestStatus::Skipped),
+        ] {
+            p.apply_case(TestCase {
+                name: name.into(),
+                status,
+            });
+        }
+        p.set_failure(
+            "tests::adds_wrong".into(),
+            crate::testing::failure_site::Failure {
+                reason: "assertion failed: math is broken".into(),
+                site: None,
+            },
+        );
+        let area = Rect::new(0, 0, 70, 12);
+        let mut buf = Buffer::empty(area);
+        p.draw(&ViewCx::default(), area, &mut buf);
+
+        let headers: Vec<&str> = p
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                RenderRow::Header(i) => p.cases[*i].suite_and_leaf().0,
+                RenderRow::Case(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            headers,
+            vec!["tests", "tests::nested"],
+            "each suite gets exactly one header"
+        );
+
+        let lines: Vec<String> = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("adds_wrong") && l.contains("math is broken")),
+            "failed row shows inline reason:\n{}",
+            lines.join("\n")
+        );
+    }
+
+    /// A second harness reporting pass or skip for the same test name during
+    /// the same run must keep both the Failed status and its recorded failure
+    /// details, while a later passing rerun clears them.
+    #[test]
+    fn rejected_same_run_downgrade_preserves_failure_details() {
+        let mut p = TestingPanel::new();
+        p.on_busy_started(Activity::Running);
+        p.apply_case(TestCase {
+            name: "tests::shared".into(),
+            status: TestStatus::Failed,
+        });
+        p.set_failure(
+            "tests::shared".into(),
+            crate::testing::failure_site::Failure {
+                reason: "assertion failed: left != right".into(),
+                site: None,
+            },
+        );
+        p.apply_case(TestCase {
+            name: "tests::shared".into(),
+            status: TestStatus::Passed,
+        });
+        p.apply_case(TestCase {
+            name: "tests::shared".into(),
+            status: TestStatus::Skipped,
+        });
+        assert_eq!(
+            p.failure_reason("tests::shared"),
+            Some("assertion failed: left != right"),
+            "rejected same-run pass/skip must preserve cached failure details"
+        );
+        p.on_finished(Some(false));
+        assert_eq!(
+            p.failure_reason("tests::shared"),
+            Some("assertion failed: left != right")
+        );
+
+        // A later passing rerun clears the failure once accepted.
+        p.start_single("tests::shared");
+        p.apply_case(TestCase {
+            name: "tests::shared".into(),
+            status: TestStatus::Passed,
+        });
+        assert_eq!(p.failure_reason("tests::shared"), None);
     }
 }

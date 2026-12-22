@@ -1106,6 +1106,7 @@ fn terminal_profile_caret_menu_and_unsafe_profile_name_validation() {
         label: String::from("New profile name"),
         buffer: String::from("../escape"),
         caret: usize::MAX,
+        anchor: None,
         kind: PromptKind::NewProfile,
         target_dir: tmp.path().to_path_buf(),
         error: None,
@@ -1526,8 +1527,8 @@ fn a_collapsed_pane_records_no_resize_and_leaves_the_last_one_standing() {
     };
     app.terminals[0].resize(40, 20);
 
+    // Toggling on writes the first frame itself, at t=0 (#961).
     app.run_command(crate::widgets::command_palette::Command::ToggleSessionRecording);
-    app.record_active_screen();
     app.terminals[0].last_inner.width = 0;
     app.record_active_screen();
     app.terminals[0].last_inner.width = 40;

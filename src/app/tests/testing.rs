@@ -1463,6 +1463,169 @@ fn testing_view_follows_the_theme_and_shows_focus() {
     }
 }
 
+/// #1071: Run Test at Cursor (and gutter play) on a pytest test must build a
+/// positional `file.py::[Class::]test_fn` node ID instead of falling back to
+/// `pytest -k <name>`, so parametrized functions do not run sibling `*_suffix`
+/// tests and duplicate names across files run only the active file's test.
+#[test]
+fn pytest_run_at_cursor_targets_exact_node_id_for_parametrized_and_shared_names() {
+    use crate::testing::model::{TestCase, TestStatus};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("pyproject.toml"), "[tool.pytest.ini_options]\n").unwrap();
+    std::fs::create_dir_all(root.join("tests/unit")).unwrap();
+    let pricing = root.join("tests/unit/test_pricing.py");
+    let smoke = root.join("tests/test_smoke.py");
+    std::fs::write(
+        &pricing,
+        "\
+import pytest
+
+def test_net_default():
+    assert True
+
+@pytest.mark.parametrize(\"total,people,expected\", [(10, 2, 5), (9, 3, 3)])
+def test_split(total, people, expected):
+    assert total // people == expected
+
+def test_split_rounding():
+    assert False
+
+class TestNet:
+    def test_zero(self):
+        assert True
+",
+    )
+    .unwrap();
+    std::fs::write(&smoke, "def test_net_default():\n    assert True\n").unwrap();
+
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&pricing).unwrap();
+
+    let seed = |app: &mut App| {
+        app.testing.reset();
+        for name in [
+            "tests/unit/test_pricing.py::test_net_default",
+            "tests/unit/test_pricing.py::test_split[10-2-5]",
+            "tests/unit/test_pricing.py::test_split[9-3-3]",
+            "tests/unit/test_pricing.py::test_split_rounding",
+            "tests/test_smoke.py::test_net_default",
+        ] {
+            app.testing.apply_case(TestCase {
+                name: name.into(),
+                status: TestStatus::NotRun,
+            });
+        }
+        app.testing.on_finished(Some(true));
+    };
+
+    // 1. Parametrized function `test_split`: runs its positional node ID,
+    // marking only its parametrized leaves Running and leaving
+    // `test_split_rounding` untouched.
+    seed(&mut app);
+    app.editor.cursor_row = 7; // inside `def test_split`
+    app.run_test_at_cursor();
+    assert_eq!(
+        app.last_test_run,
+        Some(LastTestRun::Filter(
+            String::from("tests/unit/test_pricing.py::test_split"),
+            Some(pricing.clone()),
+        ))
+    );
+    assert_eq!(
+        app.testing
+            .status_of("tests/unit/test_pricing.py::test_split[10-2-5]"),
+        Some(TestStatus::Running)
+    );
+    assert_eq!(
+        app.testing
+            .status_of("tests/unit/test_pricing.py::test_split[9-3-3]"),
+        Some(TestStatus::Running)
+    );
+    assert_eq!(
+        app.testing
+            .status_of("tests/unit/test_pricing.py::test_split_rounding"),
+        Some(TestStatus::NotRun),
+        "sibling test_split_rounding must not be matched by test_split"
+    );
+
+    // 2. Duplicate function name across two files: targets only the active
+    // file's `test_net_default` via exact run_one, leaving `test_smoke.py` alone.
+    seed(&mut app);
+    app.editor.cursor_row = 3; // inside `def test_net_default`
+    app.run_test_at_cursor();
+    assert_eq!(
+        app.last_test_run,
+        Some(LastTestRun::One(String::from(
+            "tests/unit/test_pricing.py::test_net_default"
+        )))
+    );
+    assert_eq!(
+        app.testing
+            .status_of("tests/unit/test_pricing.py::test_net_default"),
+        Some(TestStatus::Running)
+    );
+    assert_eq!(
+        app.testing
+            .status_of("tests/test_smoke.py::test_net_default"),
+        Some(TestStatus::NotRun),
+        "other file's same-named test must not be marked Running"
+    );
+
+    // 3. Method inside `class TestNet:` even before discovery populates the
+    // tree: builds the full class-qualified positional pytest node ID.
+    app.testing.reset();
+    app.testing.on_finished(Some(true));
+    app.editor.cursor_row = 14; // inside `TestNet::test_zero`
+    app.run_test_at_cursor();
+    assert_eq!(
+        app.last_test_run,
+        Some(LastTestRun::Filter(
+            String::from("tests/unit/test_pricing.py::TestNet::test_zero"),
+            Some(pricing.clone()),
+        ))
+    );
+
+    // 4. Newly added file whose path shares a suffix with an already-discovered
+    // file must run its own relative path, never the older discovered file.
+    std::fs::create_dir_all(root.join("other/tests")).unwrap();
+    let nested_smoke = root.join("other/tests/test_smoke.py");
+    std::fs::write(&nested_smoke, "def test_net_default():\n    assert True\n").unwrap();
+    seed(&mut app);
+    app.editor.open_pinned(&nested_smoke).unwrap();
+    app.editor.cursor_row = 0;
+    app.run_test_at_cursor();
+    assert_eq!(
+        app.last_test_run,
+        Some(LastTestRun::Filter(
+            String::from("other/tests/test_smoke.py::test_net_default"),
+            Some(nested_smoke.clone()),
+        )),
+        "suffix-matching tests/test_smoke.py must not hijack other/tests/test_smoke.py"
+    );
+
+    // 5. Multiline class header (`class TestNet(\n    object,\n):`) retains
+    // its enclosing class name in the constructed node ID.
+    let multiline = root.join("tests/test_multiline.py");
+    std::fs::write(
+        &multiline,
+        "class TestNet(\n    object,\n):\n    def test_zero(self):\n        assert True\n",
+    )
+    .unwrap();
+    app.testing.reset();
+    app.testing.on_finished(Some(true));
+    app.editor.open_pinned(&multiline).unwrap();
+    app.editor.cursor_row = 3;
+    app.run_test_at_cursor();
+    assert_eq!(
+        app.last_test_run,
+        Some(LastTestRun::Filter(
+            String::from("tests/test_multiline.py::TestNet::test_zero"),
+            Some(multiline),
+        ))
+    );
+}
+
 /// #1073: when a watched test turns red while an unrelated test earlier in the
 /// tree is already red, the watch notice and Go to First Failure must name the
 /// watched failure that just ran rather than the stale failure.
@@ -1554,4 +1717,116 @@ fn watch_mode_newly_red_names_watched_failure_over_stale_tree_failure() {
         None,
         "Go to First Failure must not open an unrelated stale failure when the watched run failed without case results"
     );
+}
+
+/// #982: failing test reasons from the test worker are surfaced as
+/// diagnostics in PROBLEMS/editor at the failure line, shown in Testing: Go to
+/// First Failure's status line, and cleared once the test passes.
+#[test]
+fn failed_test_reason_surfaces_in_problems_editor_and_go_to_first_failure() {
+    use crate::testing::model::{TestCase, TestStatus};
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    let lib = tmp.path().join("src/lib.rs");
+    std::fs::write(
+        &lib,
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn adds_wrong() {\n\
+                 assert_eq!(super::add(2, 2), 5, \"math is broken\");\n\
+             }\n\
+         }\n",
+    )
+    .unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(app.open_file_at_launch(&lib));
+
+    app.testing.apply_case(TestCase {
+        name: String::from("tests::adds_wrong"),
+        status: TestStatus::Failed,
+    });
+    let block = [
+        "---- tests::adds_wrong stdout ----",
+        "thread 'tests::adds_wrong' panicked at src/lib.rs:6:9:",
+        "assertion `left == right` failed: math is broken",
+        "  left: 4",
+        " right: 5",
+        "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+        "",
+        "failures:",
+        "    tests::adds_wrong",
+    ]
+    .join("\n");
+    let failure = crate::testing::failure_site::Failure::read(tmp.path(), &block).unwrap();
+    app.testing.set_failure("tests::adds_wrong".into(), failure);
+    app.testing.on_finished(Some(false));
+    app.tick_test_watch();
+
+    // 1. TestingPanel caches the concise failure reason.
+    assert!(
+        app.testing
+            .failure_reason("tests::adds_wrong")
+            .is_some_and(|r| r.contains("math is broken") && r.contains("left: 4")),
+        "panel reason: {:?}",
+        app.testing.failure_reason("tests::adds_wrong")
+    );
+
+    // 2. PROBLEMS & editor diagnostics hold an Error diagnostic on line 6 (0-based 5).
+    let diags = app
+        .lsp
+        .diagnostics
+        .get(&lib)
+        .and_then(|m| m.get("Test Runner"))
+        .expect("Test Runner diagnostic published for failed test");
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].start_line, 5);
+    assert!(
+        diags[0].message.contains("adds_wrong") && diags[0].message.contains("math is broken"),
+        "{}",
+        diags[0].message
+    );
+
+    app.show_tree = true;
+    app.sidebar_view = SidebarView::Testing;
+    let area = ratatui::layout::Rect::new(0, 0, 36, 14);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    app.testing
+        .draw(&crate::widgets::view_cx::ViewCx::default(), area, &mut buf);
+    let hint = (0..area.height)
+        .find_map(|row| app.ui_tooltip_text_at(8, row))
+        .unwrap();
+    assert!(
+        hint.contains("math is broken") && hint.contains("lib.rs:6"),
+        "{hint}"
+    );
+
+    // 3. Testing: Go to First Failure jumps straight to the panic line and
+    //    names the reason in the status bar.
+    app.go_to_first_failed_test();
+    assert_eq!(app.editor.path.as_deref(), Some(lib.as_path()));
+    assert_eq!(app.editor.cursor_row, 5);
+    assert!(
+        app.status.contains("adds_wrong") && app.status.contains("math is broken"),
+        "status should explain failure: {}",
+        app.status
+    );
+
+    // 4. Once the test passes on rerun, the Test Runner diagnostic clears.
+    app.testing.apply_case(TestCase {
+        name: String::from("tests::adds_wrong"),
+        status: TestStatus::Passed,
+    });
+    app.testing.on_finished(Some(true));
+    app.tick_test_watch();
+    assert!(
+        app.lsp
+            .diagnostics
+            .get(&lib)
+            .and_then(|m| m.get("Test Runner"))
+            .is_none(),
+        "passing test must clear stale Test Runner diagnostic"
+    );
+    assert_eq!(app.testing.failure_reason("tests::adds_wrong"), None);
 }

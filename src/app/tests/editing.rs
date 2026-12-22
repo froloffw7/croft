@@ -806,26 +806,26 @@ fn editor_tab_and_shift_tab_indent_and_dedent() {
 /// moving off the line or switching to another tab.
 #[test]
 fn auto_indent_from_enter_clears_on_move_or_tab_switch() {
-    let mut app = editor_app_with_lines(&["def f():", "    return 1", "x = 2"]);
+    let mut app = editor_app_with_lines(&["def f():", "    x = 10", "x = 2"]);
     app.editor.cursor_row = 1;
-    app.editor.cursor_col = 12;
+    app.editor.cursor_col = 10;
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.editor.lines[2], "    ");
     app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
         .unwrap();
-    assert_eq!(app.editor.lines, ["def f():", "    return 1", "", "x = 2"]);
+    assert_eq!(app.editor.lines, ["def f():", "    x = 10", "", "x = 2"]);
 
     let tmp = tempfile::tempdir().unwrap();
     let a = tmp.path().join("a.py");
     let b = tmp.path().join("b.py");
-    std::fs::write(&a, "def f():\n    return 1\n").unwrap();
+    std::fs::write(&a, "def f():\n    x = 10\n").unwrap();
     std::fs::write(&b, "x = 1\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open_pinned(&a).unwrap();
     app.focus_pane(Pane::Editor);
     app.editor.cursor_row = 1;
-    app.editor.cursor_col = 12;
+    app.editor.cursor_col = 10;
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.editor.lines[2], "    ", "the caret's line keeps it");
@@ -836,6 +836,76 @@ fn auto_indent_from_enter_clears_on_move_or_tab_switch() {
         app.editor.editors[a_tab].lines[2], "",
         "a.py's line was left"
     );
+}
+
+/// A Russian layout sends the Cyrillic letter even with Ctrl, Alt or Cmd
+/// held: those chords mean the US key under it, while a bare letter stays
+/// text.
+#[test]
+fn a_russian_layout_reaches_the_shortcuts_of_the_us_keys() {
+    use super::super::key_input::latin_for_layout;
+    let code = |c, m| latin_for_layout(key(KeyCode::Char(c), m), false);
+    assert_eq!(
+        code('л', KeyModifiers::CONTROL),
+        key(KeyCode::Char('k'), KeyModifiers::CONTROL)
+    );
+    assert_eq!(
+        code('Л', KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+        key(
+            KeyCode::Char('K'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )
+    );
+    assert_eq!(
+        code('х', KeyModifiers::ALT),
+        key(KeyCode::Char('['), KeyModifiers::ALT)
+    );
+    assert_eq!(
+        code('ё', KeyModifiers::SUPER),
+        key(KeyCode::Char('`'), KeyModifiers::SUPER)
+    );
+    // Text stays text; so do keys that are not on the Russian layout.
+    assert_eq!(
+        code('л', KeyModifiers::NONE),
+        key(KeyCode::Char('л'), KeyModifiers::NONE)
+    );
+    assert_eq!(
+        code('é', KeyModifiers::CONTROL),
+        key(KeyCode::Char('é'), KeyModifiers::CONTROL)
+    );
+    // The second key of a `Cmd+K` chord is a command key with no modifier.
+    assert_eq!(
+        latin_for_layout(key(KeyCode::Char('т'), KeyModifiers::NONE), true),
+        key(KeyCode::Char('n'), KeyModifiers::NONE)
+    );
+}
+
+/// `Ctrl+л` (`Cmd+л` on macOS) leads and `т` answers it as `n` does (a sticky note on the
+/// line); typing Russian without a modifier still types it.
+#[test]
+fn a_russian_layout_runs_the_cmd_k_chords() {
+    // Cmd leads on macOS; elsewhere Ctrl does.
+    let lead = if cfg!(target_os = "macos") {
+        KeyModifiers::SUPER
+    } else {
+        KeyModifiers::CONTROL
+    };
+    let mut app = editor_app_with_lines(&["one"]);
+    app.handle_key(key(KeyCode::Char('л'), lead)).unwrap();
+    assert!(app.cmd_k_leader.is_some(), "Cmd/Ctrl+л arms the leader");
+    app.handle_key(key(KeyCode::Char('т'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.cmd_k_leader.is_none());
+    assert!(
+        !app.status.contains("is not a command"),
+        "the chord ran: {}",
+        app.status
+    );
+
+    let mut app = editor_app_with_lines(&["one"]);
+    app.handle_key(key(KeyCode::Char('ж'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines[0], "жone");
 }
 
 /// #843: `Ctrl/Cmd+Shift+K` delete the line without arming `Cmd+K`, `Ctrl+Alt+K`

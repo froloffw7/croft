@@ -492,8 +492,9 @@ impl App {
                 self.lsp.paused_for_build = true;
                 // A format-on-save in flight dies with the manager, and its
                 // armed save would otherwise fire on some later, unrelated
-                // format reply. Save now, unformatted, as when a reply fails.
-                if self.format_request_id.take().is_some() {
+                // format reply. Save now, unformatted, as when a reply fails;
+                // its hold on the file's server text ends too (#1089).
+                if self.abandon_format_request() {
                     self.complete_pending_save();
                 }
                 // Re-open every tab against the servers that come back. The
@@ -564,7 +565,7 @@ impl App {
         }
         self.drift_probe = Some(crate::update_watch::DriftProbe::start(
             String::from(env!("CARGO_MANIFEST_DIR")),
-            String::from(env!("CROFT_GIT_HASH_FULL")),
+            String::from(crate::cli::git_hash_full()),
         ));
     }
 
@@ -682,7 +683,7 @@ impl App {
         };
         self.status = format!(
             "This croft was built at {}, but its repo is now at {current} - press {UPDATE_CROFT_CHORD} to rebuild & reinstall in the background",
-            env!("CROFT_GIT_HASH"),
+            crate::cli::git_hash(),
         );
         self.local_drift = Some(current);
         true

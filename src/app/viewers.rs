@@ -252,6 +252,7 @@ impl App {
         let Some(md) = self.editor.markdown_preview.as_mut() else {
             return false;
         };
+        md.links.focused = None;
         if !rect_contains(md.last_area, col, row) {
             // A press elsewhere drops the selection, like the editor's.
             if md.has_selection() {
@@ -278,6 +279,35 @@ impl App {
         }
         let visual = (row - md.last_area.y) as usize + md.scroll as usize;
         md.run_rows.iter().position(|r| *r == visual)
+    }
+
+    /// The keyboard uses the click handler's targets and scheme checks.
+    pub(super) fn preview_link_key(&mut self, key: KeyEvent) -> bool {
+        let Some(md) = self.editor.markdown_preview.as_mut() else {
+            return false;
+        };
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab
+                if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+            {
+                self.status = match md.focus_link(shift || key.code == KeyCode::BackTab) {
+                    Some(dest) => format!("{dest} (Enter to follow, Esc to clear)"),
+                    None => "No links in this preview".into(),
+                };
+            }
+            KeyCode::Enter if key.modifiers.is_empty() => {
+                let Some(index) = md.links.focused.take() else {
+                    return false;
+                };
+                self.follow_preview_link(index);
+            }
+            KeyCode::Esc if md.links.focused.take().is_some() => {
+                self.status = "Link selection cleared".into();
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Follow link `idx` of the open preview (#931), as VS Code's preview
@@ -976,7 +1006,7 @@ impl App {
             KeyCode::Enter | KeyCode::F(2) => {
                 if editable {
                     if row_count > 0 {
-                        let value = data.cell(data.cur_row, data.cur_col).to_string();
+                        let value = data.cell_value(data.cur_row, data.cur_col).to_string();
                         let cursor = value.len();
                         sheet.editing = Some(crate::sheet::CellEdit { value, cursor });
                     }
@@ -990,12 +1020,13 @@ impl App {
                 return;
             }
             KeyCode::Delete if editable && row_count > 0 => {
-                let (r, c) = (data.cur_row, data.cur_col);
-                data.set_cell(r, c, String::new());
-                if !sheet.cell_edits.contains(&(current, r, c)) {
-                    sheet.cell_edits.push((current, r, c));
-                }
-                sheet.dirty = true;
+                // Clearing a cell changes the edit set too. Discard consent
+                // for an earlier save just as typing a replacement does.
+                sheet.editing = Some(crate::sheet::CellEdit {
+                    value: String::new(),
+                    cursor: 0,
+                });
+                sheet.commit_edit();
                 self.editor.mark_dirty();
                 return;
             }
@@ -1682,6 +1713,7 @@ pub(super) fn sheet_tab_state(ed: &Editor) -> Option<crate::session_state::OpenT
         scroll_col: 0,
         dirty: true,
         unsaved_text,
+        workbook_coordinates: !sheet_cells.is_empty(),
         sheet_cells,
     })
 }

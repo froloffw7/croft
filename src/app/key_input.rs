@@ -377,6 +377,12 @@ impl App {
                 }
                 true
             }
+            // Cmd+K Cmd+C: File: Compare Active File with Clipboard (#993).
+            // Must precede the plain Cmd+K C (Compare with Selected) arm below.
+            KeyCode::Char(c) if plain && cmd_held && !shifted && c.eq_ignore_ascii_case(&'c') => {
+                self.compare_active_file_with_clipboard();
+                true
+            }
             // Cmd+K C: diff the active file against the compare anchor.
             KeyCode::Char(c) if plain && c.eq_ignore_ascii_case(&'c') => {
                 match (self.compare_anchor.clone(), self.editor.path.clone()) {
@@ -584,6 +590,12 @@ impl App {
                 self.restore_all_terminal_panes();
                 true
             }
+            // Cmd+K Cmd+D: File: Compare Active File with Saved (#993). Must
+            // precede the plain Cmd+K D (Terminal: Open Scrollback) arm below.
+            KeyCode::Char(c) if plain && cmd_held && !shifted && c.eq_ignore_ascii_case(&'d') => {
+                self.compare_active_file_with_saved();
+                true
+            }
             // Cmd+K D: dump the active terminal's scrollback into a scratch
             // editor tab (kitty's show_scrollback, with the editor as the
             // pager: find, vim mode, save, and path:line jumps come free).
@@ -716,6 +728,12 @@ impl App {
         } else {
             key
         };
+        let key = latin_for_layout(
+            key,
+            self.cmd_k_leader
+                .as_ref()
+                .is_some_and(|leader| leader.at.elapsed() <= CMD_K_LEADER_TIMEOUT),
+        );
         self.editor.sync_occurrence_word_sel();
 
         // A key press means the status message has been seen: the right-hand
@@ -755,6 +773,9 @@ impl App {
         let capture = self.macro_recording.is_some()
             && !self.macro_replaying
             && self.focus == Pane::Editor
+            // Passwords, including a notebook getpass(), must never be
+            // recorded into a replayable macro.
+            && !self.screencast_hides_typing()
             && self.message_card.is_none();
         let palette_before = self.command_palette.is_some();
         // Esc Esc leaves Zen Mode (#1585), counting only Escapes in the
@@ -766,7 +787,9 @@ impl App {
             && key.modifiers.is_empty()
             && key.kind == KeyEventKind::Press;
         let before = zen_esc.then(|| self.esc_fingerprint());
+        let vim_command_editor = self.vim_command_editor();
         let result = self.recording_file_switches(|app| app.handle_key_inner(key));
+        self.cancel_vim_command_left_behind(vim_command_editor);
         // A line Enter only indented is cleared once the caret leaves it.
         self.trim_auto_indents();
         if leader_armed {
@@ -814,6 +837,15 @@ impl App {
             if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                 self.handle_message_card_key(key);
             }
+            return Ok(());
+        }
+        // The reasoning popup stays open until Esc; every other key keeps
+        // its normal meaning.
+        if self.thinking_popup.is_some()
+            && key.code == KeyCode::Esc
+            && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+        {
+            self.thinking_popup = None;
             return Ok(());
         }
         // Peek Definition popup: Enter converts to the real jump, Esc
@@ -955,13 +987,16 @@ impl App {
         // opened too (#863). Esc there closed only that, so at the theme
         // picker a user taking the caption at its word stayed in the tour.
         // A modal the user opens mid-tour is theirs: its Esc just closes it.
+        // The theme picker the palette step opens is a list picker (#1036),
+        // dismissed as its own Esc would, so a theme it previews reverts.
         if key.code == KeyCode::Esc
             && key.modifiers.is_empty()
             && key.kind == KeyEventKind::Press
             && self.tour.as_ref().is_some_and(|run| run.step_opened_modal)
             && (self.command_palette.is_some()
                 || self.file_finder.is_some()
-                || self.context_menu.is_some())
+                || self.context_menu.is_some()
+                || self.list_picker.is_some())
         {
             if self.command_palette.is_some() {
                 self.close_command_palette();
@@ -971,6 +1006,9 @@ impl App {
             }
             if self.context_menu.take().is_some() {
                 self.overlays.activity.mark_dirty();
+            }
+            if self.list_picker.is_some() {
+                self.dismiss_list_picker();
             }
             self.finish_tour();
             return Ok(());
@@ -1204,7 +1242,7 @@ impl App {
         // The tour (#377): with no picker or palette open, Enter moves on and
         // Esc leaves. Below the modal guards, so a picker a step opened keeps
         // its own Enter and Esc; the context menu is checked here because its
-        // guard comes later, and the theme picker is one.
+        // guard comes later.
         if self.tour.is_some()
             && self.context_menu.is_none()
             && key.kind == KeyEventKind::Press
@@ -1274,6 +1312,17 @@ impl App {
         // A focused comment-box reply field owns the keyboard: typing edits
         // the draft, Enter sends, Esc leaves, F4 hops on. Sits below the
         // real modals (palette, prompts) and above every editor key.
+        // Up/Down/PageUp/PageDown are not reply-field keys: they leave the
+        // box and move the caret, so a box scrolled out of sight (wheel,
+        // scrollbar) cannot keep swallowing the keyboard.
+        if self.editor.comment_focus.is_some()
+            && matches!(
+                key.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+            )
+        {
+            self.editor.release_comment_focus();
+        }
         if self.editor.comment_focus.is_some() && self.focus == Pane::Editor {
             self.handle_comment_focus_key(key);
             return Ok(());
@@ -3669,6 +3718,44 @@ pub(super) fn jump_to_tab_index(key: KeyEvent) -> Option<usize> {
         return None;
     }
     Some((d - 1) as usize)
+}
+
+/// The Latin key under a Russian (ЙЦУКЕН) letter: the same physical key on
+/// the US layout.
+fn latin_under_russian(c: char) -> Option<char> {
+    const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбюё";
+    const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
+    let lower = c.to_lowercase().next()?;
+    let at = RU.chars().position(|r| r == lower)?;
+    let latin = EN.chars().nth(at)?;
+    Some(if c != lower {
+        latin.to_ascii_uppercase()
+    } else {
+        latin
+    })
+}
+
+/// `key` as the US layout would have sent it, for a Russian layout that sends
+/// the Cyrillic letter even with Ctrl, Alt or Cmd held, so `Ctrl+л` is
+/// `Ctrl+k`. A bare letter is left alone (it is text) unless it answers a
+/// `Cmd+K` leader, whose second key is a command key whatever the layout.
+pub(super) fn latin_for_layout(key: KeyEvent, second_of_chord: bool) -> KeyEvent {
+    let KeyCode::Char(c) = key.code else {
+        return key;
+    };
+    let held = key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+    if !(held || second_of_chord) {
+        return key;
+    }
+    match latin_under_russian(c) {
+        Some(latin) => KeyEvent {
+            code: KeyCode::Char(latin),
+            ..key
+        },
+        None => key,
+    }
 }
 
 /// `key` as VS Code means it on a terminal without the kitty keyboard

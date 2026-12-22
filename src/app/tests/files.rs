@@ -1877,6 +1877,34 @@ fn auto_save_surfaces_disk_conflict_and_encoding_refusal_without_overwriting() {
     );
 }
 
+#[test]
+fn deferred_launch_keeps_recovered_text_dirty_until_a_real_focus_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("draft.txt");
+    std::fs::write(&path, "original").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_save = false;
+    app.auto_save_on_focus_change = true;
+    app.focus_pane(Pane::Editor);
+    app.tick_auto_save();
+    crate::app::finish_deferred_launch(&mut app, |app| {
+        app.editor.open_pinned(&path).unwrap();
+        app.focus_pane(Pane::Editor);
+        app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE))
+            .unwrap();
+        app.focus_pane(Pane::Tree);
+    });
+    assert!(!app.tick_auto_save());
+    assert!(app.editor.dirty);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+    app.focus_pane(Pane::Editor);
+    app.tick_auto_save();
+    app.focus_pane(Pane::Terminal);
+    assert!(app.tick_auto_save());
+    assert!(!app.editor.dirty);
+    assert!(std::fs::read_to_string(&path).unwrap().contains('x'));
+}
+
 /// #213: `files.autoSave: onFocusChange` writes when the editor loses focus to
 /// another pane or switches away from a dirty tab, and does nothing when off.
 #[test]
@@ -2443,8 +2471,13 @@ fn sudo_save_guards_non_permission_errors_untitled_conflict_and_concurrent_pane(
     assert_eq!(app.terminals.len(), panes, "nothing staged yet");
     assert_eq!(app.pending_sudo_saves.len(), pending_before);
     assert!(app.editor.disk_conflict);
+    let expected_save = if cfg!(target_os = "macos") {
+        "Cmd+S again"
+    } else {
+        "Ctrl+S again"
+    };
     assert!(
-        app.status.contains("changed on disk") && app.status.contains("Cmd+S again"),
+        app.status.contains("changed on disk") && app.status.contains(expected_save),
         "{}",
         app.status
     );
@@ -3021,7 +3054,9 @@ fn project_check_auto_scope_threshold_mode_normalization_and_noise_exclusion() {
         ("ON", "on"),
         ("always", "on"),
         ("never", "off"),
-        ("wat", "auto"),
+        ("wat", "off"),
+        ("", "off"),
+        (" Auto ", "auto"),
     ] {
         assert_eq!(App::project_scope_mode(raw), normalized, "mode {raw:?}");
     }
@@ -3050,16 +3085,16 @@ fn project_check_auto_scope_threshold_mode_normalization_and_noise_exclusion() {
         ("off overrides max cap", "off", usize::MAX, false),
         ("padded off overrides max cap", " Off ", usize::MAX, false),
         (
-            "unknown falls back to auto (over)",
+            "unknown disables auto (over)",
             "definitely-not-a-mode",
             5,
             false,
         ),
         (
-            "unknown falls back to auto (under)",
+            "unknown disables auto (under)",
             "definitely-not-a-mode",
             100,
-            true,
+            false,
         ),
     ] {
         assert_eq!(

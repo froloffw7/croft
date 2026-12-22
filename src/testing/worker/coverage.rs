@@ -11,12 +11,29 @@ pub(super) fn coverage_report(dir: &Path) -> PathBuf {
 /// Which tests a coverage run covers, when not all of them (#263): `name`
 /// as run-at-cursor resolved it, `exact` when it is a full test name
 /// rather than a substring filter, `suite` when it is a suite from the
-/// Testing tree, selected as a plain run of that suite selects it.
+/// Testing tree, selected as a plain run of that suite selects it. `file`
+/// is the editor file a run-at-cursor came from: as for a plain run, it
+/// picks the runner and narrows a JS title to that file (#1080).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoverageScope {
     pub name: String,
     pub exact: bool,
     pub suite: bool,
+    pub file: Option<PathBuf>,
+}
+
+/// `scope` as its plain run would select it: a bare vitest/jest title
+/// narrowed to the test file it came from (`src/a.test.ts::title`), so a
+/// title other files share adds neither their tests nor their coverage
+/// (#1080). Other scopes are unchanged.
+pub(super) fn scope_to_file(root: &Path, runner: Runner, scope: &CoverageScope) -> CoverageScope {
+    let mut scoped = scope.clone();
+    if matches!(runner, Runner::Vitest | Runner::Jest)
+        && let Some(name) = scope_js_pattern(root, &scope.name, scope.file.as_deref(), scope.suite)
+    {
+        scoped.name = name;
+    }
+    scoped
 }
 
 /// The filter arguments that narrow a coverage run to `scope`: the same
@@ -56,6 +73,13 @@ pub(super) fn coverage_scope_args(runner: Runner, scope: &CoverageScope) -> Vec<
         // `cargo llvm-cov [TESTNAME] [-- <libtest args>]`, as `cargo test`,
         // a suite anchored as its plain run anchors it.
         Runner::Cargo => {
+            if let Some(filter) = coverage_doctest_filter(runner, scope) {
+                return vec![
+                    String::from("--doc"),
+                    String::from("--"),
+                    filter.to_string(),
+                ];
+            }
             let name = if scope.suite {
                 crate::testing::suite_pattern(name)
             } else {
@@ -78,6 +102,15 @@ pub(super) fn coverage_scope_args(runner: Runner, scope: &CoverageScope) -> Vec<
         // Refused before any argv is built (see run_coverage).
         Runner::Codeql => Vec::new(),
     }
+}
+
+/// The doctest filter of a coverage run scoped to one Rust doctest (#1383),
+/// to which [`run_coverage`] appends the doctest's skip arguments so only it
+/// runs and only it is measured.
+pub(super) fn coverage_doctest_filter(runner: Runner, scope: &CoverageScope) -> Option<&str> {
+    (runner == Runner::Cargo && scope.exact && !scope.suite)
+        .then(|| cargo_doctest_filter(&scope.name))
+        .flatten()
 }
 
 /// The run-everything argv with coverage on, writing LCOV into `dir`. Each
@@ -196,7 +229,11 @@ pub(super) fn run_coverage(root: &Path, tx: &EpochTx, scope: Option<&CoverageSco
     // A scoped run goes to the runner that owns its test, as a plain run
     // of it does (#1408): a pytest case in a maturin crate is pytest-cov's.
     let runner = match scope {
-        Some(scope) => tx.choose(&runners_for(tx.extensions, root), &scope.name, None),
+        Some(scope) => tx.choose(
+            &runners_for(tx.extensions, root),
+            &scope.name,
+            scope.file.as_deref(),
+        ),
         None => runner_for(tx.extensions, root),
     };
     let Some(runner) = runner else {
@@ -233,7 +270,25 @@ pub(super) fn run_coverage(root: &Path, tx: &EpochTx, scope: Option<&CoverageSco
     }
     let mut args = coverage_args(runner, &dir);
     match scope {
-        Some(scope) => args.extend(coverage_scope_args(runner, scope)),
+        Some(scope) => {
+            args.extend(coverage_scope_args(
+                runner,
+                &scope_to_file(root, runner, scope),
+            ));
+            // The doctest filter also catches other doctests; their tests
+            // must not run, or their code lands in this one's report.
+            if let Some(filter) = coverage_doctest_filter(runner, scope) {
+                let list = cargo_doctest_list_cmd(root, filter);
+                match cargo_doctest_skip_args(tx, list, &scope.name) {
+                    Some(skips) => args.extend(skips),
+                    None => {
+                        tx.send(TestResponse::Coverage(Err(CoverageError::NoReport)));
+                        tx.send(TestResponse::Finished { ok: Some(false) });
+                        return;
+                    }
+                }
+            }
+        }
         // The other runners run everything by default; `go test` only the
         // package in the current directory.
         None if runner == Runner::Go => args.push(String::from("./...")),
@@ -247,9 +302,7 @@ pub(super) fn run_coverage(root: &Path, tx: &EpochTx, scope: Option<&CoverageSco
             let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
             run_vitest(tx, root, &args)
         }
-        Runner::Jest => run_streaming(tx, js_cmd(root, "jest", &args), |line| {
-            parse_jest_json(root, line)
-        }),
+        Runner::Jest => run_jest(tx, root, js_cmd(root, "jest", &args)),
         Runner::Cargo => run_streaming(tx, cargo_cmd(root, &args), one(parse_test_line)),
         Runner::Go => run_go(tx, root, &args),
         Runner::Codeql => None,

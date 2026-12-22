@@ -502,23 +502,24 @@ fn error_text(kept: &Kept) -> String {
 /// reported with its status rather than its body (which could echo the
 /// request).
 fn post(req: &Request) -> Result<(), Failure> {
-    let agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(CONNECT_TIMEOUT))
-        .max_redirects(0)
+    let agent = crate::net::builder(&req.url)
+        .timeout_connect(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .redirects(0)
         .http_status_as_error(false)
-        .build()
-        .new_agent();
-    let mut post = agent
-        .post(&req.url)
-        .config()
-        .timeout_global(Some(REQUEST_TIMEOUT))
         .build();
+    let mut post = agent.post(&req.url);
     for (k, v) in &req.headers {
         post = post.header(k.as_str(), v.as_str());
     }
-    let resp = post
-        .send(req.body.as_str())
-        .map_err(|e| Failure::transient(format!("{}: {e}", host_of(&req.url))))?;
+    let resp = post.send(req.body.as_str()).map_err(|e| {
+        let message = format!("{}: {}", host_of(&req.url), crate::net::error_kind(&e));
+        if crate::net::certificate_error(&e).is_some() {
+            Failure::fixed(message)
+        } else {
+            Failure::transient(message)
+        }
+    })?;
     let status = resp.status().as_u16();
     if (200..300).contains(&status) {
         Ok(())
@@ -925,6 +926,18 @@ mod tests {
         assert_eq!(command_argv(&cmd, &app).unwrap(), cmd.argv);
     }
 
+    #[test]
+    fn webhook_trusts_the_test_ca() {
+        crate::net::tests::with_test_ca(|| {
+            let request = Request {
+                url: crate::net::tests::https_server(),
+                headers: vec![],
+                body: "notification".into(),
+            };
+            post(&request).unwrap();
+        });
+    }
+
     /// #358: cleartext HTTP endpoints are refused outside loopback, and log
     /// lines strip path, query, fragment, and userinfo down to the host.
     #[test]
@@ -1073,10 +1086,16 @@ mod tests {
         let out = dir.path().join("hit.txt");
         let mut c = sink("command");
         c.min_duration_secs = Some(0);
+        // Written aside and renamed into place: the shell creates a `>`
+        // target before printf writes to it, so polling for the file alone
+        // could read it empty when the shell was descheduled in between.
         c.argv = vec![
             "/bin/sh".into(),
             "-c".into(),
-            format!("printf '%s' \"$CROFT_EVENT\" > '{}'", out.display()),
+            format!(
+                "printf '%s' \"$CROFT_EVENT\" > '{0}.part' && mv '{0}.part' '{0}'",
+                out.display()
+            ),
         ];
         let notifier = Notifier::new(&[c]);
         notifier.emit(finished(1), dir.path(), "h");

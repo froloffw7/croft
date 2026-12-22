@@ -69,7 +69,11 @@ impl App {
             .collapsed_strips
             .iter()
             .any(|r| rect_contains(*r, col, row));
+        let in_sidebar_y = self
+            .last_sidebar_area
+            .is_none_or(|s| row >= s.y && row < s.y.saturating_add(s.height));
         (col == x || col == x.saturating_sub(1))
+            && in_sidebar_y
             && !on_strip
             && !outline_bar
             && !graph_bar
@@ -85,7 +89,11 @@ impl App {
         let Some(y) = self.terminal_splitter_y else {
             return false;
         };
-        self.sidebar_splitter_x.is_none_or(|x| col >= x) && (row == y || row == y.saturating_sub(1))
+        let in_splitter_x_range = match self.last_panel_area {
+            Some(p) => col >= p.x && col < p.x.saturating_add(p.width),
+            None => self.sidebar_splitter_x.is_none_or(|x| col >= x),
+        };
+        in_splitter_x_range && (row == y || row == y.saturating_sub(1))
     }
 
     /// Whether `(col, row)` is over a single-line input the user types into:
@@ -260,15 +268,72 @@ impl App {
 
     /// [`Self::ui_tooltip_at`], plus the hints whose text is what sits under
     /// the pointer rather than a control's name: a Search result row shows
-    /// its file's full path (#2008).
+    /// its file's full path (#2008), and a PROBLEMS row shows its full message
+    /// and location so long truncated diagnostics stay readable (#1104).
     pub(super) fn ui_tooltip_text_at(
         &self,
         col: u16,
         row: u16,
     ) -> Option<std::borrow::Cow<'static, str>> {
-        self.search_result_hint_at(col, row)
+        self.tree_name_hint_at(col, row)
             .map(Into::into)
+            .or_else(|| self.search_result_hint_at(col, row).map(Into::into))
+            .or_else(|| self.problem_row_hint_at(col, row).map(Into::into))
+            .or_else(|| {
+                if !self.show_tree
+                    || self.sidebar_view != SidebarView::Testing
+                    || !rect_contains(self.testing.last_area, col, row)
+                {
+                    return None;
+                }
+                let crate::widgets::testing::RowHit::ShowCase(name) =
+                    self.testing.hit_at(col, row)?
+                else {
+                    return None;
+                };
+                let detail = self.testing.failure(&name)?;
+                let location = detail.site.as_ref().map_or(name, |(path, line)| {
+                    format!("{}:{line}", self.status_path(path))
+                });
+                Some(format!("{}\n{location}", detail.reason).into())
+            })
             .or_else(|| self.ui_tooltip_at(col, row).map(Into::into))
+    }
+
+    /// The full name of the Explorer row under `(col, row)` when the tree cut
+    /// it short with `…`.
+    pub(super) fn tree_name_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        if !(self.show_tree
+            && self.sidebar_view == SidebarView::Explorer
+            && rect_contains(self.tree.last_inner, col, row)
+            && !rect_contains(self.tree.last_scrollbar, col, row))
+        {
+            return None;
+        }
+        self.tree.clipped_name_at_y(row)
+    }
+
+    /// Full message, source/code, and location for the PROBLEMS diagnostic row
+    /// under `(col, row)` (#1104).
+    pub(super) fn problem_row_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        if !(self.bottom_panel_tab == BottomPanelTab::Problems
+            && rect_contains(self.problems.last_area, col, row)
+            && !rect_contains(self.problems.last_scrollbar, col, row))
+        {
+            return None;
+        }
+        let (path, item) = self.problems.live_diagnostic_at(row)?;
+        let file = self.status_path(&path);
+        let source = match &item.code {
+            Some(code) => code.label(&item.source),
+            None => item.source.clone(),
+        };
+        let meta = if source.is_empty() {
+            format!("{file}:{}:{}", item.line + 1, item.col + 1)
+        } else {
+            format!("{file}:{}:{} ({source})", item.line + 1, item.col + 1)
+        };
+        Some(format!("{}\n{meta}", item.message))
     }
 
     /// The full path of the Search result row under `(col, row)` (#2008):
@@ -290,6 +355,18 @@ impl App {
     /// surface's own hit-test, so adding a new tooltipped control is a
     /// one-line change here plus a label in the widget.
     pub(super) fn ui_tooltip_at(&self, col: u16, row: u16) -> Option<&'static str> {
+        if let Some(label) = self
+            .editor_find
+            .as_ref()
+            .and_then(|f| f.tooltip_at(col, row))
+            .or_else(|| {
+                self.terminal_find
+                    .as_ref()
+                    .and_then(|f| f.tooltip_at(col, row))
+            })
+        {
+            return Some(label);
+        }
         // Layout-control icons at the top-right of the editor strip / welcome.
         let icons = self.layout_icon_areas;
         if rect_contains(icons.toggle_side_bar, col, row) {
@@ -403,32 +480,58 @@ impl App {
         })
     }
 
-    /// Read the hint again when the Search list changed under a resting
-    /// pointer (#2008): rows move as hits stream in or the list scrolls by
-    /// wheel, key or scrollbar, and empty when the search is cleared, so a
-    /// hint naming the file that was there would mislabel the row there now.
-    /// A changed hint waits out its own dwell, as one the pointer moved to.
-    /// An empty row a hit fills under the pointer gets its hint too, but a
-    /// control's hint that a click dismissed stays dismissed. Returns whether
-    /// a showing hint was taken down.
+    /// Read the hint again when the Search or Problems list changed under a
+    /// resting pointer (#2008, #1104): rows move as hits/diagnostics arrive or
+    /// the list scrolls by wheel, key or scrollbar, so a hint naming the old
+    /// row would mislabel the row there now. A changed hint waits out its own
+    /// dwell, as one the pointer moved to. Returns whether a showing hint was
+    /// taken down.
     pub(super) fn reread_ui_tooltip(&mut self) -> bool {
-        let shown = (
+        let search_shown = (
             self.search.scroll,
             self.search.hits.len(),
             self.show_tree && self.sidebar_view == SidebarView::Search,
         );
-        if std::mem::replace(&mut self.search_hint_view, shown) == shown {
+        let search_changed =
+            std::mem::replace(&mut self.search_hint_view, search_shown) != search_shown;
+        let problems_shown = (
+            self.problems.hint_state(),
+            self.bottom_panel_tab == BottomPanelTab::Problems,
+        );
+        let problems_changed =
+            std::mem::replace(&mut self.problems_hint_view, problems_shown) != problems_shown;
+        if !search_changed && !problems_changed {
             return false;
         }
         let Some((col, row)) = self.pointer_cell else {
             return false;
         };
-        let result = self.search_result_hint_at(col, row);
-        let on_result = result.is_some();
-        let label = result
+        // If the pointer moved onto an open tooltip (e.g. to scroll a long
+        // diagnostic), validate against the tooltip's anchor row so an intact
+        // diagnostic stays open while a replaced/removed one dismisses (#1104).
+        if let Some(popup) = self.ui_tooltip.as_ref()
+            && rect_contains(popup.last_area, col, row)
+        {
+            let (ac, ar) = popup.anchor;
+            let anchor_label: Option<std::borrow::Cow<'static, str>> = self
+                .search_result_hint_at(ac, ar)
+                .or_else(|| self.problem_row_hint_at(ac, ar))
+                .map(Into::into);
+            if anchor_label == self.ui_tooltip_label {
+                return false;
+            }
+            self.ui_hover.clear();
+            self.ui_tooltip_label = None;
+            return self.ui_tooltip.take().is_some();
+        }
+        let row_hint = self
+            .search_result_hint_at(col, row)
+            .or_else(|| self.problem_row_hint_at(col, row));
+        let on_row = row_hint.is_some();
+        let label = row_hint
             .map(Into::into)
             .or_else(|| self.ui_tooltip_at(col, row).map(Into::into));
-        if label == self.ui_tooltip_label || (self.ui_tooltip_label.is_none() && !on_result) {
+        if label == self.ui_tooltip_label || (self.ui_tooltip_label.is_none() && !on_row) {
             return false;
         }
         self.ui_hover.clear();
@@ -474,6 +577,30 @@ impl App {
             .is_some_and(|p| rect_contains(p.last_area, col, row))
         {
             self.hover.dwell.clear();
+            return;
+        }
+        // Same for a scrollable UI tooltip (such as a long Problems diagnostic,
+        // #1104): moving onto the popup keeps it open so the wheel can scroll
+        // past its height cap.
+        if self
+            .ui_tooltip
+            .as_ref()
+            .is_some_and(|p| rect_contains(p.last_area, col, row))
+        {
+            self.ui_hover.clear();
+            return;
+        }
+        // The Show Thinking window covers the editor: what lies under it is
+        // not hovered, so no tooltip rises through it.
+        if self
+            .thinking_popup
+            .as_ref()
+            .is_some_and(|p| rect_contains(p.last_area, col, row))
+        {
+            self.hover.dwell.clear();
+            self.ui_hover.clear();
+            self.hover.popup = None;
+            self.hover.diagnostic = None;
             return;
         }
         // Activity-bar hover: brighten the icon under the pointer. Re-emit the
@@ -787,21 +914,19 @@ impl App {
             // Diagnostic on top, type info below (VS Code PR #166560). Either
             // side may be empty; an all-empty compose hides the popup.
             let anchor = self.hover.anchor.unwrap_or((0, 0));
-            // The server's part is about a symbol in this file's language,
-            // which a `surfaces` card lays out as path, signature and docs.
-            let lang = self.editor.language();
-            let symbol = result.text.is_some();
-            self.hover.popup =
-                compose_hover(self.hover.diagnostic.as_deref(), result.text.as_deref()).map(
-                    |text| {
-                        let popup = crate::widgets::hover_popup::HoverPopup::new(text, anchor);
-                        if symbol {
-                            popup.about_symbol(lang)
-                        } else {
-                            popup
-                        }
-                    },
-                );
+            let body = result.text.as_ref();
+            self.hover.popup = compose_hover(
+                self.hover.diagnostic.as_deref(),
+                body.map(|doc| doc.value.as_str()),
+            )
+            .map(|text| {
+                let mut popup = crate::widgets::hover_popup::HoverPopup::new(text, anchor);
+                popup.theme = self.theme;
+                match body {
+                    Some(doc) => popup.about_symbol(self.editor.language(), doc),
+                    None => popup,
+                }
+            });
             if self.hover.popup.is_none() && self.hover.at_caret.as_ref() == Some(&self.status) {
                 self.status = String::from(NO_HOVER_AT_CARET);
             }
@@ -849,7 +974,9 @@ impl App {
                 std::time::Instant::now(),
             );
         }
+        let vim_command_editor = self.vim_command_editor();
         self.recording_file_switches(|app| app.handle_mouse_inner(m));
+        self.cancel_vim_command_left_behind(vim_command_editor);
         self.drop_unkeyed_palette_macro_keys();
         self.trim_auto_indents();
     }
@@ -1289,6 +1416,9 @@ impl App {
             Bar::SourceControl => {
                 self.source_control.scroll_to_bar_y(row);
             }
+            Bar::RunDebug => {
+                self.run_debug.scroll_to_bar_y(row);
+            }
             Bar::Testing => {
                 self.testing.scroll_to_bar_y(row);
             }
@@ -1420,10 +1550,10 @@ impl App {
             && !self.popup_open()
             && self.context_menu.is_none()
         {
-            if self
+            if let Some(hit) = self
                 .editor_find
                 .as_mut()
-                .is_some_and(|f| f.click_at(m.column, m.row))
+                .and_then(|f| f.click_at(m.column, m.row))
             {
                 // The bar takes the keys only while the editor has focus, so
                 // a click on it from the terminal or the side bar moves focus
@@ -1431,15 +1561,27 @@ impl App {
                 if self.focus != Pane::Editor {
                     self.focus_pane(Pane::Editor);
                 }
+                match hit {
+                    crate::widgets::editor_find::EditorFindClick::Handled => {}
+                    crate::widgets::editor_find::EditorFindClick::ToggleOpt(toggle) => {
+                        self.toggle_editor_find_opt(toggle);
+                    }
+                    crate::widgets::editor_find::EditorFindClick::ToggleInSelection => {
+                        self.toggle_editor_find_in_selection();
+                    }
+                }
                 return;
             }
             // The terminal find bar closes whenever the terminal loses
             // focus, so a click on it always comes with focus already there.
-            if self
+            if let Some(hit) = self
                 .terminal_find
                 .as_mut()
-                .is_some_and(|f| f.click_at(m.column, m.row))
+                .and_then(|f| f.click_at(m.column, m.row))
             {
+                if let crate::widgets::editor_find::EditorFindClick::ToggleOpt(toggle) = hit {
+                    self.toggle_terminal_find_opt(toggle);
+                }
                 return;
             }
         }
@@ -2182,9 +2324,53 @@ impl App {
         let in_editor_scrollbar = rect_contains(self.editor.last_scrollbar, m.column, m.row);
         let in_editor_hscrollbar = rect_contains(self.editor.last_hscrollbar, m.column, m.row);
 
+        if let Some(popup) = self.thinking_popup.as_mut()
+            && rect_contains(popup.last_area, m.column, m.row)
+        {
+            match m.kind {
+                MouseEventKind::ScrollDown => {
+                    popup.scroll_by(3);
+                    return;
+                }
+                MouseEventKind::ScrollUp => {
+                    popup.scroll_by(-3);
+                    return;
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if popup
+                        .more_note_rect()
+                        .is_some_and(|r| rect_contains(r, m.column, m.row))
+                    {
+                        popup.follow_tail();
+                    } else if popup
+                        .earlier_note_rect()
+                        .is_some_and(|r| rect_contains(r, m.column, m.row))
+                    {
+                        popup.jump_to_top();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         // The wheel over a hover scrolls its text rather than dismissing it
         // (#1254): a long docstring's Returns/Raises sit below the box.
         if let Some(popup) = self.hover.popup.as_mut()
+            && rect_contains(popup.last_area, m.column, m.row)
+        {
+            match m.kind {
+                MouseEventKind::ScrollDown => {
+                    popup.scroll_by(3);
+                    return;
+                }
+                MouseEventKind::ScrollUp => {
+                    popup.scroll_by(-3);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if let Some(popup) = self.ui_tooltip.as_mut()
             && rect_contains(popup.last_area, m.column, m.row)
         {
             match m.kind {
@@ -2205,6 +2391,7 @@ impl App {
             // browser's status bar does.
             if in_editor
                 && let Some(md) = self.editor.markdown_preview.as_ref()
+                && md.links.focused.is_none()
                 && let Some(i) = md.link_at(m.column, m.row)
             {
                 self.status = format!("{} (click to follow)", md.links.links[i].dest);
@@ -3007,6 +3194,13 @@ impl App {
                 }
                 if in_tree && self.sidebar_view == SidebarView::RunDebug {
                     self.focus_pane(Pane::Tree);
+                    if self.run_debug.debug_active
+                        && rect_contains(self.run_debug.last_scrollbar, m.column, m.row)
+                    {
+                        self.run_debug.scroll_to_bar_y(m.row);
+                        self.gesture = Some(Gesture::Scrollbar(Bar::RunDebug));
+                        return;
+                    }
                     if let Some((index, remove)) = self.run_debug.breakpoint_at(m.column, m.row) {
                         self.breakpoint_list_click(index, remove);
                         return;
@@ -3411,7 +3605,7 @@ impl App {
                             data.cur_row = r;
                             data.cur_col = c;
                             if was_here && editable && view.editing.is_none() {
-                                let value = view.sheets[current].cell(r, c).to_string();
+                                let value = view.sheets[current].cell_value(r, c).to_string();
                                 let cursor = value.len();
                                 view.editing = Some(crate::sheet::CellEdit { value, cursor });
                             }
@@ -3554,13 +3748,19 @@ impl App {
                         match hit {
                             CommentHit::Ignore => self.ignore_comment_box(id),
                             CommentHit::Reply | CommentHit::Body => {
-                                let keep = self.editor.comment_focus.take().filter(|f| f.id == id);
-                                let mut focus =
-                                    keep.unwrap_or(crate::widgets::editor::CommentFocus {
-                                        id,
-                                        reply: String::new(),
-                                        cursor: 0,
-                                    });
+                                // Only this box's own focus is reused; another
+                                // box's draft is kept and this one's comes back.
+                                let mut focus = if self
+                                    .editor
+                                    .comment_focus
+                                    .as_ref()
+                                    .is_some_and(|f| f.id == id)
+                                {
+                                    self.editor.comment_focus.take().expect("checked")
+                                } else {
+                                    self.editor.release_comment_focus();
+                                    self.editor.focus_for_comment(id)
+                                };
                                 if hit == CommentHit::Reply {
                                     let text_x = self.editor.last_inner.x
                                         + self.editor.last_gutter_width
@@ -3578,19 +3778,18 @@ impl App {
                         return;
                     }
                     // Any other editor press releases a focused reply field.
-                    if self.editor.comment_focus.is_some() {
-                        self.editor.comment_focus = None;
-                    }
+                    self.editor.release_comment_focus();
                     // Gutter play glyph: run the test fn defined on the
                     // clicked line (VS Code's run bead); Alt+click debugs it
                     // instead. Sits in the sign margin one cell left of the
                     // fold chevron, checked before the editor-body Alt+click
                     // caret so the modifier never adds a caret here.
-                    if let Some(name) = self.editor.test_glyph_at(m.column, m.row) {
+                    if let Some((name, line)) = self.editor.test_glyph_with_line_at(m.column, m.row)
+                    {
                         if m.modifiers.contains(KeyModifiers::ALT) {
                             self.debug_named_test(name);
                         } else {
-                            self.run_named_test(name);
+                            self.run_named_test_at(name, Some(line));
                         }
                         return;
                     }
@@ -3886,7 +4085,7 @@ impl App {
                             }
                         }
                         SidebarView::Search => self.search.scroll_down(3),
-                        SidebarView::RunDebug => {}
+                        SidebarView::RunDebug => self.run_debug.scroll_by(3),
                         SidebarView::Extensions => self.extensions.scroll_down(3),
                         SidebarView::Testing => self.testing.scroll_down(3),
                         SidebarView::CodeQL => self.codeql.scroll_down(3),
@@ -3962,7 +4161,7 @@ impl App {
                             }
                         }
                         SidebarView::Search => self.search.scroll_up(3),
-                        SidebarView::RunDebug => {}
+                        SidebarView::RunDebug => self.run_debug.scroll_by(-3),
                         SidebarView::Extensions => self.extensions.scroll_up(3),
                         SidebarView::Testing => self.testing.scroll_up(3),
                         SidebarView::CodeQL => self.codeql.scroll_up(3),

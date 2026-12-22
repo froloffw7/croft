@@ -26,12 +26,22 @@ pub struct CompletionItem {
     pub additional_edits: Vec<TextSpanEdit>,
     /// The item's documentation, Markdown or plain text as the server sent
     /// it, for the popup's details pane (#1527).
-    pub documentation: Option<String>,
+    pub documentation: Option<lsp_types::MarkupContent>,
     /// The item as the server listed it, `data` and all, when the server
     /// resolves items lazily and the list left its imports out (#928):
     /// vtsls sends an auto-import only from `completionItem/resolve`, which
     /// the accept sends this back for.
-    pub resolve: Option<Arc<lsp_types::CompletionItem>>,
+    pub resolve: Option<Arc<ListedItem>>,
+}
+
+/// A completion item kept whole for `completionItem/resolve` (#928), with
+/// the server that listed it. The resolve goes back to that server: a
+/// sibling that finished installing after the list opened can sort ahead
+/// of it (#1119), and that sibling does not know the item's `data`.
+#[derive(Debug, Default)]
+pub struct ListedItem {
+    pub server: String,
+    pub item: lsp_types::CompletionItem,
 }
 
 /// A completion reply. A `completionItem/resolve` reply is one too, its
@@ -113,14 +123,10 @@ impl LspManager {
         })
     }
 
-    /// Ask the completion server for the rest of an item it listed (#928).
-    /// The reply comes through [`Self::drain_completion`] with this id, its
-    /// one item the resolved one, or none when the server failed.
-    pub fn request_completion_resolve(
-        &mut self,
-        path: PathBuf,
-        item: Arc<lsp_types::CompletionItem>,
-    ) -> u64 {
+    /// Ask the server that listed `item` for the rest of it (#928). The
+    /// reply comes through [`Self::drain_completion`] with this id, its one
+    /// item the resolved one, or none when the server failed.
+    pub fn request_completion_resolve(&mut self, path: PathBuf, item: Arc<ListedItem>) -> u64 {
         self.send_request(|request_id| Cmd::ResolveCompletion {
             request_id,
             path,
@@ -174,10 +180,11 @@ impl LspManager {
             return false;
         };
         self.capability_support.lock().is_ok_and(|support| {
-            support
-                .document_roots
-                .get(path)
-                .is_some_and(|root| support.inline_completion.contains(&(lang, root.clone())))
+            support.document_roots.get(path).is_some_and(|root| {
+                support
+                    .inline_completion
+                    .contains(&(self.server_language(lang), root.clone()))
+            })
         })
     }
 
@@ -193,7 +200,9 @@ impl LspManager {
             support
                 .document_roots
                 .insert(path.to_path_buf(), root.clone());
-            support.inline_completion.insert((lang, root));
+            support
+                .inline_completion
+                .insert((self.server_language(lang), root));
         }
     }
 
@@ -206,7 +215,10 @@ impl LspManager {
         let lang = path_to_language(path)?;
         let support = self.capability_support.lock().ok()?;
         let root = support.document_roots.get(path)?.clone();
-        support.completion_triggers.get(&(lang, root)).cloned()
+        support
+            .completion_triggers
+            .get(&(self.server_language(lang), root))
+            .cloned()
     }
 
     /// Test hook: `path` is open at its directory, whose completion server
@@ -223,7 +235,7 @@ impl LspManager {
                 .insert(path.to_path_buf(), root.clone());
             support
                 .completion_triggers
-                .insert((lang, root), triggers.to_string());
+                .insert((self.server_language(lang), root), triggers.to_string());
         }
     }
 }
@@ -242,12 +254,12 @@ impl WorkerState {
             return;
         };
         let lang = doc.language;
-        let root = doc.project_root.clone();
+        let key = doc.client_key();
         // Re-probe so a server installed since the file was opened (e.g. the
         // managed vtsls finishing its lazy background install) is picked up
         // without reopening the file. Cheap once the list is non-empty.
-        self.ensure_clients(lang, &root).await;
-        let Some(clients) = self.clients.get(&(lang, root)) else {
+        self.ensure_clients(key.0, &key.1).await;
+        let Some(clients) = self.clients.get(&key) else {
             return;
         };
         let picked = clients
@@ -284,7 +296,7 @@ impl WorkerState {
             };
             let resp = client.completion(uri, line, character, trigger).await;
             drop(client);
-            let convert = |item| listed_item(item, resolves);
+            let convert = |item| listed_item(item, &server_name, resolves);
             let (is_incomplete, items): (Option<bool>, Vec<CompletionItem>) = match resp {
                 Ok(Some(CompletionResponse::Array(items))) => {
                     (None, items.into_iter().map(convert).collect())
@@ -329,25 +341,38 @@ impl WorkerState {
         });
     }
 
-    /// Send `completionItem/resolve` to the server `request_completion`
-    /// asks, the one that listed the item (#928), and its answer back as a
-    /// one-item completion reply, with no item when the server failed.
+    /// Send `completionItem/resolve` to the server that listed the item
+    /// (#928), and its answer back as a one-item completion reply, with no
+    /// item when the server failed. Not the server that completes first now:
+    /// a sibling installed since the list opened can sort ahead (#1119).
     pub(super) async fn resolve_completion(
         &mut self,
         request_id: u64,
         path: PathBuf,
-        item: Arc<lsp_types::CompletionItem>,
+        item: Arc<ListedItem>,
         tx: &std_mpsc::Sender<CompletionResult>,
     ) {
-        let Ok((server_name, client_arc)) =
-            self.pick_server(&path, |c| c.supports_completion).await
-        else {
+        let Some(doc) = self.docs.get(&path) else {
             return;
         };
+        let key = doc.client_key();
+        let Some(client_arc) = self
+            .clients
+            .get(&key)
+            .and_then(|clients| clients.iter().find(|c| c.name == item.server))
+            .map(|c| c.client.clone())
+        else {
+            log_file::log(&format!(
+                "completion_resolve id={request_id} dropped: lsp[{}] that listed the item is not running",
+                item.server
+            ));
+            return;
+        };
+        let server_name = item.server.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
             let mut client = client_arc.lock().await.requests();
-            let items = match client.completion_resolve((*item).clone()).await {
+            let items = match client.completion_resolve(item.item.clone()).await {
                 Ok(item) => vec![into_item(item)],
                 Err(e) => {
                     log_file::log(&format!(
@@ -376,10 +401,9 @@ impl WorkerState {
         let Some(doc) = self.docs.get(&path) else {
             return;
         };
-        let lang = doc.language;
-        let root = doc.project_root.clone();
-        self.ensure_clients(lang, &root).await;
-        let Some(clients) = self.clients.get(&(lang, root)) else {
+        let key = doc.client_key();
+        self.ensure_clients(key.0, &key.1).await;
+        let Some(clients) = self.clients.get(&key) else {
             return;
         };
         // Every server that advertises the capability, in registration order.
@@ -392,6 +416,7 @@ impl WorkerState {
             .map(|c| (c.name.clone(), c.client.clone()))
             .collect();
         if candidates.is_empty() {
+            let lang = key.0;
             log_file::log(&format!(
                 "signatureHelp request id={request_id} dropped: no client advertises signature_help_provider for {lang:?}"
             ));
@@ -503,8 +528,11 @@ pub(super) fn into_item(item: lsp_types::CompletionItem) -> CompletionItem {
         .map(text_edit_to_span)
         .collect();
     let documentation = item.documentation.map(|d| match d {
-        lsp_types::Documentation::String(s) => s,
-        lsp_types::Documentation::MarkupContent(m) => m.value,
+        lsp_types::Documentation::String(value) => lsp_types::MarkupContent {
+            kind: MarkupKind::PlainText,
+            value,
+        },
+        lsp_types::Documentation::MarkupContent(m) => m,
     });
     // A server that puts the signature only in `labelDetails` (#1527)
     // still gets it shown: its `detail` (the suffix after the label, often
@@ -534,12 +562,21 @@ pub(super) fn into_item(item: lsp_types::CompletionItem) -> CompletionItem {
     }
 }
 
-/// [`into_item`] for an item of a list, kept whole for
-/// `completionItem/resolve` when its server `resolves` items and the list
+/// [`into_item`] for an item of a list from `server`, kept whole for
+/// `completionItem/resolve` when that server `resolves` items and the list
 /// left its imports out (#928).
-pub(super) fn listed_item(item: lsp_types::CompletionItem, resolves: bool) -> CompletionItem {
+pub(super) fn listed_item(
+    item: lsp_types::CompletionItem,
+    server: &str,
+    resolves: bool,
+) -> CompletionItem {
     let imports = item.additional_text_edits.as_ref();
-    let resolve = (resolves && imports.is_none_or(Vec::is_empty)).then(|| Arc::new(item.clone()));
+    let resolve = (resolves && imports.is_none_or(Vec::is_empty)).then(|| {
+        Arc::new(ListedItem {
+            server: server.to_string(),
+            item: item.clone(),
+        })
+    });
     CompletionItem {
         resolve,
         ..into_item(item)

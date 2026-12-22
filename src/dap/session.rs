@@ -43,10 +43,13 @@ pub use running_set::DebugSessions;
 pub use start_requests::AdapterKind;
 pub use start_requests::delve_test_request;
 pub use start_requests::delve_zero_config_request;
+pub use start_requests::is_rust_lldb_target;
 pub use start_requests::launch_request;
 pub use start_requests::lldb_launch_request;
 pub use start_requests::lldb_test_launch_request;
 pub use start_requests::pytest_debug_launch_request;
+pub use start_requests::rust_lldb_init_commands;
+pub use start_requests::with_lldb_init_commands;
 use start_requests::*;
 pub use stepping::StepInTargetsAsk;
 use stepping::*;
@@ -96,6 +99,12 @@ pub enum DapEvent {
         /// False when the adapter rejected the expression (`success: false`),
         /// so a watch row can render `<not available>` instead of the error.
         success: bool,
+    },
+    /// A `setVariable` or `setExpression` request resolved (#976).
+    VariableSet {
+        name: String,
+        value: String,
+        error: Option<String>,
     },
     /// What an `exception` stop threw (#864), from the `exceptionInfo`
     /// response: `ModuleNotFoundError: No module named 'requests'`.
@@ -168,6 +177,16 @@ pub struct Variable {
     pub evaluate_name: Option<String>,
 }
 
+/// The container and optional source expression of a variable in a particular
+/// paused frame. Adapters can reuse the same ids on the very next stop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VariableTarget {
+    pub name: String,
+    parent_ref: i64,
+    expression: Option<String>,
+    inspection: u64,
+}
+
 /// One running debug session.
 pub struct DapSession {
     transport: DapTransport,
@@ -224,6 +243,12 @@ pub struct DapSession {
     /// In-flight `evaluate` requests: request `seq` -> (context, expression), so
     /// the response can be turned into an [`DapEvent::Evaluated`].
     pending_evals: std::collections::HashMap<i64, (String, String)>,
+    /// Distinguishes frames, including across simultaneous debug sessions.
+    inspection: u64,
+    pending_scopes: Option<i64>,
+    pending_sets: std::collections::HashMap<i64, VariableTarget>,
+    /// Re-evaluate watches once per frame, not for each variables response.
+    watches_dirty: bool,
     /// The `seq` of the `exceptionInfo` request the current exception stop
     /// sent (#864). Only its reply names what was thrown: a resume, a newer
     /// stop or the end of the session clears it, so a reply that lands

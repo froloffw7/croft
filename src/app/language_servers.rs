@@ -30,6 +30,7 @@ mod workspace_symbols;
 pub(super) use breadcrumbs::breadcrumb_symbol_chain;
 #[cfg(test)]
 pub(super) use breadcrumbs::sibling_symbols;
+pub(super) use breadcrumbs::{BreadcrumbCacheKey, StickyCacheKey};
 pub(super) use hover_text::compose_hover;
 pub(super) use hover_text::format_diagnostics;
 pub(super) use outline::syntax_kind_of;
@@ -94,6 +95,22 @@ pub(super) struct LspState {
     /// servers are restarted once it ends. Only a remote-launched croft
     /// ever sets it.
     pub(super) paused_for_build: bool,
+    /// Debounced heavy decoration RPCs (`semanticTokens`, `inlayHint`,
+    /// `documentLink`, `foldingRange`, `documentColor`) queued on edits so
+    /// rapid typing sends `didChange` immediately without spawning 5 full-file
+    /// RPCs on every keystroke. Tuple is `(seq, hint_start, hint_end,
+    /// hint_partial, queued_at)`.
+    #[cfg(not(test))]
+    pub(super) pending_decorations: std::collections::HashMap<
+        PathBuf,
+        (u64, u32, lsp_types::Position, bool, std::time::Instant),
+    >,
+    /// Last viewport window `(seq, start_line, end_line)` requested for
+    /// partial inlay hints on large files (`> 400` lines), so scrolling near
+    /// the edge triggers an incremental range query without re-querying the
+    /// whole file.
+    #[cfg(not(test))]
+    pub(super) inlay_viewport: std::collections::HashMap<PathBuf, (u64, u32, u32)>,
 }
 
 /// The inputs of the last full [`App::sync_lsp`] and the `last_seen` it
@@ -108,6 +125,9 @@ pub(super) struct LspSynced {
     /// The file a proposal check held back (#347), and its `last_seen`
     /// entry then.
     pub(super) held: Option<(PathBuf, Option<u64>)>,
+    /// The file an in-flight non-primary split format held back (#1089), and
+    /// its `last_seen` entry then.
+    pub(super) format_held: Option<(PathBuf, Option<u64>)>,
     /// How many files `last_seen` held: with the entries above, it was
     /// exactly those.
     pub(super) seen: usize,
@@ -129,6 +149,10 @@ impl LspState {
             questions: std::collections::VecDeque::new(),
             question: None,
             paused_for_build: false,
+            #[cfg(not(test))]
+            pending_decorations: std::collections::HashMap::new(),
+            #[cfg(not(test))]
+            inlay_viewport: std::collections::HashMap::new(),
         }
     }
 

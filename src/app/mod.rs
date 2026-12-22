@@ -10,8 +10,6 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{
-    Terminal,
-    backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -919,10 +917,22 @@ enum MenuAction {
     CopyDebugExpression(String),
     /// VARIABLES row: watch its `evaluateName`.
     AddDebugWatch(String),
+    /// VARIABLES row: edit its value via DAP `setVariable` / `setExpression` (#976).
+    SetDebugVariable {
+        target: crate::dap::session::VariableTarget,
+        value: String,
+    },
     /// WATCH row: stop watching expression `index`.
     RemoveDebugWatch(usize),
     /// CALL STACK row: copy the whole stack, a frame a line.
     CopyCallStack,
+    /// PROBLEMS row: copy `file:line:col: severity: message [source]` (#1104).
+    CopyProblem {
+        path: PathBuf,
+        item: crate::widgets::problems::ProblemItem,
+    },
+    /// PROBLEMS row: copy the diagnostic's full message text (#1104).
+    CopyProblemMessage(String),
     /// PROBLEMS row: have the navigator fix this diagnostic as a streamed,
     /// cancellable edit (#374).
     FixProblemWithNavigator {
@@ -953,9 +963,6 @@ enum MenuAction {
     /// Settings gear → "Color Theme": replace the gear menu with the theme
     /// picker (the list of themes with a check on the active one).
     OpenThemePicker,
-    /// Theme picker entry: switch the IDE color theme to `theme`, persist it,
-    /// re-emit the session background, and re-bake the icon images.
-    SetTheme(crate::theme::Theme),
     /// Explorer "Views and More Actions" (⋯) entry: flip the visibility of one
     /// stacked sub-view (Open Editors / Folders / Outline / Timeline / Rust
     /// Dependencies) and persist the choice.
@@ -1287,9 +1294,11 @@ enum PromptKind {
 struct Prompt {
     label: String,
     buffer: String,
-    /// Caret as a char index into `buffer`; `usize::MAX` is the end, which is
-    /// where every prompt opens (read it through [`Prompt::caret`]).
+    /// Caret as a char index into `buffer`. `usize::MAX` is the end.
     caret: usize,
+    /// The other end of a selection, also in chars. A rename opens with
+    /// its name selected, ready for typing or pasting a replacement.
+    anchor: Option<usize>,
     kind: PromptKind,
     target_dir: PathBuf,
     error: Option<String>,
@@ -1457,6 +1466,16 @@ pub struct ClosedTab {
     pub scroll: usize,
 }
 
+/// An active asciicast v2 terminal recording (#356, #961), pinned to the
+/// terminal pane (`pane_uid`) that started it so focusing or opening another
+/// terminal never splices unrelated output into the cast.
+pub(super) struct SessionRecording {
+    pub(super) rec: crate::asciicast::Recorder,
+    pub(super) file: std::fs::File,
+    pub(super) started: std::time::Instant,
+    pub(super) pane_uid: u64,
+}
+
 /// A terminal pane parked by close for the undo-close grace window: the
 /// live pane, the slot it occupied (so restore puts it back where it was),
 /// and when it was closed (for expiry).
@@ -1533,14 +1552,36 @@ pub struct App {
     /// The Explorer's OUTLINE section, stacked below the file tree: the active
     /// editor's `documentSymbol` tree. See [`OutlinePanel`].
     pub outline: OutlinePanel,
+    /// Cached keys for the active editor's breadcrumbs and sticky-scroll
+    /// headers so steady-state frames skip rebuilding them (#2062).
+    breadcrumbs_cache: Option<language_servers::BreadcrumbCacheKey>,
+    sticky_cache: Option<language_servers::StickyCacheKey>,
     /// The Explorer's TIMELINE section: the active file's git history, fetched
     /// off-thread via [`crate::git::file_history`]. See [`TimelinePanel`].
     pub timeline: TimelinePanel,
     /// The Explorer's AGENT LANE section (#345).
     pub agent_lane_panel: crate::widgets::agent_lane::AgentLanePanel,
-    /// Per lane file, the `+n −m` its row shows and what it was counted
-    /// from: (reviewed snapshot, last agent write, disk mtime).
-    lane_change_counts: std::collections::HashMap<PathBuf, (LaneCountKey, Option<(usize, usize)>)>,
+    /// Per `(agent, path)` lane file, the `+n −m` its row shows and the
+    /// baseline/disk state it was counted from.
+    lane_change_counts: std::collections::HashMap<(String, PathBuf), LaneChangeEntry>,
+    lane_count_job: Option<LaneCountJob>,
+    /// The AGENT LANE was drawn without its counts while a launch was still
+    /// drawing its first frame; `sync_explorer_panels` asks for the frame
+    /// that adds them.
+    lane_counts_deferred: bool,
+    /// An open tab's last-saved text, kept by the sweep just before it
+    /// reloaded an external write, until the write's event is attributed
+    /// (#1051): for an agent's first write it is the exact record of what
+    /// the file held before. Keyed by [`pre_agent_key`].
+    pre_agent_buffers: std::collections::HashMap<PathBuf, Vec<u8>>,
+    pre_agent_dirs: Option<AgentDirectories>,
+    /// Implicit-baseline reads on jobs (#1051), settled by
+    /// `poll_pre_agent_reads`.
+    pre_agent_jobs: Vec<PreAgentJob>,
+    pending_ledgers: std::collections::HashMap<String, crate::agent_lane::AgentLedger>,
+    /// Names each implicit-baseline read, so its result lands only on the
+    /// row it was started for.
+    pre_agent_token: u64,
     /// The Explorer's DEPENDENCIES section: the workspace's packages, resolved
     /// off-thread per detected ecosystem. See [`DependenciesPanel`].
     pub dependencies: DependenciesPanel,
@@ -1672,9 +1713,25 @@ pub struct App {
     /// Latch set while a save is waiting on a format reply. `drain_lsp_format`
     /// consumes it to write the (now formatted) buffer to disk.
     save_after_format: Option<PathBuf>,
-    /// The project's Prettier formatting the active file (#1255), whose
+    /// Specific tab instance (`Editor::buffer_id`) that `save_after_format`
+    /// targets, so formatting a dirty inactive split never reads or writes a
+    /// clean copy of the same file in another split (#1089). `None` falls back
+    /// to path lookup.
+    save_after_format_buffer: Option<u64>,
+    /// True when `save_after_format` was armed by focus-change auto-save rather
+    /// than an explicit Cmd+S, so completing it uses auto-save semantics
+    /// (#1089, #1455).
+    save_after_format_auto: bool,
+    /// Additional dirty tabs `(buffer_id, path)` queued for format-then-save
+    /// by focus-change auto-save when multiple eligible tabs lose focus
+    /// together (#1089).
+    auto_format_save_queue: std::collections::VecDeque<(u64, PathBuf)>,
+    /// The project's Prettier formatting the target tab (#1255), whose
     /// reply completes a deferred save like an LSP format reply does.
     prettier_job: Option<crate::prettier::Job>,
+    /// Specific tab instance (`Editor::buffer_id`) that `prettier_job` was
+    /// started for (#1089).
+    prettier_job_buffer: Option<u64>,
 
     /// When a format-on-save stops waiting on its formatter and writes the
     /// file unformatted (#1491). Set with `save_after_format`.
@@ -1716,6 +1773,15 @@ pub struct App {
     /// for (#1556), and where `git log` sends it. Kept once the card shows,
     /// so the card stays while the pointer moves along the annotation.
     blame_hover: Option<(String, std::sync::mpsc::Receiver<Result<String, String>>)>,
+    /// Off-thread HEAD and index reads shared by the open tabs.
+    git_gutter_rx: std::sync::mpsc::Receiver<scm::GutterReply>,
+    /// Sender paired with [`Self::git_gutter_rx`].
+    git_gutter_tx: std::sync::mpsc::Sender<scm::GutterReply>,
+    /// Identity of the most recently dispatched gutter batch.
+    git_gutter_gen: u64,
+    /// Outstanding gutter reads. A stale read stays registered with
+    /// `None` until it returns so another sweep cannot duplicate it.
+    git_gutter_in_flight: std::collections::HashMap<(PathBuf, &'static str), Option<u64>>,
     /// The network git operation in flight (push, pull, fetch, clone...),
     /// named for the status line, the folder whose repository Source
     /// Control showed when it started, and where its finisher arrives. One
@@ -1799,19 +1865,34 @@ pub struct App {
     /// TIMELINE once the snapshot actually exists on disk.
     history_done_rx: std::sync::mpsc::Receiver<PathBuf>,
     history_done_tx: std::sync::mpsc::Sender<PathBuf>,
-    /// The whole-project check in flight, if one is (#256). Its result is
-    /// where it ran and what the process did; the `io::Result` carries a
-    /// spawn failure separately from a run that produced output, because
-    /// those need different messages. While it runs, a second invocation
-    /// says so rather than stacking compilers; one whose thread crashed is
-    /// no longer running (#2562).
-    #[allow(clippy::type_complexity)]
-    project_check: Option<crate::jobs::Job<(PathBuf, std::io::Result<std::process::Output>)>>,
+    /// The whole-project check in flight, if one is (#256, #1105). While it
+    /// runs, an explicit invocation says so rather than stacking compilers and
+    /// saves coalesce via `project_check_auto_due` into one follow-up run; one
+    /// whose thread crashed is no longer running (#2562).
+    project_check: Option<crate::jobs::Job<ProjectCheckDone>>,
+    /// Whether the in-flight check should announce its outcome on the status
+    /// line: true for explicit `Problems: Check Whole Project` asks (including
+    /// when asked while an automatic run is already in flight), false for
+    /// background auto-runs (#1105).
+    project_check_announce: bool,
+    /// When the next debounced automatic whole-project check may start
+    /// (#1105): armed at workspace open (its thread then looks for a
+    /// `tsconfig.json`) and on saving a TypeScript/JavaScript/JSON file under
+    /// the root. Multiple saves before firing — or while a check is already
+    /// running — coalesce into one follow-up run.
+    project_check_auto_due: Option<std::time::Instant>,
+    /// Whether the current workspace exceeded `project_check_auto_limit` under
+    /// `auto` mode (#1105), so later saves do not re-walk a huge tree until
+    /// the workspace changes or the mode leaves `auto`.
+    project_check_auto_too_large: bool,
+    /// File-count cap for unasked `auto` runs (normally
+    /// [`Self::PROJECT_CHECK_AUTO_MAX_FILES`]; overridable in tests).
+    project_check_auto_limit: usize,
     /// How many rows the last sweep produced (#256), counted before its
     /// items join a store shared with every other producer.
     project_check_rows: usize,
     /// Whether the sweep may run unasked (#256): `auto`, `on` or `off`.
-    /// Read at startup; an unrecognised value behaves as `auto`.
+    /// Only an explicit user setting enables automatic execution.
     problems_project_scope: String,
     /// What gcc/clang-shaped build messages count their column in
     /// (`build_column_unit`), applied when a scan installs its rows.
@@ -1843,8 +1924,16 @@ pub struct App {
     /// never land in the new folder's list (#2573).
     deps_fetch: Option<crate::jobs::Job<Vec<Dependency>>>,
     /// The workspace root DEPENDENCIES was detected/fetched for, so detection
-    /// and the fetch fire once per root (re-fired by Make Root / re-root).
+    /// and the fetch fire once per root (re-fired by Make Root / re-root or
+    /// manifest changes, #1074).
     deps_fetched: Option<PathBuf>,
+    /// Debounced deadline to refresh DEPENDENCIES after external manifest or
+    /// lockfile writes on disk (#1074).
+    deps_refresh_at: Option<std::time::Instant>,
+    /// True when a manifest/lockfile refresh arrived while `deps_fetch` was
+    /// already running for the current root, so one fresh lookup runs after
+    /// the in-flight process finishes instead of stacking concurrent jobs (#1074).
+    deps_refetch_queued: bool,
     /// Push-to-talk voice input (Termux OSK mic): the live session, whose
     /// result `drain_voice` reads and which a second mic tap cancels.
     voice_handle: Option<crate::voice::VoiceHandle>,
@@ -1891,6 +1980,9 @@ pub struct App {
     /// session fill); `Color::Reset` surfaces follow the session bg for free.
     /// Toggled from the activity-bar gear menu; persisted via `crate::prefs`.
     theme: crate::theme::Theme,
+    /// The theme active when the Color Theme picker opened (#1036), so live
+    /// preview can revert to it on Esc, click outside, or losing window focus.
+    theme_preview_origin: Option<crate::theme::Theme>,
     focus: Pane,
     show_tree: bool,
     show_terminal: bool,
@@ -2096,10 +2188,6 @@ pub struct App {
     /// Keyed by document: switching to another PDF starts fresh - a reader's
     /// first gesture there is not a repeat.
     last_pdf_wheel: Option<(std::time::Instant, i32, Option<PathBuf>)>,
-    /// One-shot consent to overwrite FORMULA cells on the next xlsx
-    /// save (#178/#194): armed by the save that held them back, distinct
-    /// from `force_save_armed` (the disk-conflict consent).
-    formula_overwrite_armed: bool,
     /// The activity-bar count badges, indexed by [`ActivityIcon`] (VS Code's
     /// `activityBarBadge`): unsaved files on the Explorer, Source Control
     /// changes, forwarded ports on Remote and failed tests on Testing (see
@@ -2339,6 +2427,14 @@ pub struct App {
     /// is retried every [`App::HOT_EXIT_DELAY`], not every frame. `None`
     /// once a write lands.
     hot_exit_retry_at: Option<std::time::Instant>,
+    /// When a failed `afterDelay` auto-save may be tried again: backs off by
+    /// [`App::AUTO_SAVE_DELAY`] so a disk error leaves `next_idle_wait` bounded
+    /// rather than spinning on an expired edit deadline.
+    auto_save_retry_at: Option<std::time::Instant>,
+    /// When a watched test rerun blocked by an unavailable runner may probe
+    /// for a runner again, keeping `next_idle_wait` off a 0 ms spin without
+    /// discarding the queued rerun.
+    test_watch_runner_retry_at: Option<std::time::Instant>,
     /// Backups of crofts that are gone whose text this croft restored
     /// (#862). Removed once its own backup holds that text, so a write that
     /// fails never leaves the text in memory only.
@@ -2409,6 +2505,9 @@ pub struct App {
     /// without recomputing layout outside of `render`.
     sidebar_splitter_x: Option<u16>,
     terminal_splitter_y: Option<u16>,
+    /// Last rendered outer rect of the bottom panel (for splitter hit-testing
+    /// when Left/Right/Justify extends the panel under a side bar, #1429).
+    last_panel_area: Option<Rect>,
     /// Every draggable seam between editor groups, as laid out by the most
     /// recent render. Empty when unsplit. Drives both the focus-on-click guard
     /// (a press on a seam must not steal focus) and the seam-drag hit-test, for
@@ -2587,6 +2686,9 @@ pub struct App {
     screen_reader_command: Option<String>,
     announcer: crate::a11y::Announcer,
     announce_pos: Option<(u16, u16)>,
+    /// Hardware cursor position placed during the latest [`Self::render`] pass,
+    /// forwarded to [`crate::ansi_backend::CroftScreen::draw_with_scroll`].
+    pub(super) last_frame_cursor: Option<ratatui::layout::Position>,
     /// The latest event screen reader mode reads out whatever has focus
     /// (#1547), numbered so a repeat is still read.
     a11y_event: Option<(u64, String)>,
@@ -2612,6 +2714,9 @@ pub struct App {
     /// `inline_job`: a server that offers them answers for its files.
     inline_lsp: Option<(u64, PathBuf, u64, usize, usize)>,
     inline_asked: Option<(PathBuf, u64, usize, usize)>,
+    /// Pause model requests until this instant after a connection-refused
+    /// failure, cleared on the next toggle or successful answer (#1045).
+    inline_backoff_until: Option<std::time::Instant>,
     inline_next_id: u64,
     /// Where recorded shortcuts are written: the user's keybindings.json,
     /// or under test a scratch file, so a test run never edits the real one.
@@ -2674,6 +2779,9 @@ pub struct App {
     /// The Search list's `(scroll, hits, shown)` when the hint was last read
     /// against it: [`Self::reread_ui_tooltip`] reads it again on a change.
     search_hint_view: (usize, usize, bool),
+    /// Last Problems row-hint state (`hint_state`, Problems tab visible) read
+    /// by [`Self::reread_ui_tooltip`] (#1104).
+    problems_hint_view: ((u64, usize, usize, u16, u16), bool),
     /// The chrome tooltip's final on-screen rect from the most recent render
     /// (after the activity-bar shift / viewport clamp), or `None` when no
     /// tooltip is showing. Read by the post-draw flush so the box can be
@@ -2693,6 +2801,10 @@ pub struct App {
     /// The open peek popup, rendered beside `hover.popup` against the whole
     /// frame; `peek_target` is where Enter jumps.
     peek_popup: Option<crate::widgets::hover_popup::HoverPopup>,
+    /// **Navigator: Show Thinking**: the reasoning popup. Unlike a hover it
+    /// stays open (Esc or the command again closes it) and follows the
+    /// text as it streams in.
+    thinking_popup: Option<crate::widgets::hover_popup::HoverPopup>,
     peek_target: Option<(PathBuf, u32, u32)>,
     /// Peek References (#616): every reference and the one the popup shows.
     /// Up / Down step through them; any close of the popup clears this.
@@ -2765,6 +2877,14 @@ pub struct App {
     /// The `edit_seq` of the tab the in-flight format request was computed
     /// against (#1127): a reply for a buffer typed into since is dropped.
     format_request_seq: Option<u64>,
+    /// Specific tab instance (`Editor::buffer_id`) that the in-flight LSP
+    /// format request targets (#1089).
+    format_request_buffer: Option<u64>,
+    /// File whose LSP text was temporarily overridden by a non-primary split's
+    /// in-flight formatting request (#1089); held back from `sync_lsp` until
+    /// that request settles so the primary split cannot overwrite the server
+    /// mid-format.
+    format_request_held_path: Option<PathBuf>,
     /// VS Code's `editor.formatOnType` (#254): typing a server trigger
     /// character runs onTypeFormatting at the spot. Off by default.
     format_on_type: bool,
@@ -2796,13 +2916,9 @@ pub struct App {
     notes_path: Option<PathBuf>,
     note_box_ids: std::collections::HashMap<u64, String>,
     notes_shown_gen: u64,
-    /// An open asciicast recording (#356): the writer, the file it appends
-    /// to, and when it started. `None` when nothing is being recorded.
-    recording: Option<(
-        crate::asciicast::Recorder,
-        std::fs::File,
-        std::time::Instant,
-    )>,
+    /// An open asciicast recording (#356, #961), pinned to the pane that
+    /// started it. `None` when nothing is being recorded.
+    recording: Option<SessionRecording>,
     /// The terminal size the open recording last wrote (#356). A resize is
     /// an `r` event, and a player that never receives one keeps rendering
     /// the header's size — so a session resized mid-recording plays back
@@ -2985,10 +3101,16 @@ pub struct App {
     overlays: OverlayManager,
     /// VS Code-style Cmd+F in-editor find overlay. None when closed.
     pub editor_find: Option<crate::widgets::editor_find::EditorFind>,
+    /// Mode toggles (`Aa`, `ab`, `.*`, `AB`) owned by the editor find bar,
+    /// kept separate from the Search sidebar so workspace regex mode never
+    /// silently breaks in-file Ctrl+F (#947).
+    pub editor_find_opts: crate::search::SearchOpts,
     /// Cmd+F find-in-terminal overlay: searches the active pane's grid +
     /// scrollback (like iTerm2 / Ghostty scrollback search). Reuses the
     /// editor find widget; the replace row is never shown. None when closed.
     pub terminal_find: Option<crate::widgets::editor_find::EditorFind>,
+    /// Mode toggles (`Aa`, `ab`, `.*`) owned by the terminal find bar (#947).
+    pub terminal_find_opts: crate::search::SearchOpts,
     /// The pane index `terminal_find` opened on. Find is bound to that pane
     /// like quick-select and copy mode: a gesture that activates a sibling
     /// closes it (per-frame invariant in `sync_focus_flags`), so its
@@ -3032,6 +3154,11 @@ pub struct App {
     /// read-modify-write of the session file plus a cwd syscall per pane, so
     /// it is marked here and flushed once per tick instead of inline.
     pub terminal_session_dirty: bool,
+    /// True when startup skipped restoring the terminal session (e.g. `--zen`)
+    /// and the user has not yet revealed, restored, or replaced the terminal
+    /// panel; prevents quit or workspace re-root from pruning the saved record
+    /// with the single deferred placeholder.
+    pub(super) terminal_session_unrestored: bool,
     /// Ctrl+Shift+Y copy mode on the active terminal pane (WezTerm / tmux):
     /// vi keys walk a cursor through the scrollback, v / V / Ctrl+V select,
     /// y copies. None when the mode is off.
@@ -3062,6 +3189,20 @@ pub struct App {
     /// that one scan is skipped (the flag clears with it — the pane's next
     /// ordinary command scans normally).
     watch_published_panes: std::collections::HashSet<u64>,
+    /// Problem batches whose `fileLocation` paths a worker is resolving
+    /// (#1065), as they come back. See [`App::install_scanned_diags`].
+    problem_paths: (
+        std::sync::mpsc::Sender<bottom_panel::ResolvedProblems>,
+        std::sync::mpsc::Receiver<bottom_panel::ResolvedProblems>,
+    ),
+    /// Each pane whose latest batch is still resolving, with that batch's
+    /// ticket. Any install for the pane retires it, so a result that comes
+    /// back late never replaces newer problems.
+    problem_paths_pending: std::collections::HashMap<u64, u64>,
+    /// The last ticket handed out.
+    problem_paths_ticket: u64,
+    /// The problem-paths worker's queue, started with its first batch.
+    problem_paths_jobs: Option<std::sync::mpsc::Sender<bottom_panel::ProblemPathsJob>>,
     /// Broadcast input (Cmd+K I, iTerm2's Cmd+Opt+I): while on, shell-bound
     /// keystrokes and pastes in the terminal go to every pane instead of
     /// just the focused one. Session-scoped; never persisted.
@@ -3197,6 +3338,16 @@ pub struct App {
     /// True while the zoxide popup is picking a folder to ADD to the
     /// workspace (#147) rather than re-rooting; reset on close.
     pub zoxide_add_folder: bool,
+    /// Lists the folder a path typed into the popup names (#949), for the
+    /// newest query: a mount that does not answer holds up only the
+    /// listing stuck on it, without a thread per key piling on.
+    zoxide_path_lister: PathLister,
+    /// Checks the folder an Enter in the popup takes, the highlighted row
+    /// or a typed path, off the input thread (#949), for the newest Enter.
+    zoxide_path_checker: PathChecker,
+    /// The Enter waiting on [`Self::zoxide_path_checker`] (#949); closing
+    /// the popup or editing the text lets go of it.
+    zoxide_path_check: Option<WaitingEnter>,
     pub branch_picker: Option<crate::widgets::branch_picker::BranchPicker>,
     /// Why the branch picker is open, so its Enter dispatches the right
     /// verb (checkout vs merge vs rebase vs delete vs create-from base).
@@ -3253,6 +3404,12 @@ pub struct App {
     /// The AI navigator's seat, pair record, host lock, turn and notes
     /// (see [`agents_collab::PairState`]).
     pair: agents_collab::PairState,
+    /// A comment box to scroll into view on the next frame, once the
+    /// snapshot that holds its new text has been merged.
+    reveal_box: Option<u64>,
+    /// The box whose reply the navigator is answering right now; its footer
+    /// shows a waiting hint until the turn ends.
+    reply_waiting: Option<u64>,
     /// Test seam: the kernel bridge Select Kernel starts, by kernel name
     /// (the real one runs Python).
     #[cfg(test)]
@@ -3275,6 +3432,11 @@ pub struct App {
     /// pane's next scanned command replaces its previous run's diagnostics
     /// (VS Code clears a task's problems when the task re-runs).
     build_diag_files_by_pane: std::collections::HashMap<u64, Vec<PathBuf>>,
+    /// Per-pane map from diagnostic `source` (matcher name) to what last
+    /// produced its rows, so an unrelated command (`ls`, `git status`, `cd`)
+    /// never wipes an earlier build's PROBLEMS (#948).
+    build_diag_producers_by_pane:
+        std::collections::HashMap<u64, std::collections::HashMap<String, BuildProducer>>,
     /// The HEAD a warned Undo Last Commit (#1350) is armed for: a commit
     /// already on its upstream is undone on the second ask at that HEAD.
     undo_pushed_commit_armed: Option<String>,
@@ -3371,7 +3533,7 @@ pub struct MarkdownImageLayout {
 /// every line's syntax spans) runs only when `sig` changes; scrolling reuses
 /// `rgba` and just re-composites the viewport box on top.
 struct MinimapBase {
-    rgba: Vec<u8>,
+    rgba: std::sync::Arc<Vec<u8>>,
     w: u32,
     h: u32,
     /// (path, edit_seq, canvas_w_px, canvas_h_px, bg, lines drawn,
@@ -3662,8 +3824,19 @@ fn seam_shape(dir: editor_layout::SplitDir) -> crate::pointer_shape::PointerShap
     }
 }
 
+/// Set by [`run`] immediately before [`App::new`] on `--zen` launches so the
+/// hidden startup terminal pane starts deferred without moving socket/pane
+/// initialization out of `App::new`.
+#[cfg(not(test))]
+static DEFER_STARTUP_TERMINAL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 impl App {
     pub fn new(root: PathBuf) -> Result<Self> {
+        #[cfg(not(test))]
+        let zen = DEFER_STARTUP_TERMINAL.swap(false, std::sync::atomic::Ordering::AcqRel);
+        #[cfg(test)]
+        let zen = false;
         // Reap any js-debug adapter tree a previous croft left orphaned (a
         // crash or force-quit skips `DapTransport`'s `Drop`, so the server +
         // its detached watchdog get reparented to init and linger). Runs on a
@@ -3773,6 +3946,7 @@ impl App {
         let (project_hint_tx, project_hint_rx) = std::sync::mpsc::channel();
         let (test_jump_tx, test_jump_rx) = std::sync::mpsc::channel();
         let (blame_tx, blame_rx) = std::sync::mpsc::channel();
+        let (git_gutter_tx, git_gutter_rx) = std::sync::mpsc::channel();
         let editor = EditorTabs::new();
         // Bound before the first pane, so that pane's shell carries the
         // socket like every later one. `spawn_with_preamble` reads
@@ -3791,7 +3965,19 @@ impl App {
         };
         let view_bind_error = VIEW_BIND_ERROR.lock().unwrap().take();
         crate::startup_trace::mark("sockets bound");
-        let term = PtyTerminal::new(&root).context("spawning terminal")?;
+        // Persisted layout preferences (Customize Layout popup). Skipped under
+        // test so the suite never reads/writes the developer's ~/.config,
+        // mirroring the theme load above.
+        let layout_prefs = if cfg!(test) {
+            crate::prefs::LayoutPrefs::default()
+        } else {
+            loaded_prefs.layout
+        };
+        let term = if (zen || layout_prefs.hide_terminal_on_start) && !cfg!(test) {
+            PtyTerminal::deferred(&root)
+        } else {
+            PtyTerminal::new(&root).context("spawning terminal")?
+        };
         crate::startup_trace::mark("terminal shell spawned");
 
         // Background git worker: every `git status` / `git status
@@ -3827,14 +4013,6 @@ impl App {
         .ok();
         let fs_watch = FsWatch::spawn(&root, &tree);
         crate::startup_trace::mark("file watcher started");
-        // Persisted layout preferences (Customize Layout popup). Skipped under
-        // test so the suite never reads/writes the developer's ~/.config,
-        // mirroring the theme load above.
-        let layout_prefs = if cfg!(test) {
-            crate::prefs::LayoutPrefs::default()
-        } else {
-            loaded_prefs.layout
-        };
         let session = HostSession::from_env();
         let persistence_warning = remote_persistence_status(session.is_remote, session.persistent);
         let terminal_restore_respawns = session.is_remote;
@@ -3904,7 +4082,11 @@ impl App {
             auto_save_on_focus_change: built.auto_save_on_focus_change,
             last_focus_signature: None,
             save_after_format: None,
+            save_after_format_buffer: None,
+            save_after_format_auto: false,
+            auto_format_save_queue: std::collections::VecDeque::new(),
             prettier_job: None,
+            prettier_job_buffer: None,
 
             format_save_deadline: None,
             outline,
@@ -3912,6 +4094,13 @@ impl App {
             timeline,
             agent_lane_panel: crate::widgets::agent_lane::AgentLanePanel::new(),
             lane_change_counts: std::collections::HashMap::new(),
+            lane_count_job: None,
+            lane_counts_deferred: false,
+            pre_agent_buffers: std::collections::HashMap::new(),
+            pre_agent_dirs: None,
+            pre_agent_jobs: Vec::new(),
+            pending_ledgers: std::collections::HashMap::new(),
+            pre_agent_token: 0,
             dependencies,
             dep_ecosystems,
             explorer_views,
@@ -3923,15 +4112,18 @@ impl App {
             history_done_rx,
             history_done_tx,
             project_check: None,
+            project_check_announce: false,
+            // Armed without looking for a tsconfig.json: that is the check's
+            // own thread's job, once it is due, after the first frame.
+            project_check_auto_due: Self::startup_project_check_due(&built.problems_project_scope),
+            project_check_auto_too_large: false,
+            project_check_auto_limit: Self::PROJECT_CHECK_AUTO_MAX_FILES,
             project_check_rows: 0,
             project_hint_rx,
             project_hint_tx,
             project_check_hinted: false,
-            problems_project_scope: if built.problems_project_scope.is_empty() {
-                String::from("auto")
-            } else {
-                built.problems_project_scope.clone()
-            },
+            problems_project_scope: Self::project_scope_mode(&built.problems_project_scope)
+                .to_string(),
             build_column_unit: crate::build_matchers::ColumnUnit::from_pref(
                 &built.build_column_unit,
             ),
@@ -3948,6 +4140,10 @@ impl App {
             blame_fetched: None,
             blame_fetched_seq: None,
             blame_hover: None,
+            git_gutter_rx,
+            git_gutter_tx,
+            git_gutter_gen: 0,
+            git_gutter_in_flight: std::collections::HashMap::new(),
             git_net_job: None,
             git_view_job: None,
             git_file_lookup: None,
@@ -3983,11 +4179,15 @@ impl App {
             history_restore: None,
             deps_fetch: None,
             deps_fetched: None,
+            deps_refresh_at: None,
+            deps_refetch_queued: false,
             voice_handle: None,
             voice_canceling: false,
             voice_ready: None,
             editor,
             editor_layout: editor_layout::EditorLayout::single(),
+            breadcrumbs_cache: None,
+            sticky_cache: None,
             force_save_armed: false,
             sudo_save_armed: None,
             pending_sudo_saves: Vec::new(),
@@ -4007,6 +4207,7 @@ impl App {
             } else {
                 built.theme()
             },
+            theme_preview_origin: None,
             focus: Pane::Tree,
             show_tree: true,
             show_terminal: !layout_prefs.hide_terminal_on_start,
@@ -4079,7 +4280,6 @@ impl App {
             chrome_bake_next: None,
             welcome_bake: None,
             last_pdf_wheel: None,
-            formula_overwrite_armed: false,
             activity_badges: Default::default(),
             problems_badge_count: 0,
             problems_badge_cell: None,
@@ -4161,6 +4361,8 @@ impl App {
             hot_exit_dir: data_dir.as_deref().map(|dir| dir.join("hot-exit")),
             hot_exit_written: None,
             hot_exit_retry_at: None,
+            auto_save_retry_at: None,
+            test_watch_runner_retry_at: None,
             hot_exit_consumed: Vec::new(),
             hot_exit_unremoved: Vec::new(),
             exit_notes: Vec::new(),
@@ -4180,6 +4382,7 @@ impl App {
             editor_layout_area: Rect::default(),
             sidebar_splitter_x: None,
             terminal_splitter_y: None,
+            last_panel_area: None,
             // From the merged settings read above, as a reload takes them
             // (#2920): reading `config.json` again here missed
             // `config.local.json` and cost a second read before the first frame.
@@ -4219,7 +4422,11 @@ impl App {
             last_content_height: 0,
             lsp: language_servers::LspState::new(crate::startup_trace::after(
                 "language server manager built",
-                match crate::lsp::LspManager::new(root.clone()) {
+                match crate::lsp::LspManager::new_with_disabled(
+                    root.clone(),
+                    &loaded_prefs.disabled_extensions,
+                    !cfg!(test),
+                ) {
                     Ok(m) => Some(m),
                     Err(e) => {
                         eprintln!("lsp manager init failed: {e}");
@@ -4242,6 +4449,7 @@ impl App {
             screen_reader_command: built.screen_reader_command.clone(),
             announcer: crate::a11y::Announcer::default(),
             announce_pos: None,
+            last_frame_cursor: None,
             a11y_event: None,
             debug: debugger::DebugState::new(),
             term_suggest_enabled: true,
@@ -4253,6 +4461,7 @@ impl App {
             inline_job: None,
             inline_lsp: None,
             inline_asked: None,
+            inline_backoff_until: None,
             inline_next_id: 0,
             keybindings_file: if cfg!(test) {
                 std::env::temp_dir().join(format!(
@@ -4313,7 +4522,9 @@ impl App {
                 overlays
             },
             editor_find: None,
+            editor_find_opts: crate::search::SearchOpts::default(),
             terminal_find: None,
+            terminal_find_opts: crate::search::SearchOpts::default(),
             terminal_find_pane: 0,
             terminal_find_match: None,
             terminal_quick_select: None,
@@ -4334,6 +4545,7 @@ impl App {
             ),
             command_history_popup: None,
             terminal_session_dirty: false,
+            terminal_session_unrestored: false,
             terminal_store_error: None,
             terminal_restore_respawns,
             terminal_session_path: if cfg!(test) {
@@ -4366,6 +4578,10 @@ impl App {
             watch_set,
             task_matcher_by_pane: std::collections::HashMap::new(),
             watch_published_panes: std::collections::HashSet::new(),
+            problem_paths: std::sync::mpsc::channel(),
+            problem_paths_pending: std::collections::HashMap::new(),
+            problem_paths_ticket: 0,
+            problem_paths_jobs: None,
             broadcast_input: false,
             pending_broadcast_enable: false,
             pending_terminal_paste: None,
@@ -4405,6 +4621,9 @@ impl App {
             watch_baseline_pending: false,
             zoxide_jump: None,
             zoxide_add_folder: false,
+            zoxide_path_lister: path_lister(),
+            zoxide_path_checker: path_checker(),
+            zoxide_path_check: None,
             branch_picker: None,
             branch_purpose: BranchPurpose::Checkout,
             blocked_switch: None,
@@ -4422,11 +4641,14 @@ impl App {
             session_meta_written: None,
             collab: agents_collab::CollabState::new(),
             pair: agents_collab::PairState::new(&root, !built.disable_proactive_navigator),
+            reveal_box: None,
+            reply_waiting: None,
             #[cfg(test)]
             kernel_start_override: None,
             git_output_log: Vec::new(),
             build_diagnostics: std::collections::HashMap::new(),
             build_diag_files_by_pane: std::collections::HashMap::new(),
+            build_diag_producers_by_pane: std::collections::HashMap::new(),
             undo_pushed_commit_armed: None,
             reset_hard_armed: None,
             pending_discard_all: false,
@@ -4450,6 +4672,8 @@ impl App {
             prepare_rename_request: None,
             format_request_id: None,
             format_request_seq: None,
+            format_request_buffer: None,
+            format_request_held_path: None,
             format_request_selection: false,
             format_on_type: built.format_on_type,
             column_select_mode: built.column_select_mode,
@@ -4509,11 +4733,13 @@ impl App {
             ui_tooltip: None,
             ui_tooltip_label: None,
             search_hint_view: (0, 0, false),
+            problems_hint_view: ((0, 0, 0, 0, 0), false),
             ui_tooltip_area: None,
             update_card_rect: None,
             definition_request_id: None,
             peek_definition_request_id: None,
             peek_popup: None,
+            thinking_popup: None,
             peek_target: None,
             peek_refs: None,
             references_want_peek: false,
@@ -4584,7 +4810,18 @@ impl App {
     /// into its OR chain), forgets the emit positions, and skips painting
     /// this frame; the next frame clears, full-redraws, and re-emits a single
     /// clean set at the new cells.
+    #[cfg(test)]
     pub fn flush_activity_image_overlays(&mut self, around: &[u64]) {
+        self.flush_activity_image_overlays_to(around, &mut stdout());
+    }
+
+    /// Like [`Self::flush_activity_image_overlays`], writing into `out` so the
+    /// synchronized frame buffer carries it in a single syscall.
+    pub(super) fn flush_activity_image_overlays_to(
+        &mut self,
+        around: &[u64],
+        out: &mut impl std::io::Write,
+    ) {
         // The keepalive re-emit fights iTerm2's image-cache eviction. Neither
         // the sixel cell buffer nor Kitty's image layer evicts, so there the
         // icons re-emit only when dirty: on Kitty the keepalive cost about
@@ -4662,7 +4899,7 @@ impl App {
                 self.overlay_fits_on_screen(*x, *y, 1, 1)
             })
             .map(|((x, y), seq)| (*x, *y, seq.as_bytes()));
-        write_inline_images(&mut stdout(), on_screen, cursor_on);
+        write_inline_images(out, on_screen, cursor_on);
         self.overlays.activity.mark_emitted();
         self.overlays.activity.store_positions(positions);
         self.overlays.activity.set_neighbourhood(around.to_vec());
@@ -5460,13 +5697,7 @@ impl std::io::Write for CountingWriter {
     }
 }
 
-/// DEC private mode 2026, synchronized output: the terminal shows nothing a
-/// frame draws until the frame ends, then all of it at once, so a repaint
-/// never appears half done. Terminals without it ignore the mode.
-const BEGIN_SYNCHRONIZED_UPDATE: &[u8] = b"\x1b[?2026h";
-const END_SYNCHRONIZED_UPDATE: &[u8] = b"\x1b[?2026l";
-
-type CroftTerminal = Terminal<CrosstermBackend<CountingWriter>>;
+type CroftTerminal = crate::ansi_backend::CroftScreen<CountingWriter>;
 
 /// Queue `sources` for an scp upload to `alias` as a drop on the Remote
 /// Explorer does, then run them as the main loop does, on a screen of a
@@ -5488,8 +5719,11 @@ pub(crate) fn run_scp_uploads_for_record(
     }];
     app.remote.selected = 0;
     app.import_paths_into_remote(sources);
-    let backend = CrosstermBackend::new(CountingWriter::new(stdout(), Default::default()));
-    let mut terminal: CroftTerminal = Terminal::with_options(
+    let backend = crate::ansi_backend::CroftAnsiBackend::new(CountingWriter::new(
+        stdout(),
+        Default::default(),
+    ));
+    let mut terminal: CroftTerminal = CroftTerminal::with_options(
         backend,
         ratatui::TerminalOptions {
             viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 80, 24)),
@@ -5507,13 +5741,9 @@ pub fn run(
     workspace_folders: Vec<PathBuf>,
 ) -> Result<()> {
     // What building the editor reads that takes real work to make: the
-    // bundled extension manifests (one TOML parse each) and the built-in
-    // secret and agent-prompt regexes. Together they were most of what a
-    // launch did before its first frame, all on this thread. Each starts on
-    // a thread of its own now, while this one binds sockets and spawns the
-    // shell, and whatever reaches one before it is done waits only for the
-    // rest of it.
-    std::thread::spawn(crate::lsp::manifest::prewarm_bundled);
+    // built-in secret and agent-prompt regexes (bundled extension manifests
+    // are pre-compiled at build time). Starting this off the UI thread keeps
+    // it off the critical path to Frame 1.
     std::thread::spawn(crate::triggers::prewarm_builtin_redactions);
     // Every job from here on that the first frame never shows waits for it
     // (see `startup_gate`), so the UI thread has the CPU to itself.
@@ -5532,7 +5762,11 @@ pub fn run(
     // cache, so the UI thread reads the finished build straight out of it on
     // first open (or builds on demand if the user opens a file before the
     // prewarm finishes).
-    crate::startup_gate::spawn_after_first_frame(crate::highlight::prewarm_configs);
+    let prewarm_root = root.clone();
+    let prewarm_file = open_file.clone();
+    crate::startup_gate::spawn_after_first_frame(move || {
+        crate::highlight::prewarm_configs_for_workspace(&prewarm_root, prewarm_file.as_deref());
+    });
     // Hand the heap a large file's parse passes freed back to the OS
     // (#1707), so croft doesn't stay resident at the parse's peak.
     crate::mem_relief::start();
@@ -5543,14 +5777,20 @@ pub fn run(
     // after it, which over SSH is a network round trip off the first frame.
     enable_raw_mode().context("enable raw mode")?;
     #[cfg(unix)]
-    let host_probe = StartupProbe(Some(crate::iterm2_inline::ask_host()));
+    let mut host_probe = StartupProbe(Some(crate::iterm2_inline::ask_host()));
+    #[cfg(not(test))]
+    DEFER_STARTUP_TERMINAL.store(zen, std::sync::atomic::Ordering::Release);
     let mut app = App::new(root.clone())?;
     crate::startup_trace::mark("editor built");
     // Resurrect this workspace's terminal panel from the last session
     // (pane layout, cwds, names, focus) before the first frame paints.
-    app.restore_terminal_session();
-    // A hosted default pane (#694) is recorded at once, restored or not.
-    app.save_terminal_session_if_hosted();
+    if zen {
+        app.terminal_session_unrestored = true;
+    } else {
+        app.restore_terminal_session();
+        // A hosted default pane (#694) is recorded at once, restored or not.
+        app.save_terminal_session_if_hosted();
+    }
     // A launch from a .code-workspace file (#163) defines the folder set
     // exactly; otherwise the automatic per-primary store restores.
     if workspace_folders.is_empty() {
@@ -5565,22 +5805,12 @@ pub fn run(
     }
     // Restore the tabs / layout carried across a self-update re-exec, then
     // delete the handoff file so a later normal launch starts clean.
+    let mut handoff = None;
+    let mut defer_recovery = false;
     if let Some(session_path) = restore_session.as_ref() {
         match crate::session_state::SessionState::load(session_path) {
             Ok(state) => {
-                let left = app.apply_session_state(&state);
-                if app.hold_unrestored_tabs(left) {
-                    let _ = std::fs::remove_file(session_path);
-                } else {
-                    // Kept: it holds the only copy of cells not put back.
-                    app.status = format!(
-                        "Some unsaved xlsx cells could not be restored; the session is kept at {}",
-                        session_path.display()
-                    );
-                }
-                // The hot-exit backup follows what the relaunch brought
-                // back (#862), at once rather than after the first edit.
-                let _ = app.write_hot_exit();
+                handoff = Some((session_path, state));
             }
             // Kept: it may hold the only copy of unsaved text.
             Err(e) => {
@@ -5596,30 +5826,82 @@ pub fn run(
         // the last clean exit saved brings back its tabs when hot exit had
         // none, and its bookmarks either way; it is read once the first
         // frame is up, off this thread.
-        let restored = app.restore_hot_exit();
-        app.read_saved_session(!restored);
-    }
-    crate::startup_trace::mark("session restored");
-    // `--zen`: hide the Explorer sidebar and terminal so the editor fills the
-    // window. "Move/Copy into New Window" launches the new window this way so it
-    // opens focused on just the handed-off file. Toggle back with Cmd+B / Cmd+J.
-    if zen {
-        app.show_tree = false;
-        app.show_terminal = false;
-    }
-    // `croft <root> --open-file <path>`: open the handed-off file (used by the
-    // new window that Move / Copy into New Window spawns).
-    if let Some(file) = open_file.as_ref() {
-        // `croft file:line[:col]` (#1606).
-        if app.open_file_at_launch(file)
-            && let Some((row, col)) = open_at
-        {
-            app.without_auto_hide(|app| app.place_caret_at(row, col));
+        // An orphan can contain a workbook. Do not parse its worksheet
+        // styles or consume the backup until the first frame is visible.
+        defer_recovery = app
+            .hot_exit_dir
+            .as_deref()
+            .is_some_and(|dir| !crate::hot_exit::orphaned(dir, app.workspace_root()).is_empty());
+        if !defer_recovery {
+            app.read_saved_session(true);
         }
     }
-    // A `croft://` link (#359) names what to land on.
-    if let Ok(focus) = std::env::var("CROFT_FOCUS") {
-        app.land_launch_focus(&focus);
+    crate::startup_trace::mark("session restored");
+    // A ZIP signature can identify a workbook under any extension. Do
+    // not add a pre-frame read to decide which files need deferral. Apply
+    // the file, link and tour in order after restoring the launch workspace.
+    let launch_focus = std::env::var("CROFT_FOCUS").ok();
+    let defer_file =
+        app.editor.csv_viewer_enabled && (open_file.is_some() || launch_focus.is_some());
+    let defer_handoff = handoff.as_ref().is_some_and(|(_, state)| {
+        state
+            .tabs
+            .iter()
+            .any(|tab| tab.path.is_some() || !tab.sheet_cells.is_empty())
+    });
+    let mut launch = Some(|app: &mut App| {
+        if let Some((session_path, state)) = handoff {
+            let left = app.apply_session_state(&state);
+            if app.hold_unrestored_tabs(left) {
+                let _ = std::fs::remove_file(session_path);
+            } else {
+                // Kept: it holds the only copy of cells not put back.
+                app.status = format!(
+                    "Some unsaved xlsx cells could not be restored; the session is kept at {}",
+                    session_path.display()
+                );
+            }
+            // The hot-exit backup follows what the relaunch brought
+            // back (#862), at once rather than after the first edit.
+            let _ = app.write_hot_exit();
+        }
+        if defer_recovery {
+            let restored = app.restore_hot_exit();
+            app.read_saved_session(!restored);
+        }
+        // `--zen`: hide the Explorer sidebar and terminal so the editor fills the
+        // window. "Move/Copy into New Window" launches the new window this way so it
+        // opens focused on just the handed-off file. Toggle back with Cmd+B / Cmd+J.
+        if zen {
+            app.show_tree = false;
+            app.show_terminal = false;
+        }
+        // `croft <root> --open-file <path>`: open the handed-off file (used by the
+        // new window that Move / Copy into New Window spawns).
+        if let Some(file) = open_file.as_ref() {
+            // `croft file:line[:col]` (#1606).
+            if app.open_file_at_launch(file)
+                && let Some((row, col)) = open_at
+            {
+                app.without_auto_hide(|app| app.place_caret_at(row, col));
+            }
+        }
+        // A `croft://` link (#359) names what to land on.
+        if let Some(focus) = launch_focus {
+            app.land_launch_focus(&focus);
+        }
+        // A tour switches to its scratch workspace. Finish recovery in
+        // the launch workspace first, including deferred workbook edits.
+        if crate::tour::take_startup_demo() {
+            app.start_demo();
+        }
+    });
+    if !defer_file
+        && !defer_handoff
+        && !defer_recovery
+        && let Some(open) = launch.take()
+    {
+        open(&mut app);
     }
     app.start_update_watch_if_remote();
     app.start_drift_probe_if_local();
@@ -5628,24 +5910,18 @@ pub fn run(
     if let Some(selector) = crate::pr_review::take_startup_pr() {
         app.start_pr_review(selector);
     }
-    // `croft demo` (#377): start the tour once the app is up.
-    if crate::tour::take_startup_demo() {
-        app.start_demo();
-    }
-
     // Sixel has no env var, and whether the terminal speaks the kitty
-    // keyboard protocol has none either, so probe the host: the kitty query,
-    // then DA1. This runs in raw mode but before the alt-screen switch and
-    // long before the event loop's first poll, so crossterm's (lazily-started)
-    // event reader can't swallow the reply. A non-sixel terminal (e.g. Apple
-    // Terminal) answers DA1 without attribute 4; init_graphics then promotes
-    // the protocol to Sixel only when neither iTerm2 nor Kitty was detected
-    // from the environment and the reply lists it. tmux answers DA1 itself,
-    // listing sixel when it was built with it whatever the terminal around
-    // it can draw, so there the reply says nothing about the screen.
+    // keyboard protocol or DECLRMM mode 69 has none either, so probe the host:
+    // kitty query, DECRQM ?69$p, then DA1. Overlap the round trip with
+    // startup. Finish reading before showing the first interactive frame:
+    // once the file is visible the next byte may be the user's first key.
+    #[cfg(not(unix))]
+    let host_declrmm = false;
     #[cfg(unix)]
-    {
-        let host = host_probe.answer();
+    let host_declrmm = {
+        let host = host_probe
+            .try_answer_nonblocking()
+            .unwrap_or_else(|| host_probe.answer());
         if app.inline_protocol == crate::iterm2_inline::InlineImageProtocol::None {
             app.sixel_supported = host.sixel && !crate::iterm2_inline::detect_tmux();
             crate::widgets::terminal::SIXEL_HOST
@@ -5653,7 +5929,8 @@ pub fn run(
         }
         app.legacy_ctrl_punct = host.answered && !host.kitty_keyboard;
         app.pointer_shapes = host.pointer_shapes;
-    }
+        host.declrmm
+    };
     crate::startup_trace::mark("host terminal answered");
     let mut out = stdout();
     // Alt screen + mouse + bracketed paste + SteadyBar cursor (thin vertical
@@ -5692,8 +5969,8 @@ pub fn run(
         // sRGB → display path and the welcome image bg matches the
         // surrounding pane bg pixel-for-pixel
         // (https://gitlab.com/gnachman/iterm2/-/issues/12529).
-        let theme = crate::prefs::Prefs::load_or_default().theme();
-        out.write_all(theme_host_colors_seq(theme).as_bytes()).ok();
+        out.write_all(theme_host_colors_seq(app.theme).as_bytes())
+            .ok();
         out.flush().ok();
     }
     // Env-var-only iTerm2 detection: no stdin queries, so this can't
@@ -5713,11 +5990,19 @@ pub fn run(
     // remote CPU. Toggled on screen with F8.
     let perf_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     app.perf.attach_counter(perf_bytes.clone());
-    let backend = CrosstermBackend::new(CountingWriter::new(out, perf_bytes));
-    let mut terminal: CroftTerminal = Terminal::new(backend).context("create terminal")?;
+    let backend = crate::ansi_backend::CroftAnsiBackend::new(CountingWriter::new(out, perf_bytes));
+    let mut terminal: CroftTerminal = CroftTerminal::new(backend).context("create terminal")?;
+    // A persistent session sends one byte stream to all attached
+    // clients. The original client's horizontal margins are not a
+    // capability guarantee for a future attach.
+    terminal.set_declrmm(
+        host_declrmm
+            && app.session_channel.is_none()
+            && std::env::var_os("CROFT_SESSION_SOCKET").is_none(),
+    );
     crate::startup_trace::mark("screen set up");
 
-    let result = main_loop(&mut app, &mut terminal);
+    let result = main_loop(&mut app, &mut terminal, launch);
     // An owner's goodbye goes out now (#1147): the drop-to-local and
     // self-update exits below never drop the App.
     drop(app.collab.session.take());
@@ -5765,7 +6050,8 @@ pub fn run(
     {
         use std::io::Write;
         let backend = terminal.backend_mut();
-        let _ = backend.write_all(END_SYNCHRONIZED_UPDATE);
+        backend.abort_frame();
+        let _ = backend.write_all(crate::ansi_backend::END_SYNC_UPDATE);
         let _ = backend.flush();
     }
     if kbd_enhanced {
@@ -5880,6 +6166,12 @@ struct StartupProbe(Option<crate::iterm2_inline::PendingHostProbe>);
 
 #[cfg(unix)]
 impl StartupProbe {
+    fn try_answer_nonblocking(&mut self) -> Option<crate::iterm2_inline::HostProbe> {
+        let probe = self.0.as_mut()?.try_answer_nonblocking()?;
+        self.0 = None;
+        Some(probe)
+    }
+
     fn answer(mut self) -> crate::iterm2_inline::HostProbe {
         self.0
             .take()
@@ -5909,6 +6201,142 @@ struct ImageUnderlays {
     minimap: u64,
 }
 
+impl App {
+    /// Collect zero-allocation hardware scroll hints from any editor or
+    /// terminal pane that vertically scrolled during the just-rendered frame.
+    fn take_scroll_hints(&mut self) -> [Option<crate::ansi_backend::ScrollHint>; 4] {
+        let mut out = [None; 4];
+        let mut idx = 0usize;
+        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
+            if let Some(hint) = group.take_scroll_hint()
+                && idx < out.len()
+            {
+                out[idx] = Some(hint);
+                idx += 1;
+            }
+        }
+        for pane in &mut self.terminals {
+            if let Some(hint) = pane.take_scroll_hint()
+                && idx < out.len()
+            {
+                out[idx] = Some(hint);
+                idx += 1;
+            }
+        }
+        out
+    }
+
+    /// Compute the maximum time `idle_wait::poll` may sleep before servicing
+    /// periodic timers. When quiescent (no spinners, recent edits, hover dwells,
+    /// armed timers, or non-notifying jobs) keep a one-second ceiling. SIGWINCH
+    /// can be queued by crossterm without making stdin or the wake pipe readable.
+    pub(super) fn next_idle_wait(&self, spinner_phase: u128) -> Duration {
+        let now = std::time::Instant::now();
+        let mut deadline: Option<std::time::Instant> = None;
+        let mut cap = |at: std::time::Instant| {
+            deadline = Some(deadline.map_or(at, |cur| cur.min(at)));
+        };
+        if let Some(until) = self.redaction_reveal_until {
+            cap(until);
+        }
+        if let Some(due) = self.next_hot_exit_deadline(now) {
+            cap(due);
+        }
+        if let Some(due) = self.next_auto_save_deadline() {
+            cap(due);
+        }
+        if let Some(until) = self.zen_hint_until {
+            cap(until);
+        }
+        if let Some(leader) = &self.cmd_k_leader {
+            cap(leader.at + CMD_K_LEADER_TIMEOUT);
+        }
+        if let Some((until, _)) = &self.cmd_k_miss_note {
+            cap(*until);
+        }
+        if let Some(until) = self.screencast.next_expiry() {
+            cap(until);
+        }
+        if let Some(toast) = &self.port_toast {
+            cap(toast.shown_at + PORT_TOAST_TTL);
+        }
+        if self.testing.watch.scope().is_some()
+            && !self.testing.is_busy()
+            && let Some(due) = self.testing.watch.due_at()
+        {
+            cap(self
+                .test_watch_runner_retry_at
+                .map_or(due, |retry| due.max(retry)));
+        }
+        if self.agent_ledger_store.is_some()
+            && self.agent_ledger.generation() != self.agent_ledger_saved.0
+        {
+            cap(self.agent_ledger_saved.1 + Duration::from_secs(1));
+        }
+        if self.pair.proactive_navigator_enabled
+            && self.pair.host.as_ref().is_some_and(|h| !h.is_busy())
+            && self.editor.comment_focus.is_none()
+            && self.input_prompt.is_none()
+            && let (Some(edited), Some(path)) =
+                (self.editor.last_edit_at, self.editor.path.as_ref())
+            && self.pair.proactive_scanned.get(path) != Some(&self.editor.edit_seq)
+        {
+            cap(edited + PROACTIVE_PAUSE);
+        }
+        let remaining = deadline.map_or(Duration::MAX, |at| at.saturating_duration_since(now));
+        let fast = Duration::from_millis(64);
+        #[cfg(not(test))]
+        let lsp_decor_pending = !self.lsp.pending_decorations.is_empty();
+        #[cfg(test)]
+        let lsp_decor_pending = false;
+        if spinner_phase != 0
+            || lsp_decor_pending
+            || self.minimap.edit_pending
+            || self.minimap.glow_deferred
+            || self.hover.dwell.is_armed()
+            || self.tab_hover.is_armed()
+            || self.ui_hover.is_armed()
+            || self.sidebar_dwell.armed()
+            || self.ws_symbols_pending.is_some()
+            || self.pending_file_move.is_some()
+            || (self.occ_observed.is_some()
+                && self.occurrences_request.is_none()
+                && now.saturating_duration_since(self.occ_observed_at) < Duration::from_millis(250))
+            || (self.linked_observed.is_some()
+                && !self.linked_asked
+                && now.saturating_duration_since(self.linked_observed_at)
+                    < Duration::from_millis(250))
+            || self.blame_in_flight.is_some()
+            || self.blame_hover.is_some()
+            || self.git_net_job.is_some()
+            || self.git_view_job.is_some()
+            || self.git_file_lookup.is_some()
+            || self.prettier_job.is_some()
+            || self.format_save_deadline.is_some()
+            || self.timeline_fetch.is_some()
+            || self.file_finder.is_some()
+            || self.install_session.is_some()
+            || self.connect_dialog.is_some()
+            || self.update_watch.is_some()
+            || self.inline_job.is_some()
+            || self
+                .zoxide_jump
+                .as_ref()
+                .is_some_and(|j| j.install_state == crate::zoxide::InstallState::Running)
+            || self.testing.is_busy()
+            || self
+                .editor
+                .last_edit_at
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2))
+        {
+            return fast.min(remaining);
+        }
+        let ceiling = Duration::from_secs(1);
+        let fs_due = self.fs_watch.time_until_poll();
+        ceiling.min(fs_due.max(fast)).min(remaining)
+    }
+}
+
 /// Consume every overlay's one-shot image-clear latch; true when any fired.
 /// Shared by the pre-draw and post-draw eviction checks in [`main_loop`].
 fn consume_any_image_clear(app: &mut App) -> bool {
@@ -5928,7 +6356,18 @@ fn consume_any_image_clear(app: &mut App) -> bool {
     fired.into_iter().any(|f| f)
 }
 
-fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
+/// The first frame sampled a placeholder pane. Opening files and restoring
+/// dirty tabs is still startup, so the next tick establishes a new baseline.
+fn finish_deferred_launch(app: &mut App, open: impl FnOnce(&mut App)) {
+    open(app);
+    app.last_focus_signature = None;
+}
+
+fn main_loop(
+    app: &mut App,
+    terminal: &mut CroftTerminal,
+    mut launch: Option<impl FnOnce(&mut App)>,
+) -> Result<()> {
     use std::os::fd::AsFd;
 
     crate::idle_wait::init();
@@ -5972,6 +6411,9 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
     let mut last_pty_redraw = std::time::Instant::now()
         .checked_sub(pty_min_interval)
         .unwrap_or_else(std::time::Instant::now);
+    let mut post_overlay_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut input_driven = false;
+    let mut last_term_input: Option<std::time::Instant> = None;
 
     while !app.quit {
         iters_in_window += 1;
@@ -5999,20 +6441,44 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             run_pending_scp_uploads(app, terminal)?;
             needs_redraw = true;
         }
-        // What the background work finished this tick, collected before
-        // anything is drawn (#2062).
-        let pass = tick_background(app);
-        let pty_pending = pass.pty_pending;
-        let blink_visible = pass.blink_visible;
-        let blink_changed = blink_visible != last_blink_visible;
-        let spinner_phase = pass.spinner_phase;
-        let spinner_changed = spinner_phase != last_spinner_phase;
+        // Latency-first path: when interactive input just arrived, paint the
+        // updated frame immediately and run `tick_background` right after the
+        // bytes hit the wire so 100+ background polls never add keystroke lag.
+        let deferred_tick = std::mem::take(&mut input_driven) && !first_frame;
+        let (mut pty_pending, blink_visible, mut spinner_phase, do_redraw) = if deferred_tick {
+            app.sync_symbol_views();
+            app.sync_markdown_side_previews();
+            app.sync_markdown_scroll();
+            (
+                app.peek_terminals_dirty(),
+                app.cursor_visible_phase(),
+                last_spinner_phase,
+                true,
+            )
+        } else {
+            // What the background work finished this tick, collected before
+            // anything is drawn (#2062).
+            let pass = tick_background(app);
+            let pty_pending = pass.pty_pending;
+            let blink_visible = pass.blink_visible;
+            let blink_changed = blink_visible != last_blink_visible;
+            let spinner_phase = pass.spinner_phase;
+            let spinner_changed = spinner_phase != last_spinner_phase;
 
-        let non_pty_dirty = needs_redraw || pass.changed || blink_changed || spinner_changed;
-        let pty_eligible = pty_pending
-            && (app.peek_terminals_pending_bytes() <= PTY_SMALL_UPDATE_BYTES
-                || last_pty_redraw.elapsed() >= pty_min_interval);
-        let do_redraw = non_pty_dirty || pty_eligible;
+            let non_pty_dirty = needs_redraw || pass.changed || blink_changed || spinner_changed;
+            let interactive_echo =
+                last_term_input.is_some_and(|t| t.elapsed() < Duration::from_millis(120));
+            let pty_eligible = pty_pending
+                && ((interactive_echo
+                    && app.peek_terminals_pending_bytes() <= PTY_SMALL_UPDATE_BYTES)
+                    || last_pty_redraw.elapsed() >= pty_min_interval);
+            (
+                pty_pending,
+                blink_visible,
+                spinner_phase,
+                non_pty_dirty || pty_eligible,
+            )
+        };
         // Consume the PTY dirty flags only when we are actually redrawing.
         // Skipping a frame must leave them set so the next eligible tick
         // emits the deferred output.
@@ -6026,12 +6492,10 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             if pty_changed {
                 last_pty_redraw = std::time::Instant::now();
             }
-            // Everything this frame sends, the diff and the pictures after
-            // it, goes up as one update.
-            {
-                use std::io::Write;
-                let _ = terminal.backend_mut().write_all(BEGIN_SYNCHRONIZED_UPDATE);
-            }
+            // Everything this frame sends — `?2026h`, ratatui's diff, caret
+            // style, inline pictures, tooltips, and `?2026l` — is staged into
+            // the backend's reusable buffer and emitted in one syscall.
+            terminal.backend_mut().begin_frame();
             // If the welcome OSC-1337 image was painted earlier and the
             // user has just opened a file, wipe the screen so iTerm drops
             // its cached image cells AND ratatui repaints every cell on
@@ -6051,7 +6515,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                 if resize_repaint || app.image_eviction_needs_screen_wipe() {
                     terminal.clear()?;
                 }
-                app.evict_inline_images_on_clear();
+                app.evict_inline_images_on_clear_to(terminal.backend_mut());
                 // Activity-bar icons live outside ratatui too; re-emit
                 // them on the next post-draw flush. The welcome wordmark
                 // and the source-control hero also live in iTerm's image
@@ -6066,27 +6530,37 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             let draw_start = std::time::Instant::now();
             // The frame ratatui just drew, read in place by the picture
             // flushes below rather than copied (#2062).
-            let mut drawn = terminal.draw(|f| app.render_for_terminal(f))?.buffer;
+            let mut drawn = terminal.draw_with_scroll(|f| {
+                app.render_for_terminal(f);
+                (
+                    app.take_scroll_hints().into_iter().flatten(),
+                    app.last_frame_cursor,
+                )
+            })?;
             app.resync_pointer_shape();
             crate::startup_trace::mark("frame drawn");
-            app.sync_caret_style();
             let mut underlays = app.image_underlays(drawn);
-            // Record render+flush time and the bytes ratatui shipped this
-            // frame so the F8 HUD can show where remote latency goes.
-            app.perf.record_draw(draw_start.elapsed().as_micros());
             frames_in_window += 1;
             if consume_any_image_clear(app) {
                 if app.image_eviction_needs_screen_wipe() {
                     terminal.clear()?;
                 }
-                app.evict_inline_images_on_clear();
+                app.evict_inline_images_on_clear_to(terminal.backend_mut());
                 app.overlays.activity.mark_dirty();
                 app.overlays.welcome.mark_dirty();
                 app.overlays.hero.mark_dirty();
                 app.forget_sent_images();
-                drawn = terminal.draw(|f| app.render_for_terminal(f))?.buffer;
+                drawn = terminal.draw_with_scroll(|f| {
+                    app.render_for_terminal(f);
+                    (
+                        app.take_scroll_hints().into_iter().flatten(),
+                        app.last_frame_cursor,
+                    )
+                })?;
                 underlays = app.image_underlays(drawn);
             }
+            post_overlay_buf.clear();
+            app.sync_caret_style_to(&mut post_overlay_buf);
             // After ratatui flushes its diff, paint the activity-bar icons
             // directly via OSC-1337 on every redraw. We previously gated
             // this on a `dirty` flag and only re-emitted on resize / view
@@ -6098,7 +6572,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             // buffer in image-mode, ratatui's diff produces zero per-cell
             // writes here — re-emitting the pre-encoded OSC bytes every
             // frame is cheap and locks the images in.
-            app.flush_activity_image_overlays(&underlays.activity);
+            app.flush_activity_image_overlays_to(&underlays.activity, &mut post_overlay_buf);
             // Active editor image preview: baked once, and sent after
             // ratatui's diff only when it could be missing from the screen
             // (`ImageOverlay::needs_emit`), never on every frame: a picture
@@ -6118,7 +6592,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                         continue;
                     }
                     write_inline_image(
-                        &mut stdout(),
+                        &mut post_overlay_buf,
                         layout.cell_x,
                         layout.cell_y,
                         osc.as_bytes(),
@@ -6142,7 +6616,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             {
                 if app.overlays.terminal_image.needs_emit(underlays.terminal) {
                     write_inline_image(
-                        &mut stdout(),
+                        &mut post_overlay_buf,
                         layout.cell_x,
                         layout.cell_y,
                         osc.as_bytes(),
@@ -6168,7 +6642,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             {
                 if app.overlays.markdown_image.needs_emit(underlays.markdown) {
                     write_inline_image(
-                        &mut stdout(),
+                        &mut post_overlay_buf,
                         layout.cell_x,
                         layout.cell_y,
                         osc.as_bytes(),
@@ -6194,7 +6668,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             {
                 if app.overlays.minimap.needs_emit(underlays.minimap) {
                     write_inline_image(
-                        &mut stdout(),
+                        &mut post_overlay_buf,
                         layout.cell_x,
                         layout.cell_y,
                         osc.as_bytes(),
@@ -6214,7 +6688,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             // `consume_run_debug_image_clear` gate above already armed
             // `terminal.clear()`, evicting the cached image cells before
             // the next sidebar paints.
-            app.flush_chrome_images(drawn);
+            app.flush_chrome_images_to(drawn, &mut post_overlay_buf);
             // Welcome-screen logo: same OSC-1337 trick, gated by its own
             // dirty flag and only emitted while the editor pane is in its
             // blank initial state.
@@ -6227,7 +6701,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                 )
             {
                 write_inline_image(
-                    &mut stdout(),
+                    &mut post_overlay_buf,
                     layout.cell_x,
                     layout.cell_y,
                     img.as_bytes(),
@@ -6238,13 +6712,18 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             // Last of all: re-paint the chrome tooltip on top of any sidebar
             // illustration it overlaps. Must run after every inline-image flush
             // above so the box wins those cells (last writer per cell wins).
-            app.flush_tooltip_over_image();
+            app.flush_tooltip_over_image_to(&mut post_overlay_buf);
             {
-                use std::io::Write;
                 let backend = terminal.backend_mut();
-                let _ = backend.write_all(END_SYNCHRONIZED_UPDATE);
-                let _ = backend.flush();
+                let tracking_cursor = app.last_frame_cursor.filter(|_| app.screen_reader);
+                backend.write_overlays(&post_overlay_buf, tracking_cursor)?;
+                backend.end_frame_and_flush()?;
             }
+            // Record complete render+overlay+flush time and true wire bytes
+            // (including inline images and sync framing) so the F8 HUD shows
+            // accurate remote latency and bandwidth.
+            app.perf.record_draw(draw_start.elapsed().as_micros());
+            needs_redraw = false;
             if std::mem::take(&mut first_frame) {
                 crate::startup_trace::mark("first frame on screen");
                 // The work held back for the frame starts now.
@@ -6266,14 +6745,41 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                 // compete for the CPU with the frame and the pane's shell.
                 crate::gui_path::refresh_in_background();
             }
-            needs_redraw = false;
+            if let Some(open) = launch.take() {
+                finish_deferred_launch(app, open);
+                needs_redraw = true;
+                // Paint the restored editor before polling or dispatching
+                // queued keys against a screen the user has not seen.
+                continue;
+            }
             last_blink_visible = blink_visible;
             last_spinner_phase = spinner_phase;
         }
 
-        // This ceiling services timers and workers that still rely on a
-        // periodic tick. Input, IPC, and notifying workers wake it sooner.
-        let mut wait = Duration::from_millis(64);
+        // On latency-first input frames we painted the keystroke/scroll before
+        // running `tick_background`; run it now so background replies, LSP sync,
+        // and timers stay completely up to date and trigger an immediate
+        // follow-up draw whenever anything landed.
+        if deferred_tick {
+            let post = tick_background(app);
+            pty_pending = post.pty_pending;
+            spinner_phase = post.spinner_phase;
+            let post_pty_eligible = pty_pending
+                && ((last_term_input.is_some_and(|t| t.elapsed() < Duration::from_millis(120))
+                    && app.peek_terminals_pending_bytes() <= PTY_SMALL_UPDATE_BYTES)
+                    || last_pty_redraw.elapsed() >= pty_min_interval);
+            if post.changed
+                || post.blink_visible != last_blink_visible
+                || post.spinner_phase != last_spinner_phase
+                || post_pty_eligible
+            {
+                needs_redraw = true;
+                continue;
+            }
+        }
+
+        // Wake for periodic work and resizes even when all workers are quiet.
+        let mut wait = app.next_idle_wait(spinner_phase);
         if !do_redraw && pty_pending {
             wait = wait.min(pty_min_interval.saturating_sub(last_pty_redraw.elapsed()));
         }
@@ -6318,11 +6824,19 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                     Event::Key(key) => {
                         if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat {
                             keys_in_window += 1;
+                            if app.focus == Pane::Terminal {
+                                last_term_input = Some(std::time::Instant::now());
+                            }
                         }
                         app.handle_key(key)?;
                     }
                     Event::Mouse(m) => app.handle_mouse(m),
-                    Event::Paste(s) => app.handle_paste(&s),
+                    Event::Paste(s) => {
+                        if app.focus == Pane::Terminal {
+                            last_term_input = Some(std::time::Instant::now());
+                        }
+                        app.handle_paste(&s);
+                    }
                     Event::FocusLost => {
                         app.on_window_focus_lost();
                     }
@@ -6354,6 +6868,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                 }
             }
             needs_redraw = true;
+            input_driven = true;
         }
         poll_max_us = poll_max_us.max(poll_start.elapsed().as_micros());
         // Drive edge auto-scroll for an in-progress terminal drag-selection

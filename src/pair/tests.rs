@@ -26,7 +26,7 @@ fn ollama_live_smoke_drives_seat_local_end_to_end() {
         std::env::var("CROFT_SPIKE_OLLAMA_MODEL").unwrap_or_else(|_| "qwen3-coder:30b".into());
 
     let harness = OwnerHarness::start("def greet(name):\n    return \"hi \" + name\n");
-    let pilot = seat_local(&harness.socket, "pilot", &url, &model, None).unwrap();
+    let pilot = seat_local(&harness.socket, None, "pilot", &url, None, &model, None).unwrap();
     send_turn(
         &pilot.state,
         &pilot.sink,
@@ -261,10 +261,28 @@ fn serve_openai_only(
     std::sync::Arc<Mutex<Vec<String>>>,
     std::thread::JoinHandle<()>,
 ) {
+    let (base_url, paths, _bodies, server) =
+        serve_openai_only_recording(deltas.to_vec(), connections);
+    (base_url, paths, server)
+}
+
+/// [`serve_openai_only`] that also keeps each request's `(path, body)`.
+#[allow(clippy::type_complexity)]
+fn serve_openai_only_recording(
+    deltas: Vec<&'static str>,
+    connections: usize,
+) -> (
+    String,
+    std::sync::Arc<Mutex<Vec<String>>>,
+    std::sync::Arc<Mutex<Vec<(String, Value)>>>,
+    std::thread::JoinHandle<()>,
+) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let paths = std::sync::Arc::new(Mutex::new(Vec::new()));
     let seen = paths.clone();
+    let bodies = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let seen_bodies = bodies.clone();
     let mut sse = String::new();
     for d in deltas {
         let ev = json!({ "choices": [{ "index": 0, "delta": { "content": d } }] });
@@ -272,9 +290,27 @@ fn serve_openai_only(
     }
     let fin = json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] });
     sse.push_str(&format!("data: {fin}\n\ndata: [DONE]\n\n"));
+    listener.set_nonblocking(true).unwrap();
     let server = std::thread::spawn(move || {
-        for _ in 0..connections {
-            let (mut sock, _) = listener.accept().unwrap();
+        for i in 0..connections {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut sock = loop {
+                match listener.accept() {
+                    Ok((sock, _)) => {
+                        sock.set_nonblocking(false).unwrap();
+                        break sock;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "serve_openai_only_recording timed out waiting for connection {}/{connections}",
+                            i + 1
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            };
             let req = drain_http_request(&mut sock);
             let text = String::from_utf8_lossy(&req);
             let path = text
@@ -284,6 +320,11 @@ fn serve_openai_only(
                 .unwrap_or("")
                 .to_string();
             seen.lock().unwrap().push(path.clone());
+            let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+            seen_bodies.lock().unwrap().push((
+                path.clone(),
+                serde_json::from_str(body).unwrap_or(Value::Null),
+            ));
             let resp = if path == "/v1/chat/completions" {
                 format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
@@ -298,7 +339,7 @@ fn serve_openai_only(
             let _ = sock.write_all(resp.as_bytes());
         }
     });
-    (base_url, paths, server)
+    (base_url, paths, bodies, server)
 }
 
 /// A guest PairState over the harness relay plus the same pump thread
@@ -502,7 +543,8 @@ fn provider_parsing_and_system_prompt_invariants() {
         assert_eq!(
             Provider::from_record(Some(name), Some("http://h:1")),
             Provider::Local {
-                base_url: "http://h:1".into()
+                base_url: "http://h:1".into(),
+                context: None
             },
             "{name}"
         );
@@ -517,6 +559,7 @@ fn provider_parsing_and_system_prompt_invariants() {
     assert_eq!(system_prompt(&Provider::Claude), PAIR_SYSTEM_PROMPT);
     let local_prompt = system_prompt(&Provider::Local {
         base_url: String::from("http://localhost:11434"),
+        context: None,
     });
     assert!(local_prompt.starts_with(PAIR_SYSTEM_PROMPT));
     assert!(
@@ -1129,6 +1172,37 @@ fn the_credential_never_rides_cleartext_to_a_remote_host() {
     }
 }
 
+#[test]
+fn model_list_and_turn_trust_the_test_ca() {
+    crate::net::tests::with_test_ca(|| {
+        let url = crate::net::tests::https_reply(r#"{"data":[{"id":"fixture"}]}"#);
+        let list = super::models::fetch(&url).unwrap();
+        assert_eq!(list[0].id, "fixture");
+
+        let base = crate::net::tests::https_reply(
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        super::models::remember_failure_for_test(&base);
+        let harness = OwnerHarness::start("fixture");
+        let (state, stop, pump) = pumped_state(&harness);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut messages = vec![json!({"role":"user","content":"test"})];
+        local::stream_turn(
+            &base,
+            "fixture",
+            PAIR_SYSTEM_PROMPT,
+            &mut messages,
+            &state,
+            &tx,
+        );
+        stop.store(true, Ordering::Relaxed);
+        pump.join().unwrap();
+        let end = rx.try_recv().unwrap();
+        assert!(!end.is_error);
+        assert_eq!(messages[1]["content"], "hello");
+    });
+}
+
 /// Offline slice of the local backend: one canned `/v1/messages` SSE turn
 /// streams a fenced edit through the real fence machine into the owner's
 /// replica, announces StreamState active BEFORE the first edit and inactive
@@ -1508,7 +1582,16 @@ fn seat_local_drives_a_turn_end_to_end() {
         " edit",
         "\n<<<END>>>\nDone.\n",
     ]);
-    let pilot = seat_local(&harness.socket, "pilot", &base_url, "test-model", None).unwrap();
+    let pilot = seat_local(
+        &harness.socket,
+        None,
+        "pilot",
+        &base_url,
+        None,
+        "test-model",
+        None,
+    )
+    .unwrap();
     assert!(!pilot.reader_finished(), "a local seat never loses a child");
 
     send_turn(&pilot.state, &pilot.sink, "fix demo.txt").unwrap();
@@ -1549,6 +1632,7 @@ fn pair_host_spawns_local_backend_without_a_child() {
         task: None,
         provider: Provider::Local {
             base_url: String::from("http://127.0.0.1:9"),
+            context: None,
         },
     };
     let err = match crate::pair_host::PairHost::spawn(no_model) {
@@ -1571,7 +1655,10 @@ fn pair_host_spawns_local_backend_without_a_child() {
         name: String::from("claude"),
         model: Some(String::from("test-model")),
         task: None,
-        provider: Provider::Local { base_url },
+        provider: Provider::Local {
+            base_url,
+            context: None,
+        },
     })
     .unwrap();
     assert_eq!(host.title(), "claude (test-model)");
@@ -1778,6 +1865,79 @@ fn ask_and_reply_turns_park_the_navigator_caret() {
     });
 }
 
+#[test]
+fn a_note_inside_an_edited_block_keeps_its_row() {
+    let text = "a\nb\nc\nd\ne";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    {
+        let mut st = state.lock().unwrap();
+        st.begin_turn("demo.txt", text, false);
+        // On "c" (row 2), inside rows 1..=3.
+        let id = st.take_note_id();
+        st.notes.push(Note {
+            id,
+            file: String::from("demo.txt"),
+            offset: 4,
+            body: String::from("remark"),
+        });
+    }
+    apply_fence_event(
+        &state,
+        FenceEvent::EditStart {
+            file: String::from("demo.txt"),
+            start: (1, 0),
+            end: (3, 1),
+        },
+    );
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("B\nC\nD\nX\nY")));
+    apply_fence_event(&state, FenceEvent::EditEnd);
+    let (row, short) = {
+        let st = state.lock().unwrap();
+        let lines = st.doc_lines("demo.txt").unwrap();
+        let n = &st.notes[0];
+        (position(&lines, n.offset).0, lines.len())
+    };
+    // New text "a B C D X Y e": the note was the block's second row (index 1
+    // of "b c d"), so it sits on "C" (row 2), not past the block on "e".
+    assert_eq!((row, short), (2, 7));
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+/// A note offset left inside a multi-byte character (kept across a rebootstrap)
+/// must not make the edit's note placement slice the text and panic.
+#[test]
+fn a_note_offset_inside_a_multibyte_character_survives_an_edit() {
+    let text = "aéx";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    {
+        let mut st = state.lock().unwrap();
+        st.begin_turn("demo.txt", text, false);
+        let id = st.take_note_id();
+        st.notes.push(Note {
+            id,
+            file: String::from("demo.txt"),
+            offset: 2, // inside "é" (bytes 1..3)
+            body: String::from("remark"),
+        });
+    }
+    apply_fence_event(
+        &state,
+        FenceEvent::EditStart {
+            file: String::from("demo.txt"),
+            start: (0, 0),
+            end: (0, 3),
+        },
+    );
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("new")));
+    apply_fence_event(&state, FenceEvent::EditEnd);
+    assert!(state.lock().is_ok(), "the state mutex is not poisoned");
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
 /// Region edge cases: an inverted whole-line range discards the edit via the
 /// Navigator OUTPUT channel (not stderr) without mutating the doc, and
 /// aborting a streamed edit un-shifts every note anchor (below, at, and inside
@@ -1883,6 +2043,7 @@ fn ui_reads_answer_instantly_while_the_pilot_mutex_is_held() {
         task: None,
         provider: Provider::Local {
             base_url: String::from("http://127.0.0.1:9"),
+            context: None,
         },
     })
     .unwrap();
@@ -1964,6 +2125,44 @@ fn the_seat_stays_busy_until_turn_done_is_consumed() {
         !settle(&false, || host.is_busy()),
         "consumed: the seat is idle again"
     );
+    drop(host);
+    // External selection turns must arm the same pending gate until poll()
+    // consumes TurnDone so a subsequent workspace turn cannot steal its origin.
+    let (cmd, _) = fake_claude_cmd(&harness, "stream");
+    let mut host =
+        crate::pair_host::PairHost::spawn_cmd(&harness.socket, "nav", None, cmd).unwrap();
+    let state = host.state_for_tests().expect("pilot state");
+    host.send_external_selection_turn("/usr/include/x.h", (0, 0), "explain", "hello world")
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while state.lock().unwrap().turn_active() {
+        assert!(
+            Instant::now() < deadline,
+            "the external turn never finished"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        host.is_busy(),
+        "external turn must stay busy until poll() consumes TurnDone"
+    );
+    assert!(
+        host.send_yield_turn("demo.txt", "hello world").is_err(),
+        "a workspace turn must be refused before external TurnDone is consumed"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if host
+            .poll()
+            .iter()
+            .any(|e| matches!(e, crate::pair_host::PairEvent::TurnDone { .. }))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "external TurnDone never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!settle(&false, || host.is_busy()), "external turn consumed");
     drop(host);
 }
 
@@ -2062,14 +2261,29 @@ fn drop_detaches_grace_kill_and_join_teardowns_reaps_child() {
     let exists = |pid| unsafe { libc::kill(pid, 0) } == 0;
     assert!(exists(pid), "the sleeper child must be running");
 
+    // Simulate a worker stuck inside a relay write. A blocking teardown
+    // would wait for the entire timeout before it could release the pilot.
+    let state = host.state_for_tests().unwrap();
+    let (held, locked) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let _guard = state.lock().unwrap();
+        held.send(()).unwrap();
+        let _ = resume.recv_timeout(Duration::from_secs(5));
+    });
+    locked.recv_timeout(Duration::from_secs(5)).unwrap();
     let t = Instant::now();
     drop(host);
+    assert!(crate::pair_host::retiring(&harness.socket));
+    release.send(()).unwrap();
+    writer.join().unwrap();
     assert!(
         t.elapsed() < Duration::from_secs(1),
         "Drop blocked on the grace-kill for {:?}; teardown must be detached",
         t.elapsed()
     );
     crate::pair_host::join_teardowns();
+    assert!(!crate::pair_host::retiring(&harness.socket));
     assert!(
         !exists(pid),
         "after join_teardowns the dropped host's child must be reaped"
@@ -2241,7 +2455,11 @@ fn pair_host_note_lifecycle_fenced_manual_and_across_turns() {
         expected
     );
 
-    host.append_to_note(id_a, "you: tell me more");
+    assert!(host.append_to_note(id_a, "you: tell me more"));
+    assert!(
+        !host.append_to_note(9999, "to a box that is gone"),
+        "a missing note reports the failed write"
+    );
     let expected = vec![
         first.clone(),
         (id_a, 0, "turn summary\nyou: tell me more".to_string()),
@@ -2316,6 +2534,56 @@ fn yield_turn_suppresses_edits() {
     drop(host);
 }
 
+/// #1382: the owner renames the file the navigator is streaming a
+/// replacement into. The rest of the stream lands in it under its new name,
+/// and an abort still puts the original text back, instead of both looking
+/// for the old path, finding no document, and leaving half a replacement.
+#[test]
+fn a_stream_follows_its_file_when_the_owner_renames_it() {
+    let harness = OwnerHarness::start("hello world");
+    let (state, stop, pump) = pumped_state(&harness);
+    let renamed = |h: &OwnerHarness| {
+        h.owner
+            .lock()
+            .unwrap()
+            .doc_text("renamed.txt")
+            .map(str::to_string)
+    };
+
+    apply_fence_event(
+        &state,
+        FenceEvent::EditStart {
+            file: String::from("demo.txt"),
+            start: (0, 6),
+            end: (0, 11),
+        },
+    );
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("stream")));
+    harness.wait_until("the first chunk to land", |h| {
+        h.doc().as_deref() == Some("hello stream")
+    });
+
+    harness
+        .owner
+        .lock()
+        .unwrap()
+        .rename_path("demo.txt", "renamed.txt");
+    harness.wait_until("the navigator to hear of the rename", |_| {
+        state.lock().unwrap().session.is_live("renamed.txt")
+    });
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("ed edit")));
+    harness.wait_until("the rest of the stream to land in the renamed file", |h| {
+        renamed(h).as_deref() == Some("hello streamed edit")
+    });
+
+    apply_fence_event(&state, FenceEvent::EditAbort);
+    harness.wait_until("the abort to restore the original text", |h| {
+        renamed(h).as_deref() == Some("hello world")
+    });
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
 /// #1965: a reply turn is invited and can edit the buffer, while a following
 /// yield turn still discards edits. One seated model edits on every turn:
 /// reply 1 lands, yield 2 is discarded, reply 3 lands.
@@ -2358,4 +2626,747 @@ fn a_yield_after_a_reply_still_discards_edits() {
         "the yield's edit must be suppressed"
     );
     drop(host);
+}
+
+/// A busy endpoint (503) is asked again after a pause instead of failing the
+/// turn; the second attempt's stream is the answer.
+#[test]
+fn a_busy_endpoint_is_retried_before_the_turn_fails() {
+    let harness = OwnerHarness::start("hello world");
+    let (state, stop, pump) = pumped_state(&harness);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let ok_body = format!(
+        "event: content_block_delta\ndata: {}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"fine"}})
+    );
+    let server = std::thread::spawn(move || {
+        let mut served = 0;
+        for attempt in 0..2 {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                if let Some(h) = text.find("\r\n\r\n") {
+                    let cl = text[..h]
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if req.len() >= h + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            served += 1;
+            let resp = if attempt == 0 {
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbusy"
+                    .to_string()
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{ok_body}"
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes());
+        }
+        served
+    });
+    let (turn_tx, turn_rx) = std::sync::mpsc::channel();
+    let mut messages = vec![json!({ "role": "user", "content": "hi" })];
+    state.lock().unwrap().turn_active = true;
+    local::stream_turn_until(
+        &base_url,
+        "test-model",
+        PAIR_SYSTEM_PROMPT,
+        &mut messages,
+        &state,
+        &turn_tx,
+        Instant::now() + Duration::from_secs(30),
+    );
+    assert_eq!(server.join().unwrap(), 2, "asked twice");
+    let end = turn_rx.try_recv().expect("turn ended");
+    assert!(!end.is_error, "the retry answered: {}", end.text);
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+/// Context accounting: nothing happens under the limit; over it the oldest
+/// exchanges go first, whole, keeping the newest turn; a turn that cannot fit
+/// alone is reported, not sent.
+#[test]
+fn context_fit_trims_oldest_exchanges_and_refuses_oversized_turns() {
+    use super::context::*;
+    use serde_json::json;
+    let big = "x".repeat(30_000); // ~10k tokens
+    let mk = |role: &str, text: &str| json!({ "role": role, "content": text });
+    let mut m = vec![
+        mk("user", &big),
+        mk("assistant", "ok"),
+        mk("user", &big),
+        mk("assistant", "ok"),
+        mk("user", "now"),
+    ];
+    assert!(matches!(
+        fit("sys", &mut m.clone(), 100_000, 8192),
+        Fit::Ok { .. }
+    ));
+    // 24k window: reserve is a quarter (6k) -> 18k budget: one big turn fits.
+    let r = fit("sys", &mut m, 24_000, 6_000);
+    assert!(matches!(r, Fit::Trimmed { .. }), "{r:?}");
+    assert_eq!(m.last().unwrap()["content"], "now");
+    assert_eq!(m[0]["role"], "user");
+    assert!(estimate("sys", &m) <= 18_000);
+    // A single turn bigger than the whole window is refused, and kept.
+    let mut one = vec![mk("user", &"y".repeat(300_000))];
+    assert!(matches!(
+        fit("sys", &mut one, 24_000, 6_000),
+        Fit::TooBig { .. }
+    ));
+    assert_eq!(one.len(), 1);
+    assert!(too_big_message(100_000, 24_000).contains("--context"));
+}
+
+/// `local` and the older `ollama` both seat a local endpoint; anything else
+/// is the claude CLI.
+#[test]
+fn local_and_ollama_both_name_a_local_endpoint() {
+    for name in ["local", "ollama"] {
+        assert_eq!(
+            Provider::from_record(Some(name), Some("http://h:1")),
+            Provider::Local {
+                base_url: "http://h:1".into(),
+                context: None,
+            },
+            "{name}"
+        );
+        assert!(crate::pair::is_local(Some(name)));
+    }
+    assert_eq!(
+        Provider::from_record(Some("claude"), None),
+        Provider::Claude
+    );
+    assert!(!crate::pair::is_local(None));
+}
+
+/// An OpenCode gateway wants a session header; no other host gets one, and a
+/// look-alike domain does not count.
+#[test]
+fn only_opencode_gateways_get_the_session_header() {
+    use local::wants_session_header as w;
+    assert!(w("https://opencode.ai/inference/go"));
+    assert!(w("https://api.opencode.ai/x"));
+    assert!(!w("http://localhost:11434"));
+    assert!(!w("https://notopencode.ai/x"));
+    assert!(!w("https://opencode.ai.evil.example/x"));
+    assert!(!w("https://evil.example/opencode.ai"));
+}
+
+/// History: trimming keeps the tail starting on a user message; saved local
+/// messages round-trip; the claude flags are `--session-id` first and
+/// `--resume` once the CLI has the transcript.
+#[test]
+fn pair_history_trims_roundtrips_and_picks_claude_flags() {
+    use super::history::*;
+    use serde_json::json;
+    let msgs: Vec<_> = (0..10)
+        .map(|i| json!({ "role": if i % 2 == 0 { "user" } else { "assistant" }, "content": i }))
+        .collect();
+    let t = trim(msgs.clone());
+    assert!(t.len() <= KEEP_MESSAGES);
+    assert_eq!(t[0]["role"], "user");
+    assert_eq!(t.last().unwrap()["content"], 9);
+
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("pair/x.json");
+    history::save_local(&f, &msgs);
+    assert_eq!(load_local(&f), t);
+
+    let sess = dir.path().join("s/x.session");
+    let cfg = dir.path().join("claude");
+    let first = claude_args_in(&sess, &cfg, Mode::On);
+    assert_eq!(first[0], "--session-id");
+    let id = first[1].clone();
+    // The CLI has not written a transcript yet: still a new session, new id.
+    assert_eq!(claude_args_in(&sess, &cfg, Mode::On)[0], "--session-id");
+    let id2 = std::fs::read_to_string(&sess).unwrap();
+    std::fs::create_dir_all(cfg.join("projects/p")).unwrap();
+    std::fs::write(cfg.join(format!("projects/p/{id2}.jsonl")), "{}").unwrap();
+    assert_eq!(
+        claude_args_in(&sess, &cfg, Mode::On),
+        vec!["--resume".to_string(), id2.clone()]
+    );
+    assert_ne!(id, id2);
+    // fresh discards; off adds nothing.
+    assert_eq!(claude_args_in(&sess, &cfg, Mode::Fresh)[0], "--session-id");
+    assert!(claude_args_in(&sess, &cfg, Mode::Off).is_empty());
+}
+
+/// A base that already carries an API version keeps it (Gemini's
+/// `/v1beta/openai`, OpenAI-style `/v1`); a bare host or prefix gets `/v1`.
+#[test]
+fn the_endpoint_url_does_not_double_an_api_version() {
+    use local::endpoint_url as u;
+    let chat = "/v1/chat/completions";
+    assert_eq!(
+        u(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            chat
+        ),
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    );
+    assert_eq!(
+        u("https://opencode.ai/inference/go/v1/", chat),
+        "https://opencode.ai/inference/go/v1/chat/completions"
+    );
+    assert_eq!(
+        u("https://opencode.ai/inference/go", chat),
+        "https://opencode.ai/inference/go/v1/chat/completions"
+    );
+    assert_eq!(
+        u("http://localhost:11434", "/v1/messages"),
+        "http://localhost:11434/v1/messages"
+    );
+    assert_eq!(
+        u("https://api.example.com/v2", chat),
+        "https://api.example.com/v2/chat/completions"
+    );
+    // Not a version: names that merely start with a v.
+    assert_eq!(
+        u("https://host/vllm", chat),
+        "https://host/vllm/v1/chat/completions"
+    );
+}
+
+/// A window too small for the usual reserve leaves the answer a quarter of
+/// it, and that is what the request may ask for.
+#[test]
+fn a_small_context_window_caps_the_reply_it_asks_for() {
+    assert_eq!(context::reserve(4096, 8192), 1024);
+    assert_eq!(context::reserve(131_072, 8192), 8192);
+    // A model with more output room keeps it, up to a quarter of the window.
+    assert_eq!(context::reserve(131_072, 65_536), 32_768);
+    assert_eq!(context::reserve(400_000, 65_536), 65_536);
+}
+
+/// A failed model-list fetch does not stand forever, and the picker's list
+/// replaces it.
+#[test]
+fn a_published_list_replaces_a_cached_failure() {
+    use super::models::{self, ModelInfo};
+    let base = "http://127.0.0.1:1/cache-test";
+    models::remember_failure_for_test(base);
+    let m = ModelInfo {
+        id: "m".into(),
+        chat: true,
+        wire: None,
+        wire_base: None,
+        context: None,
+        output: Some(32_000),
+        training: false,
+        free: false,
+    };
+    models::publish(base, std::slice::from_ref(&m));
+    assert_eq!(models::cached_for_test(base), Some(Some(vec![m])));
+}
+
+/// History holds whole buffers: nobody else on the machine may read it.
+#[cfg(unix)]
+#[test]
+fn saved_history_is_private_to_the_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("pair/x.messages.json");
+    let msgs = vec![serde_json::json!({ "role": "user", "content": "secret" })];
+    history::save_local(&f, &msgs);
+    history::save_local(&f, &msgs); // a replacement keeps the mode
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&f), 0o600);
+    assert_eq!(mode(f.parent().unwrap()), 0o700);
+    let leftovers = std::fs::read_dir(f.parent().unwrap()).unwrap().count();
+    assert_eq!(leftovers, 1, "no temp file is left behind");
+}
+
+const MODEL_LIST: &str = r#"{"object":"list","data":[
+ {"id":"deepseek-v4.1-flash","type":"chat","recommended_api":"chat-completions",
+  "api":{"chat-completions":{"base_url":"https://x.ai/go/openai/v1"}},
+  "limit":{"context":1000000,"output":384000},
+  "cost":{"text":{"input":{"price":0.15},"output":{"price":0.6}}},"go":{"training":false}},
+ {"id":"qwen3.8-flash","type":"chat","recommended_api":"messages",
+  "api":{"messages":{"base_url":"https://x.ai/go/anthropic/v1"}},
+  "limit":{"context":1000000,"output":131072},"go":{"training":false}},
+ {"id":"grok-4.7","type":"chat","recommended_api":"responses",
+  "api":{"responses":{"base_url":"https://x.ai/go/openai/v1"}},"limit":{"context":500000,"output":500000}},
+ {"id":"iceman-contributor-free","type":"chat","recommended_api":"chat-completions",
+  "api":{"chat-completions":{"base_url":"https://x.ai/go/openai/v1"}},
+  "limit":{"context":262144,"output":131072},
+  "cost":{"text":{"input":{"price":0},"output":{"price":0}}},"go":{"training":true}},
+ {"id":"text-embedding-3-small","type":"embedding","recommended_api":"embeddings"},
+ {"id":"plain-model"}
+]}"#;
+
+/// The endpoint's list is read for wire, base, limits and the training flag;
+/// a plain OpenAI-style entry (id only) stays unclassified.
+#[test]
+fn the_model_list_is_parsed_for_wire_limits_and_flags() {
+    use super::models::{Wire, parse};
+    let anthropic =
+        parse(r#"{"data":[{"type":"model","id":"chat-1"},{"type":"embedding","id":"vector-1"}]}"#);
+    assert!(anthropic[0].usable());
+    assert!(!anthropic[1].usable());
+    let models = parse(MODEL_LIST);
+    assert_eq!(models.len(), 6);
+    let ds = &models[0];
+    assert_eq!(ds.wire, Some(Wire::OpenAi));
+    assert_eq!(ds.wire_base.as_deref(), Some("https://x.ai/go/openai/v1"));
+    assert_eq!((ds.context, ds.output), (Some(1_000_000), Some(384_000)));
+    assert!(!ds.free && !ds.training && ds.usable());
+    assert_eq!(models[1].wire, Some(Wire::Anthropic));
+    assert!(!models[2].usable(), "the responses wire is not spoken");
+    assert!(models[3].free && models[3].training);
+    assert!(models[3].label().contains("trains on your data"));
+    assert!(
+        !models[4].usable(),
+        "an embedding model is not a chat model"
+    );
+    assert!(models[5].usable() && models[5].wire.is_none());
+    // Not a model list at all.
+    assert!(parse("<html>").is_empty() && parse("{\"error\":1}").is_empty());
+}
+
+/// The model's list entry picks the wire, its base and a reply cap; a pinned
+/// wire or an explicit cap wins.
+#[test]
+fn the_model_entry_configures_the_turn_unless_pinned() {
+    let models = super::models::parse(MODEL_LIST);
+    let given = "https://x.ai/go";
+    let p = local::plan_for_test(Some(&models[0]), given, None, None);
+    assert_eq!(p.0, "https://x.ai/go/openai/v1");
+    assert!(p.1 == Some("openai") && p.2 == 65_536 && p.3.is_none());
+    let p = local::plan_for_test(Some(&models[1]), given, None, None);
+    assert_eq!(
+        (p.0.as_str(), p.1),
+        ("https://x.ai/go/anthropic/v1", Some("anthropic"))
+    );
+    assert_eq!(p.2, 65_536);
+    let p = local::plan_for_test(Some(&models[2]), given, None, None);
+    assert_eq!(p.3.as_deref(), Some("responses"));
+    // Pinned wire: the base stays, the list's wire is not applied.
+    let p = local::plan_for_test(Some(&models[1]), given, Some("openai"), Some(1000));
+    assert_eq!((p.0.as_str(), p.1, p.2), (given, None, 1000));
+    // No list: today's behaviour.
+    let p = local::plan_for_test(None, given, None, None);
+    assert_eq!((p.0.as_str(), p.1, p.2), (given, None, 8192));
+}
+
+/// A fetch that fails after the picker published a list must not wipe it.
+#[test]
+fn a_late_failed_fetch_keeps_a_published_list() {
+    use super::models::{self, ModelInfo};
+    let base = "http://127.0.0.1:1/race-test";
+    let m = ModelInfo {
+        id: "m".into(),
+        chat: true,
+        wire: None,
+        wire_base: None,
+        context: None,
+        output: None,
+        training: false,
+        free: false,
+    };
+    models::publish(base, std::slice::from_ref(&m));
+    assert_eq!(models::fail_for_test(base), Some(vec![m.clone()]));
+    assert_eq!(models::cached_for_test(base), Some(Some(vec![m])));
+}
+
+/// A claude config directory that cannot be read right now does not erase
+/// the saved session id: the run starts a fresh conversation but the id is
+/// kept for when the directory is readable again.
+#[test]
+fn an_unreadable_claude_config_keeps_the_saved_session_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = dir.path().join("x.session");
+    std::fs::write(&saved, "keep-me").unwrap();
+    let config = dir.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    // `projects` is a file: reading it as a directory fails, not NotFound.
+    std::fs::write(config.join("projects"), "").unwrap();
+    let args = history::claude_args_in(&saved, &config, history::Mode::On);
+    assert_eq!(args[0], "--session-id");
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "keep-me");
+    // A config with no projects folder at all means no transcript: replaced.
+    let empty = dir.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let args = history::claude_args_in(&saved, &empty, history::Mode::On);
+    assert_eq!(args[0], "--session-id");
+    assert_ne!(std::fs::read_to_string(&saved).unwrap(), "keep-me");
+}
+
+/// Anthropic's list marks every entry `"type": "model"`; those are chat
+/// models, and an embeddings entry still is not.
+#[test]
+fn anthropic_model_objects_are_chat_models() {
+    let list = super::models::parse(
+        r#"{"data":[{"id":"claude-x","type":"model"},{"id":"emb","type":"embedding"}]}"#,
+    );
+    let chat: Vec<_> = list
+        .iter()
+        .filter(|m| m.chat)
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(chat, ["claude-x"]);
+}
+
+/// A conversation resumes on the same server only: a switch to another one
+/// starts empty instead of sending the old transcript there.
+#[test]
+fn history_is_keyed_by_server() {
+    let ws = std::path::Path::new("/w");
+    let local = history::local_path(ws, "navigator", "http://localhost:52625/v1");
+    assert_eq!(
+        local,
+        history::local_path(ws, "navigator", "http://localhost:52625/v1/")
+    );
+    assert_ne!(
+        local,
+        history::local_path(ws, "navigator", "https://hosted.example/v1")
+    );
+}
+
+/// "New Conversation" deletes what the seat would resume: the local
+/// conversation of that server (the claude session id goes with it).
+#[test]
+fn forgetting_the_conversation_deletes_what_the_seat_resumes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let url = "http://localhost:52625/v1";
+    let local = history::local_path(ws, "navigator", url);
+    std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+    std::fs::write(&local, r#"[{"role":"user","content":"old"}]"#).unwrap();
+    history::forget_conversation(ws, "navigator", Some(url)).unwrap();
+    assert_eq!(std::fs::read(&local).unwrap(), b"[]");
+    std::fs::remove_file(&local).unwrap();
+    // Nothing to forget is not an error.
+    history::forget_conversation(ws, "navigator", None).unwrap();
+    std::fs::create_dir(&local).unwrap();
+    assert!(history::forget_conversation(ws, "navigator", Some(url)).is_err());
+    std::fs::remove_dir(&local).unwrap();
+}
+
+/// A retired seat's late write never lands over its replacement's, and a write
+/// made before retirement stays.
+#[test]
+fn a_retired_seat_does_not_overwrite_its_replacements_history() {
+    use std::sync::atomic::AtomicBool;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("h.json");
+    let old_seat = AtomicBool::new(false);
+    let new_seat = AtomicBool::new(false);
+    history::save_local_unless_retired(
+        &path,
+        &[json!({"role": "user", "content": "old1"})],
+        &old_seat,
+    );
+    // The seat is toggled off and on: the old one retires, the new one saves.
+    history::retire(&old_seat);
+    history::save_local_unless_retired(
+        &path,
+        &[json!({"role": "user", "content": "new"})],
+        &new_seat,
+    );
+    // The old worker finishes its turn late.
+    history::save_local_unless_retired(
+        &path,
+        &[json!({"role": "user", "content": "stale"})],
+        &old_seat,
+    );
+    let kept = history::load_local(&path);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0]["content"], "new");
+}
+
+/// A reasoning model's `reasoning_content` deltas never reach the fence
+/// machine or the history, but arrive as one `Thinking` event per turn.
+#[test]
+fn reasoning_content_becomes_one_thinking_event() {
+    let harness = OwnerHarness::start("hello world");
+    let session = connect_session(&harness.socket, "pilot").unwrap();
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+    let state = Arc::new(Mutex::new(PairState::new(session, Some(ev_tx))));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let mut sse = String::new();
+    for delta in [
+        json!({ "reasoning_content": "weigh " }),
+        json!({ "reasoning_content": "options" }),
+        json!({ "content": "done" }),
+    ] {
+        let ev = json!({ "choices": [{ "index": 0, "delta": delta }] });
+        sse.push_str(&format!("data: {ev}\n\n"));
+    }
+    sse.push_str("data: [DONE]\n\n");
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().unwrap();
+            let req = drain_http_request(&mut sock);
+            let resp = if String::from_utf8_lossy(&req).contains("/v1/chat/completions") {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     connection: close\r\n\r\n{sse}"
+                )
+            } else {
+                String::from(
+                    "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\
+                     connection: close\r\n\r\n{\"error\":\"Not Found\"}",
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes());
+        }
+    });
+    let (turn_tx, turn_rx) = std::sync::mpsc::channel();
+    let mut messages = vec![json!({ "role": "user", "content": "think" })];
+    local::stream_turn(
+        &base_url,
+        "test-model",
+        PAIR_SYSTEM_PROMPT,
+        &mut messages,
+        &state,
+        &turn_tx,
+    );
+    server.join().unwrap();
+    assert!(!turn_rx.try_recv().expect("turn ended").is_error);
+    let thinking: Vec<String> = ev_rx
+        .try_iter()
+        .filter_map(|e| match e {
+            crate::pair_host::PairEvent::Thinking(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(thinking, ["weigh options"]);
+    assert!(!messages[1].to_string().contains("weigh"), "{messages:?}");
+}
+
+fn params<'a>(
+    system: &'a str,
+    sampler: &'a crate::session::PairTuning,
+) -> local::RequestParams<'a> {
+    local::RequestParams {
+        model: "m",
+        system,
+        cap: 1000,
+        reasoning: None,
+        sampler,
+    }
+}
+
+fn convo() -> Vec<Value> {
+    vec![
+        json!({ "role": "user", "content": "q1" }),
+        json!({ "role": "assistant", "content": "a1" }),
+        json!({ "role": "user", "content": "q2" }),
+    ]
+}
+
+/// The OpenAI wire carries the system prompt as the first message and never
+/// a top-level `system`; with no prompt none is invented.
+#[test]
+fn the_openai_body_puts_the_system_prompt_in_messages() {
+    let none = crate::session::PairTuning::default();
+    let r = local::request(local::Api::OpenAi, &params("SYS", &none), &convo());
+    assert_eq!(r.path, "/v1/chat/completions");
+    assert!(r.body.get("system").is_none());
+    assert_eq!(
+        r.body["messages"][0],
+        json!({ "role": "system", "content": "SYS" })
+    );
+    assert_eq!(r.body["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(r.body["max_tokens"], 1000);
+    assert!(r.headers.iter().all(|(n, _)| *n != "anthropic-version"));
+    let r = local::request(local::Api::OpenAi, &params("", &none), &convo());
+    assert_eq!(r.body["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(r.body["messages"][0]["role"], "user");
+}
+
+/// The Anthropic wire: top-level `system`, only user/assistant messages, the
+/// required `max_tokens`, and `anthropic-version` as a header.
+#[test]
+fn the_anthropic_body_keeps_system_top_level() {
+    let none = crate::session::PairTuning::default();
+    let r = local::request(local::Api::Anthropic, &params("SYS", &none), &convo());
+    assert_eq!(r.path, "/v1/messages");
+    assert_eq!(r.body["system"], "SYS");
+    assert_eq!(r.body["messages"].as_array().unwrap().len(), 3);
+    assert!(
+        r.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["role"] != "system")
+    );
+    assert_eq!(r.body["max_tokens"], 1000);
+    assert!(
+        r.headers
+            .iter()
+            .any(|(n, v)| *n == "anthropic-version" && v == "2023-06-01")
+    );
+    assert!(r.body.get("anthropic-version").is_none());
+}
+
+/// A system message already in the conversation wins; there is exactly one
+/// system prompt on either wire.
+#[test]
+fn an_existing_system_message_wins_and_is_never_duplicated() {
+    let none = crate::session::PairTuning::default();
+    let mut msgs = convo();
+    msgs.insert(0, json!({ "role": "system", "content": "OWN" }));
+    let r = local::request(local::Api::OpenAi, &params("SYS", &none), &msgs);
+    let systems = r.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "system")
+        .count();
+    assert_eq!(systems, 1);
+    assert_eq!(r.body["messages"][0]["content"], "OWN");
+    let r = local::request(local::Api::Anthropic, &params("SYS", &none), &msgs);
+    assert_eq!(r.body["system"], "OWN");
+    assert!(
+        r.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["role"] != "system")
+    );
+}
+
+/// Sampler fields are sent only when set, and each wire gets only its own.
+#[test]
+fn each_wire_receives_only_the_sampler_fields_it_supports() {
+    let none = crate::session::PairTuning::default();
+    for api in [local::Api::OpenAi, local::Api::Anthropic] {
+        let b = local::request(api, &params("S", &none), &convo()).body;
+        for k in [
+            "temperature",
+            "top_p",
+            "top_k",
+            "seed",
+            "presence_penalty",
+            "frequency_penalty",
+        ] {
+            assert!(b.get(k).is_none(), "{k} is not sent unless set");
+        }
+    }
+    let all = crate::session::PairTuning {
+        temperature: Some(0.0),
+        top_p: Some(0.8),
+        top_k: Some(20),
+        seed: Some(7),
+        presence_penalty: Some(1.5),
+        frequency_penalty: Some(0.25),
+        ..Default::default()
+    };
+    let o = local::request(local::Api::OpenAi, &params("S", &all), &convo()).body;
+    assert_eq!(o["temperature"], 0.0);
+    assert_eq!(
+        (o["top_p"].as_f64(), o["top_k"].as_u64(), o["seed"].as_u64()),
+        (Some(0.8), Some(20), Some(7))
+    );
+    assert_eq!(
+        (
+            o["presence_penalty"].as_f64(),
+            o["frequency_penalty"].as_f64()
+        ),
+        (Some(1.5), Some(0.25))
+    );
+    // top_k on the OpenAI wire only when asked for.
+    let no_k = crate::session::PairTuning {
+        temperature: Some(0.0),
+        ..Default::default()
+    };
+    assert!(
+        local::request(local::Api::OpenAi, &params("S", &no_k), &convo())
+            .body
+            .get("top_k")
+            .is_none()
+    );
+    let a = local::request(local::Api::Anthropic, &params("S", &all), &convo()).body;
+    assert_eq!(
+        (
+            a["temperature"].as_f64(),
+            a["top_p"].as_f64(),
+            a["top_k"].as_u64()
+        ),
+        (Some(0.0), Some(0.8), Some(20))
+    );
+    for k in ["seed", "presence_penalty", "frequency_penalty"] {
+        assert!(a.get(k).is_none(), "{k} has no Anthropic field");
+    }
+    // The Anthropic wire's temperature tops out at 1.
+    let hot = crate::session::PairTuning {
+        temperature: Some(1.7),
+        ..Default::default()
+    };
+    assert_eq!(
+        local::request(local::Api::Anthropic, &params("S", &hot), &convo()).body["temperature"],
+        1.0
+    );
+}
+
+/// After the 404 on /v1/messages the second request is the OpenAI body, not
+/// the Anthropic one on a new path: the system prompt reaches the model.
+#[test]
+fn the_fallback_request_is_rebuilt_in_the_openai_shape() {
+    let harness = OwnerHarness::start("hello world");
+    let (state, stop, pump) = pumped_state(&harness);
+    let (base_url, _paths, bodies, server) = serve_openai_only_recording(vec!["hi"], 2);
+    let (turn_tx, _turn_rx) = std::sync::mpsc::channel();
+    let mut messages = vec![json!({ "role": "user", "content": "go" })];
+    local::stream_turn(
+        &base_url,
+        "test-model",
+        "SYSTEM PROMPT",
+        &mut messages,
+        &state,
+        &turn_tx,
+    );
+    server.join().unwrap();
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies[0].0, "/v1/messages");
+    assert_eq!(bodies[0].1["system"], "SYSTEM PROMPT");
+    assert_eq!(bodies[1].0, "/v1/chat/completions");
+    assert!(bodies[1].1.get("system").is_none());
+    assert_eq!(
+        bodies[1].1["messages"][0],
+        json!({ "role": "system", "content": "SYSTEM PROMPT" })
+    );
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+/// An ask about a file outside the workspace is read-only prose over the
+/// selected rows only.
+#[test]
+fn external_selection_turn_is_read_only_and_scoped() {
+    let t =
+        compose_external_selection_turn("/usr/include/x.h", (1, 2), "what is this", "a\nb\nc\nd");
+    assert!(t.contains("OUTSIDE the workspace"));
+    assert!(t.contains("1|b") && t.contains("2|c"));
+    assert!(!t.contains("0|a") && !t.contains("3|d"));
+    assert!(t.contains("Do NOT emit EDIT or NOTE"));
+}
+
+/// A selection-scoped ask carries only the selected rows, numbered by their
+/// real file row, and never the rest of the file.
+#[test]
+fn selection_ask_turn_omits_rest_of_file() {
+    let t = compose_ask_turn_selection("a.rs", (2, 3), "explain", "l0\nl1\nl2\nl3\nl4");
+    assert!(t.contains("2|l2") && t.contains("3|l3"));
+    assert!(!t.contains("l0") && !t.contains("l4"));
+    assert!(t.contains("lines 3-4 in your partner's gutter"));
+    assert!(t.contains("explain"));
 }

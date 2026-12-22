@@ -90,6 +90,11 @@ impl Editor {
     pub(crate) fn sync_tab_cells(&self) {
         set_tab_cells(self.indent_style().width as usize);
     }
+
+    /// Take the hardware scroll hint emitted by the most recent render pass.
+    pub fn take_scroll_hint(&mut self) -> Option<crate::ansi_backend::ScrollHint> {
+        self.pending_scroll_hint.take()
+    }
 }
 
 pub(super) fn set_tab_cells(n: usize) {
@@ -160,6 +165,28 @@ pub(super) fn char_cells_from(
 
 /// Cells `text` takes from display cell `origin` of its row on.
 pub(super) fn cells_from(text: &str, origin: usize) -> usize {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        if !bytes.contains(&b'\t') {
+            let mut w = 0usize;
+            for &b in bytes {
+                if b >= 0x20 && b != 0x7f {
+                    w += 1;
+                }
+            }
+            return w;
+        }
+        let tab = TAB_CELLS.with(std::cell::Cell::get).max(1);
+        let mut col = origin;
+        for &b in bytes {
+            if b == b'\t' {
+                col += tab - (col % tab);
+            } else if b >= 0x20 && b != 0x7f {
+                col += 1;
+            }
+        }
+        return col - origin;
+    }
     char_cells_from(text, origin).map(|(_, w)| w).sum()
 }
 
@@ -260,6 +287,7 @@ pub(super) fn span_rgb(style: ratatui::style::Style, default: (u8, u8, u8)) -> (
     }
 }
 
+#[cfg(test)]
 pub(super) fn merge_overlay(base: &[HiSpan], over: &[HiSpan]) -> Vec<HiSpan> {
     if over.is_empty() {
         return base.to_vec();
@@ -271,7 +299,7 @@ pub(super) fn merge_overlay(base: &[HiSpan], over: &[HiSpan]) -> Vec<HiSpan> {
 
 /// [`merge_overlay`] borrowing `base` directly when `over` is empty and
 /// writing into `scratch` otherwise so the row loop avoids per-line copies.
-fn merge_overlay_into<'a>(
+pub(super) fn merge_overlay_into<'a>(
     base: &'a [HiSpan],
     over: &[HiSpan],
     scratch: &'a mut Vec<HiSpan>,
@@ -281,10 +309,18 @@ fn merge_overlay_into<'a>(
     }
     scratch.clear();
     scratch.reserve(base.len() + over.len());
+    // Both `base` and `over` arrive sorted by `start` and non-overlapping.
+    // Advance the overlay cursor monotonically so each span is visited O(1)
+    // times instead of O(B * O).
+    let mut oi = 0usize;
     for b in base {
-        // Emit the parts of this base span not covered by any overlay span.
+        while oi < over.len() && over[oi].end <= b.start {
+            oi += 1;
+        }
         let mut cur = b.start;
-        for o in over.iter().filter(|o| o.end > b.start && o.start < b.end) {
+        let mut j = oi;
+        while j < over.len() && over[j].start < b.end {
+            let o = &over[j];
             if o.start > cur {
                 scratch.push(HiSpan {
                     start: cur,
@@ -296,6 +332,7 @@ fn merge_overlay_into<'a>(
             if cur >= b.end {
                 break;
             }
+            j += 1;
         }
         if cur < b.end {
             scratch.push(HiSpan {
@@ -312,29 +349,34 @@ fn merge_overlay_into<'a>(
     // would silently stop the moment an LSP attached. Carve those ranges out
     // of each overlay span instead. Keywords are BOLD as well, so the tag
     // test is the tag hue, not BOLD alone.
+    let mut bi = 0usize;
     for o in over {
+        while bi < base.len() && base[bi].end <= o.start {
+            bi += 1;
+        }
         let mut cur = o.start;
-        for k in base
-            .iter()
-            .filter(|b| crate::highlight::is_comment_tag_style(b.style))
-            .filter(|k| k.end > o.start && k.start < o.end)
-        {
-            if k.start > cur {
+        let mut j = bi;
+        while j < base.len() && base[j].start < o.end {
+            let k = &base[j];
+            if crate::highlight::is_comment_tag_style(k.style) {
+                if k.start > cur {
+                    scratch.push(HiSpan {
+                        start: cur,
+                        end: k.start,
+                        style: o.style,
+                    });
+                }
                 scratch.push(HiSpan {
-                    start: cur,
-                    end: k.start,
-                    style: o.style,
+                    start: k.start.max(o.start),
+                    end: k.end.min(o.end),
+                    style: k.style,
                 });
+                cur = cur.max(k.end);
+                if cur >= o.end {
+                    break;
+                }
             }
-            scratch.push(HiSpan {
-                start: k.start.max(o.start),
-                end: k.end.min(o.end),
-                style: k.style,
-            });
-            cur = cur.max(k.end);
-            if cur >= o.end {
-                break;
-            }
+            j += 1;
         }
         if cur < o.end {
             scratch.push(HiSpan {
@@ -344,7 +386,7 @@ fn merge_overlay_into<'a>(
             });
         }
     }
-    scratch.sort_by_key(|s| s.start);
+    scratch.sort_unstable_by_key(|s| s.start);
     scratch.as_slice()
 }
 
@@ -500,9 +542,19 @@ fn paint_gutter_number(
 
 /// Reusable scratch vectors hoisted across one [`Editor::render`] pass.
 #[derive(Default)]
-struct SpanScratch {
+pub(super) struct SpanScratch {
     merged: Vec<HiSpan>,
     shifted: Vec<HiSpan>,
+}
+
+/// Reusable scratch buffers kept on [`Editor`] across frames so steady-state
+/// renders do not allocate `RowCells`, highlight span scratch, overview-ruler
+/// ticks, or search-match span scratch (#2062).
+#[derive(Default)]
+pub(super) struct RenderScratch {
+    pub(super) row_cells: RowCells,
+    pub(super) span_scratch: SpanScratch,
+    pub(super) ruler_ticks: Vec<Option<OverviewMark>>,
 }
 
 /// What every visual row shares in one frame of [`Editor::render`]: the
@@ -545,7 +597,10 @@ struct RowFrame<'a> {
 
 impl Widget for &mut Editor {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        self.pending_scroll_hint = None;
+        let prev_scroll_frame = self.last_scroll_frame.take();
         self.settle_semantic_carry();
+        self.comment_caret.set(None);
         self.clamp_to_symbol_view();
         self.sync_tab_cells();
         let block_style = if self.focused {
@@ -730,7 +785,7 @@ impl Widget for &mut Editor {
         // breakpoints and fold chevrons, and the change bar, stay (#1576).
         let digits = match self.line_numbers {
             LineNumbers::Off => 0,
-            _ => (self.lines.len() + 1).to_string().len() as u16,
+            _ => ((self.lines.len() + 1).ilog10() + 1) as u16,
         };
         let gutter_width = digits + 1 + SIGN_MARGIN;
         self.last_gutter_width = gutter_width;
@@ -781,9 +836,9 @@ impl Widget for &mut Editor {
             .width
             .saturating_sub(gutter_width + 2 + u16::from(self.lines.len() > height))
             as usize;
-        let content_cols = self.content_cols(provisional_text_width);
-        let hbar_present =
-            !wrap && provisional_text_width > 0 && content_cols > provisional_text_width;
+        let hbar_present = !wrap
+            && provisional_text_width > 0
+            && self.content_cols(provisional_text_width) > provisional_text_width;
         let text_height = height - usize::from(hbar_present);
         self.last_text_rows = text_height as u16;
 
@@ -845,6 +900,12 @@ impl Widget for &mut Editor {
                 let group = 1 + self.box_rows_between(self.scroll, self.scroll + 1, bw);
                 self.scroll_sub = self.scroll_sub.min(group - 1);
             }
+            // A buffer edit while a tall box fills the viewport: the caret's
+            // own text row is above the top, so edit where it can be seen.
+            let edited = std::mem::replace(&mut self.seen_edit_seq, self.edit_seq) != self.edit_seq;
+            if edited && self.cursor_row == self.scroll {
+                self.scroll_sub = 0;
+            }
             let scroll_before = self.scroll;
             if text_height > 0 {
                 if self.cursor_row < self.scroll {
@@ -859,8 +920,15 @@ impl Widget for &mut Editor {
                 // overestimate their height (the cursor stays visible).
                 if !self.comment_boxes.is_empty() {
                     let bw = inner.width.saturating_sub(gutter_width + 3) as usize;
+                    // Rows already scrolled into the top line's own box
+                    // (`scroll_sub`) are off screen and cost nothing.
+                    let into_box = if self.scroll == scroll_before {
+                        self.scroll_sub
+                    } else {
+                        0
+                    };
                     while self.cursor_row + self.box_rows_between(self.scroll, self.cursor_row, bw)
-                        >= self.scroll + text_height
+                        >= self.scroll + text_height + into_box
                     {
                         self.scroll += 1;
                     }
@@ -910,20 +978,43 @@ impl Widget for &mut Editor {
         if let Some(metrics) = scrollbar_metrics {
             self.last_scrollbar = metrics.area;
         }
+        self.ensure_highlight_window(text_height);
+        if !wrap && text_height >= 4 && self.theme.ambient_glow().is_none() {
+            let scroll_w = (gutter_width + 1 + text_width).min(inner.width);
+            let scroll_rect = Rect {
+                x: inner.x,
+                y: inner.y,
+                width: scroll_w,
+                height: text_height as u16,
+            };
+            if let Some((prev_rect, prev_scroll)) = prev_scroll_frame
+                && prev_rect == scroll_rect
+                && prev_scroll != self.scroll
+            {
+                let delta = (self.scroll as i64 - prev_scroll as i64)
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                self.pending_scroll_hint = Some(crate::ansi_backend::ScrollHint {
+                    rect: scroll_rect,
+                    delta,
+                });
+            }
+            self.last_scroll_frame = Some((scroll_rect, self.scroll));
+        }
 
         // Clamp horizontal scroll (non-wrap only) so a wheel swipe can't
         // strand the buffer off-screen, then lay out the horizontal bar.
         // The extent depends on the width it is measured against, and the
         // final text column may be narrower than the provisional one.
-        let content_cols = self.content_cols(text_width as usize);
+        let content_cols = if wrap {
+            0
+        } else {
+            self.content_cols(text_width as usize)
+        };
         let max_scroll_col = content_cols.saturating_sub(text_width as usize);
         // The caret's own scroll may exceed the text's extent by the cell
         // after the last character, recomputed for the current width so
         // widening the pane drops stale offset; manual scrolling may not.
-        let limit = if !self.wrap_enabled()
-            && self.caret_scroll_allowed
-            && self.scroll_col > max_scroll_col
-        {
+        let limit = if !wrap && self.caret_scroll_allowed && self.scroll_col > max_scroll_col {
             max_scroll_col.max(self.caret_scroll_for_width(text_width as usize, 0))
         } else {
             max_scroll_col
@@ -1105,9 +1196,10 @@ impl Widget for &mut Editor {
             surfaces,
             gutter_hovered,
         };
-        // Each text row's geometry and span scratch, refilled per row (#873).
-        let mut row_cells = RowCells::with_capacity(text_width as usize + 1);
-        let mut span_scratch = SpanScratch::default();
+        // Each text row's geometry and span scratch, reused across frames (#873, #2062).
+        let mut scratch = std::mem::take(&mut self.render_scratch);
+        let row_cells = &mut scratch.row_cells;
+        let span_scratch = &mut scratch.span_scratch;
 
         for (row_idx, vis_row) in visual_rows.iter().enumerate() {
             let y = inner.y + row_idx as u16;
@@ -1145,8 +1237,8 @@ impl Widget for &mut Editor {
             let (line_len, row_width) = self.paint_row_text(
                 buf,
                 &frame,
-                &mut row_cells,
-                &mut span_scratch,
+                row_cells,
+                span_scratch,
                 y,
                 line_idx,
                 row_start,
@@ -1154,7 +1246,7 @@ impl Widget for &mut Editor {
             );
 
             self.paint_row_overlays(
-                buf, &frame, &row_cells, y, line_idx, row_start, row_end, line_len, row_width,
+                buf, &frame, row_cells, y, line_idx, row_start, row_end, line_len, row_width,
             );
 
             // The cursor itself is drawn by the host terminal as a hardware
@@ -1289,8 +1381,9 @@ impl Widget for &mut Editor {
                 Some(row) => rows_avail.min(row),
                 None => rows_avail,
             };
-            let sticky = self.sticky_lines.clone();
-            for (i, &line) in sticky.iter().take(max_rows).enumerate() {
+            let sticky_count = self.sticky_lines.len().min(max_rows);
+            for i in 0..sticky_count {
+                let line = self.sticky_lines[i];
                 let y = inner.y + i as u16;
                 for x in inner.x..inner.x + inner.width {
                     buf[(x, y)].set_symbol(" ");
@@ -1311,7 +1404,7 @@ impl Widget for &mut Editor {
             // The band just overpainted those rows, so any [Accept …] span
             // recorded there no longer matches what is on screen — a click
             // on a sticky header must never resolve an unseen conflict.
-            let band_end = inner.y + sticky.len().min(max_rows) as u16;
+            let band_end = inner.y + sticky_count as u16;
             self.merge_action_spans
                 .retain(|(y, _, _, _)| *y >= band_end);
         }
@@ -1322,16 +1415,18 @@ impl Widget for &mut Editor {
             // the thumb rides on, so problems and search hits off screen are
             // still visible. Computed first so `self` is free while painting.
             if self.overview_ruler {
-                let ticks = self.overview_ruler_rows_wrapped(
+                self.fill_overview_ruler_rows_wrapped(
                     metrics.area.height,
                     wrap.then_some(text_width as usize),
+                    &mut scratch.ruler_ticks,
                 );
-                paint_overview_ruler(buf, metrics.area, &ticks, self.theme);
+                paint_overview_ruler(buf, metrics.area, &scratch.ruler_ticks, self.theme);
             }
         }
         if let Some(metrics) = hbar_metrics {
             scrollbar::render_horizontal(buf, metrics, self.focused, self.theme);
         }
+        self.render_scratch = scratch;
     }
 }
 
@@ -1475,9 +1570,12 @@ impl Editor {
         // as a first cut, the colour already disambiguates.
         if first_row && let Some(mark) = self.git_marks.get(&line_idx) {
             let color = match mark {
-                GitMark::Added => self.theme.git_added(),
-                GitMark::Modified => self.theme.git_modified(),
-                GitMark::Deleted => self.theme.git_deleted(),
+                GitMark::Added { staged: false } => self.theme.git_added(),
+                GitMark::Added { staged: true } => self.theme.git_added_staged(),
+                GitMark::Modified { staged: false } => self.theme.git_modified(),
+                GitMark::Modified { staged: true } => self.theme.git_modified_staged(),
+                GitMark::Deleted { staged: false } => self.theme.git_deleted(),
+                GitMark::Deleted { staged: true } => self.theme.git_deleted_staged(),
             };
             // ┃ heavy vertical; ▎ left quarter block on a `surfaces`
             // theme, a crisp stripe on the cell edge rather than a line
@@ -1916,35 +2014,33 @@ impl Editor {
         // a coloured straight underline carries the severity instead. The
         // underline colour is independent of the glyph's foreground, so the
         // syntax/semantic colour underneath is preserved.
-        let empty_diag: Vec<(usize, usize, crate::lsp::manager::DiagnosticSeverity)> = Vec::new();
-        for &(sc, ec, severity) in self.diagnostic_spans.get(line_idx).unwrap_or(&empty_diag) {
-            let vs = row_cells.cell(sc);
-            // The exclusive end shifts by the hints before its LAST char,
-            // so an underline never swallows a hint anchored right at it.
-            let ve = row_cells.end(ec);
-            if ve > vs {
-                paint_diagnostic_underline(
-                    buf,
-                    frame.text_x,
-                    y,
-                    row_width,
-                    vs,
-                    ve,
-                    severity,
-                    self.theme,
-                );
+        if let Some(spans) = self.diagnostic_spans.get(&line_idx) {
+            for &(sc, ec, severity) in spans {
+                let vs = row_cells.cell(sc);
+                // The exclusive end shifts by the hints before its LAST char,
+                // so an underline never swallows a hint anchored right at it.
+                let ve = row_cells.end(ec);
+                if ve > vs {
+                    paint_diagnostic_underline(
+                        buf,
+                        frame.text_x,
+                        y,
+                        row_width,
+                        vs,
+                        ve,
+                        severity,
+                        self.theme,
+                    );
+                }
             }
         }
-        let empty_tags: Vec<(usize, usize, crate::lsp::manager::DiagnosticTags)> = Vec::new();
-        for &(sc, ec, tags) in self
-            .diagnostic_tag_spans
-            .get(line_idx)
-            .unwrap_or(&empty_tags)
-        {
-            let vs = row_cells.cell(sc);
-            let ve = row_cells.end(ec);
-            if ve > vs {
-                paint_diagnostic_tags(buf, frame.text_x, y, row_width, vs, ve, tags);
+        if let Some(tags_list) = self.diagnostic_tag_spans.get(&line_idx) {
+            for &(sc, ec, tags) in tags_list {
+                let vs = row_cells.cell(sc);
+                let ve = row_cells.end(ec);
+                if ve > vs {
+                    paint_diagnostic_tags(buf, frame.text_x, y, row_width, vs, ve, tags);
+                }
             }
         }
 
@@ -2329,6 +2425,11 @@ impl Editor {
         if self.last_inner.height == 0 {
             return None;
         }
+        // A focused comment-box reply field owns the caret: showing it in
+        // the buffer text while typing into the field misled the user.
+        if self.comment_focus.is_some() {
+            return self.comment_caret.get();
+        }
         self.sync_tab_cells();
         let text_x = self.last_inner.x + self.last_gutter_width + 1;
         if self.wrap_enabled() {
@@ -2456,16 +2557,6 @@ pub(super) struct RowCells {
 }
 
 impl RowCells {
-    /// Empty geometry pre-sized for a row of up to `cap` characters so filling
-    /// the first row does not double the backing buffer repeatedly.
-    pub(super) fn with_capacity(cap: usize) -> Self {
-        Self {
-            start: 0,
-            before: Vec::with_capacity(cap),
-            hints: Vec::new(),
-        }
-    }
-
     /// The geometry of a row showing `line` from buffer column `start`, with
     /// no inlay hints.
     pub(super) fn of_line(line: &str, start: usize) -> Self {
@@ -2492,14 +2583,18 @@ impl RowCells {
     ) {
         self.start = start;
         self.before.clear();
-        self.before.push(0);
-        let mut cells = 0;
-        // Tab stops count from the row's left edge, `origin` cells before its
-        // first character. A grapheme cluster's first character takes the
-        // whole cluster's cells and the rest none ([`char_cells_from`]).
-        for (_, w) in char_cells_from(text, origin) {
-            cells += w;
-            self.before.push(cells);
+        // Fast path: printable ASCII without tabs is strictly 1 display cell
+        // per character (documented invariant: empty `before` means 1:1).
+        if !(text.is_ascii() && !text.bytes().any(|b| b == b'\t' || b < 0x20 || b == 0x7f)) {
+            self.before.push(0);
+            let mut cells = 0;
+            // Tab stops count from the row's left edge, `origin` cells before its
+            // first character. A grapheme cluster's first character takes the
+            // whole cluster's cells and the rest none ([`char_cells_from`]).
+            for (_, w) in char_cells_from(text, origin) {
+                cells += w;
+                self.before.push(cells);
+            }
         }
         self.hints.clear();
         self.hints.extend(hints);
@@ -2510,6 +2605,9 @@ impl RowCells {
     /// where the selection's newline cell sits.
     pub(super) fn text_before(&self, col: usize) -> usize {
         let i = col.saturating_sub(self.start);
+        if self.before.is_empty() {
+            return i;
+        }
         match self.before.get(i) {
             Some(&cells) => cells,
             None => {
@@ -2645,44 +2743,55 @@ pub(super) fn paint_search_highlight(
             None => inactive_style,
         }
     };
-    let segments = crate::search::split_for_highlight(raw_line, needle, opts);
-    // `abs_col` tracks the absolute character index in the original line.
-    // Columns before the row's start are scrolled out; the rest map
-    // through the row's geometry and are painted inside `text_width`.
-    let mut abs_col: usize = 0;
-    for (chunk, is_match) in segments {
-        let chunk_cols = chunk.chars().count();
-        // Find in Selection (#1577): only matches wholly inside the window.
-        let in_window = window.is_none_or(|(lo, hi)| abs_col >= lo && abs_col + chunk_cols <= hi);
-        if is_match && in_window {
-            let is_active =
-                active_match_on_line.is_some_and(|(c, l)| c == abs_col && l == chunk_cols);
-            let style = restyle(is_active);
-            for c in 0..chunk_cols {
-                let absolute = abs_col + c;
-                if absolute < row.start {
-                    continue;
-                }
-                // A rendered log paints by ratatui's grapheme rules (#404),
-                // so its band goes through the same cell map the text did;
-                // the editor's text path goes through its row geometry.
-                if let Some(cells) = cells {
-                    if !paint_log_cells(buf, text_x, text_x + text_width, y, cells, absolute, style)
-                    {
-                        break;
-                    }
-                    continue;
-                }
-                if !paint_row_cells(buf, text_x, y, text_width, row, absolute, style) {
+    thread_local! {
+        static MATCH_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let painted = crate::find::with_cached_find(needle, opts, |compiled| {
+        let Some(compiled) = compiled else {
+            return false;
+        };
+        MATCH_SCRATCH.with(|cell| {
+            let mut matches = cell.borrow_mut();
+            compiled.line_char_matches_into(raw_line, window, &mut matches);
+            for &(abs_col, chunk_cols) in matches.iter() {
+                if row.cell(abs_col) >= usize::from(text_width) {
                     break;
                 }
+                let is_active =
+                    active_match_on_line.is_some_and(|(c, l)| c == abs_col && l == chunk_cols);
+                let style = restyle(is_active);
+                for c in 0..chunk_cols {
+                    let absolute = abs_col + c;
+                    if absolute < row.start {
+                        continue;
+                    }
+                    // A rendered log paints by ratatui's grapheme rules (#404),
+                    // so its band goes through the same cell map the text did;
+                    // the editor's text path goes through its row geometry.
+                    if let Some(cells) = cells {
+                        if !paint_log_cells(
+                            buf,
+                            text_x,
+                            text_x + text_width,
+                            y,
+                            cells,
+                            absolute,
+                            style,
+                        ) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if !paint_row_cells(buf, text_x, y, text_width, row, absolute, style) {
+                        break;
+                    }
+                }
             }
-        }
-        abs_col = abs_col.saturating_add(chunk_cols);
-        if row.cell(abs_col) >= usize::from(text_width) {
-            break;
-        }
-    }
+        });
+        true
+    });
+    let _ = painted;
 }
 
 /// Paint VS Code-style "selection highlight": a muted blue box over every
@@ -2703,15 +2812,30 @@ pub(super) fn paint_selection_occurrences(
     row: &RowCells,
     theme: crate::theme::Theme,
 ) {
-    if needle.is_empty() {
+    if needle.is_empty() || needle.len() > raw_line.len() {
         return;
     }
     let bg = theme.ui(Color::Rgb(0x37, 0x61, 0x8e));
-    let needle_cols = needle.chars().count();
+    let ascii = raw_line.is_ascii();
+    let needle_cols = if needle.is_ascii() {
+        needle.len()
+    } else {
+        needle.chars().count()
+    };
+    let finder = memchr::memmem::Finder::new(needle.as_bytes());
+    let bytes = raw_line.as_bytes();
     let mut search_from = 0usize;
-    while let Some(rel) = raw_line[search_from..].find(needle) {
+    let mut prev_byte = 0usize;
+    let mut prev_char = 0usize;
+    while let Some(rel) = finder.find(&bytes[search_from..]) {
         let byte_start = search_from + rel;
-        let char_start = raw_line[..byte_start].chars().count();
+        let char_start = if ascii {
+            byte_start
+        } else {
+            prev_char += raw_line[prev_byte..byte_start].chars().count();
+            prev_byte = byte_start;
+            prev_char
+        };
         for absolute in char_start.max(row.start)..char_start + needle_cols {
             if !paint_row_cells(buf, text_x, y, text_width, row, absolute, |s| s.bg(bg)) {
                 break;

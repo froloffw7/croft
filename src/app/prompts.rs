@@ -2,26 +2,97 @@
 //! `submit_input_prompt` and `confirm_list_picker`, and the small inline prompt.
 
 use super::*;
+use crate::widgets::line_edit;
 use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 
 impl Prompt {
     /// The caret, clamped into `buffer`.
     pub(super) fn caret(&self) -> usize {
-        crate::widgets::line_edit::clamp(&self.buffer, self.caret)
+        line_edit::clamp(&self.buffer, self.caret)
     }
 
-    /// Run one edit (`insert_at`, `delete_before`, ...) at the caret and keep
-    /// what it returns.
-    pub(super) fn edit(&mut self, edit: impl FnOnce(&str, usize) -> (String, usize)) {
-        let (text, caret) = edit(&self.buffer, self.caret());
-        self.buffer = text;
-        self.caret = caret;
+    /// The selected range, with the active end in either direction.
+    fn selection(&self) -> Option<std::ops::Range<usize>> {
+        let anchor = line_edit::clamp(&self.buffer, self.anchor?);
+        let at = self.caret();
+        (anchor != at).then_some(anchor.min(at)..anchor.max(at))
+    }
+
+    fn selected_text(&self) -> Option<&str> {
+        let range = self.selection()?;
+        Some(
+            &self.buffer[line_edit::byte_of(&self.buffer, range.start)
+                ..line_edit::byte_of(&self.buffer, range.end)],
+        )
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let selection = self.selection();
+        self.anchor = None;
+        let Some(range) = selection else {
+            return false;
+        };
+        let start = line_edit::byte_of(&self.buffer, range.start);
+        let end = line_edit::byte_of(&self.buffer, range.end);
+        self.buffer.replace_range(start..end, "");
+        self.caret = range.start;
+        self.error = None;
+        true
+    }
+
+    /// Typing and either paste route share selection replacement (#1123).
+    /// A paste containing only filtered control characters changes nothing.
+    pub(super) fn insert(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.delete_selection();
+        (self.buffer, self.caret) = line_edit::insert_at(&self.buffer, self.caret(), text);
         self.error = None;
     }
 
-    /// Move the caret with one of `line_edit`'s walkers.
-    pub(super) fn walk(&mut self, to: impl FnOnce(&str, usize) -> usize) {
-        self.caret = to(&self.buffer, self.caret());
+    fn delete(&mut self, key: KeyEvent) {
+        if self.delete_selection() {
+            return;
+        }
+        let word = key_walks_by_word(key);
+        let delete = if key.code == KeyCode::Backspace {
+            line_edit::delete_before
+        } else {
+            line_edit::delete_at
+        };
+        (self.buffer, self.caret) = delete(&self.buffer, self.caret(), word);
+        self.error = None;
+    }
+
+    /// Shift fixes the anchor. An unmodified horizontal arrow first
+    /// collapses the selection to that edge, without skipping a character.
+    fn walk(&mut self, key: KeyEvent) {
+        let at = self.caret();
+        let word = key_walks_by_word(key);
+        if key.modifiers.contains(KeyModifiers::SHIFT) {
+            self.anchor.get_or_insert(at);
+        } else {
+            let selection = self.selection();
+            self.anchor = None;
+            if !word
+                && let Some(range) = selection
+                && matches!(key.code, KeyCode::Left | KeyCode::Right)
+            {
+                self.caret = if key.code == KeyCode::Left {
+                    range.start
+                } else {
+                    range.end
+                };
+                return;
+            }
+        }
+        self.caret = match key.code {
+            KeyCode::Left => line_edit::caret_left(&self.buffer, at, word),
+            KeyCode::Right => line_edit::caret_right(&self.buffer, at, word),
+            KeyCode::Home => 0,
+            _ => usize::MAX,
+        };
     }
 }
 
@@ -37,27 +108,25 @@ impl App {
         use ratatui::text::Span;
         let text_style = Style::default().fg(self.theme.ui(Color::White));
         let caret_style = Style::default().fg(cursor_fg);
-        let chars: Vec<char> = p.buffer.chars().collect();
+        use unicode_segmentation::UnicodeSegmentation;
         let caret = p.caret();
-        let win = crate::widgets::line_edit::window(&p.buffer, caret, width.saturating_sub(2));
+        let selection = p.selection().unwrap_or(0..0);
+        let win = line_edit::window(&p.buffer, caret, width.saturating_sub(2));
         let mut spans = vec![Span::raw("> ")];
-        let before: String = chars[win.start..caret].iter().collect();
-        if !before.is_empty() {
-            spans.push(Span::styled(before, text_style));
+        let mut at = win.start;
+        for glyph in line_edit::visible_slice(&p.buffer, win).graphemes(true) {
+            let style = if at == caret {
+                caret_style.add_modifier(Modifier::REVERSED)
+            } else if selection.contains(&at) {
+                text_style.add_modifier(Modifier::REVERSED)
+            } else {
+                text_style
+            };
+            spans.push(Span::styled(glyph.to_owned(), style));
+            at += glyph.chars().count();
         }
-        let mut drawn = caret;
-        if caret < win.end {
-            spans.push(Span::styled(
-                chars[caret].to_string(),
-                caret_style.add_modifier(Modifier::REVERSED),
-            ));
-            drawn = caret + 1;
-        } else {
+        if caret >= win.end {
             spans.push(Span::styled("█", caret_style));
-        }
-        let tail: String = chars[drawn.min(win.end)..win.end].iter().collect();
-        if !tail.is_empty() {
-            spans.push(Span::styled(tail, text_style));
         }
         ratatui::text::Line::from(spans)
     }
@@ -238,7 +307,15 @@ impl App {
     }
 
     pub(super) fn close_input_prompt(&mut self) {
-        if self.input_prompt.take().is_some() {
+        if let Some(prompt) = self.input_prompt.take() {
+            // Escape and an outside click both dismiss the prompt. A
+            // submitted or finished request has already been retired.
+            if let crate::widgets::input_prompt::InputPurpose::NotebookInput { path, cell_id } =
+                prompt.purpose
+                && let Some(run) = self.notebook_kernels.get_mut(&path)
+            {
+                run.answer_input(&cell_id, None);
+            }
             self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
             self.overlays.welcome.mark_dirty();
@@ -256,6 +333,12 @@ impl App {
         empty_msg: &str,
     ) {
         self.close_scm_menus();
+        if picker.purpose != crate::widgets::list_picker::ListPurpose::ColorTheme
+            && let Some(origin) = self.theme_preview_origin.take()
+            && self.theme != origin
+        {
+            self.apply_theme_visuals(origin);
+        }
         if picker.rows.is_empty() {
             self.status = empty_msg.to_string();
             return;
@@ -276,6 +359,11 @@ impl App {
     pub(super) fn close_list_picker(&mut self) {
         // A server question closed without a pick is answered "no action".
         self.lsp.question = None;
+        if let Some(origin) = self.theme_preview_origin.take()
+            && self.theme != origin
+        {
+            self.apply_theme_visuals(origin);
+        }
         if self.list_picker.take().is_some() {
             self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
@@ -335,6 +423,21 @@ impl App {
             InputPurpose::AddWatch => {
                 self.close_input_prompt();
                 self.add_watch_expression(value);
+            }
+            InputPurpose::SetDebugVariable(target) => {
+                self.close_input_prompt();
+                let name = target.name.clone();
+                if self
+                    .debug
+                    .sessions
+                    .focused_mut()
+                    .is_some_and(|s| s.set_variable(target, &value))
+                {
+                    self.status = format!("Setting {name}…");
+                } else {
+                    self.status =
+                        format!("Could not set {name}. Check the paused frame and try again.");
+                }
             }
             InputPurpose::StashMessage { kind } => {
                 self.close_input_prompt();
@@ -624,6 +727,12 @@ impl App {
                 self.close_input_prompt();
                 self.answer_input(value);
             }
+            InputPurpose::NotebookInput { path, cell_id } => {
+                if let Some(run) = self.notebook_kernels.get_mut(&path) {
+                    run.answer_input(&cell_id, Some(value));
+                }
+                self.close_input_prompt();
+            }
             InputPurpose::AddRemoteName => {
                 // First step: capture the name, then re-prompt for the URL.
                 self.close_input_prompt();
@@ -742,6 +851,28 @@ impl App {
             }
             InputPurpose::ReloadConflict { paths } => {
                 self.close_input_prompt();
+                if value.trim().eq_ignore_ascii_case("compare") {
+                    // A sheet or other non-text tab has no buffer text to
+                    // show, so its pending edits would read as "no changes".
+                    let comparable = |p: &PathBuf| !self.only_non_text_tabs_hold(p);
+                    let target = self
+                        .editor
+                        .path
+                        .as_ref()
+                        .filter(|p| paths.contains(p) && comparable(p))
+                        .or_else(|| paths.iter().find(|p| comparable(p)))
+                        .cloned();
+                    match target {
+                        Some(target) => self.compare_file_with_saved(&target),
+                        None => {
+                            self.status = format!(
+                                "{}; kept your unsaved edits",
+                                super::diff_merge::COMPARE_SAVED_TEXT_ONLY
+                            );
+                        }
+                    }
+                    return;
+                }
                 if !value.eq_ignore_ascii_case("reload") {
                     self.status = String::from(
                         "Kept your unsaved edits; saving asks before overwriting the disk version",
@@ -792,13 +923,38 @@ impl App {
                 };
                 let content = self.editor.lines.join("\n");
                 let name = host.name().to_string();
-                let result = host.send_ask_turn(&file, range, &selection, &value, &content);
+                if std::path::Path::new(&file).is_absolute() {
+                    // Outside the workspace: read-only selection ask, the
+                    // answer lands in OUTPUT.
+                    match host.send_external_selection_turn(&file, range, &value, &content) {
+                        Ok(()) => {
+                            self.close_input_prompt();
+                            self.status = format!("Asked {name} about {file}:{}", range.0 + 1);
+                            self.pair.turn_origin = None;
+                        }
+                        Err(e) => self.status = format!("Ask Navigator failed: {e}"),
+                    }
+                    return;
+                }
+                // A real selection scopes the turn to those lines (cheap for
+                // local models and big files); CROFT_PAIR_CONTEXT=buffer
+                // restores the whole-file context.
+                let selection_only = !selection.is_empty()
+                    && std::env::var("CROFT_PAIR_CONTEXT").as_deref() != Ok("buffer");
+                let result = host.send_ask_turn_scoped(
+                    &file,
+                    range,
+                    &selection,
+                    &value,
+                    &content,
+                    selection_only,
+                );
                 match result {
                     Ok(()) => {
                         self.close_input_prompt();
                         self.status = format!("Asked {name} about {file}:{}", range.0 + 1);
                         // Anchor the turn's prose commentary where it was asked.
-                        self.pair.turn_origin = Some((file, range.0));
+                        self.begin_navigator_turn(file, range.0);
                     }
                     Err(e) => self.status = format!("Ask Navigator failed: {e}"),
                 }
@@ -821,6 +977,11 @@ impl App {
         let cursor = picker.cursor;
         let scroll = picker.scroll;
         let question = self.lsp.question.take();
+        if purpose == ListPurpose::ColorTheme {
+            // Committing the chosen theme: do not revert to the preview origin
+            // when closing the picker.
+            self.theme_preview_origin = None;
+        }
         self.close_list_picker();
         let index = row.id.parse::<usize>().unwrap_or(0);
         match purpose {
@@ -1123,6 +1284,7 @@ impl App {
                     label: String::from("Review summary"),
                     buffer: String::new(),
                     caret: usize::MAX,
+                    anchor: None,
                     kind: PromptKind::ReviewSummary,
                     target_dir: self.tree.root.clone(),
                     error: None,
@@ -1135,6 +1297,7 @@ impl App {
                         label: String::from("New profile name"),
                         buffer: String::new(),
                         caret: usize::MAX,
+                        anchor: None,
                         kind: PromptKind::NewProfile,
                         target_dir,
                         error: None,
@@ -1206,12 +1369,22 @@ impl App {
                 }
             }
             ListPurpose::NotebookKernel => self.choose_notebook_kernel(&row.id),
+            ListPurpose::NavigatorModel => self.set_navigator_model(&row.id),
             ListPurpose::OpenTab => {
                 if self.editor.select(index) {
                     self.sync_open_file_poll_mtime();
                 }
                 self.focus_pane(Pane::Editor);
                 self.poke_cursor();
+            }
+            ListPurpose::ColorTheme => {
+                if let Some(theme) = crate::theme::Theme::all()
+                    .iter()
+                    .copied()
+                    .find(|t| t.id() == row.id)
+                {
+                    self.apply_theme(theme);
+                }
             }
             ListPurpose::HttpEnvironment => {
                 self.status = if row.id.is_empty() {
@@ -1330,6 +1503,30 @@ impl App {
             }
             return;
         }
+        // Cmd+V / Ctrl+V arriving as a key (no bracketed paste from the
+        // terminal): read the clipboard ourselves, as the finder does.
+        if super::key_input::is_clipboard_paste_key(key) {
+            if let Some(text) = self.clipboard_text()
+                && let Some(prompt) = self.input_prompt.as_mut()
+            {
+                let flat: String = text
+                    .chars()
+                    .map(|c| {
+                        if matches!(c, '\n' | '\r' | '\t') {
+                            ' '
+                        } else {
+                            c
+                        }
+                    })
+                    .filter(|c| !c.is_control())
+                    .collect();
+                prompt.push_str(&flat);
+            }
+            return;
+        }
+        let Some(prompt) = self.input_prompt.as_mut() else {
+            return;
+        };
         match (key.code, key.modifiers) {
             (KeyCode::Esc, _) => self.close_input_prompt(),
             (KeyCode::Enter, _) => self.submit_input_prompt(),
@@ -1382,33 +1579,64 @@ impl App {
     }
 
     pub(super) fn handle_list_picker_key(&mut self, key: KeyEvent) {
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => {
+                self.dismiss_list_picker();
+                return;
+            }
+            (KeyCode::Enter, _) => {
+                self.confirm_list_picker();
+                return;
+            }
+            _ => {}
+        }
+        let mut selection_maybe_changed = false;
         let Some(picker) = self.list_picker.as_mut() else {
             return;
         };
         match (key.code, key.modifiers) {
-            (KeyCode::Esc, _) => self.dismiss_list_picker(),
-            (KeyCode::Enter, _) => self.confirm_list_picker(),
-            (KeyCode::Up, _) => picker.select_prev(),
-            (KeyCode::Down, _) => picker.select_next(),
+            (KeyCode::Up, _) => {
+                picker.select_prev();
+                selection_maybe_changed = true;
+            }
+            (KeyCode::Down, _) => {
+                picker.select_next();
+                selection_maybe_changed = true;
+            }
             (KeyCode::PageUp, _) => {
                 for _ in 0..10 {
                     picker.select_prev();
                 }
+                selection_maybe_changed = true;
             }
             (KeyCode::PageDown, _) => {
                 for _ in 0..10 {
                     picker.select_next();
                 }
+                selection_maybe_changed = true;
             }
-            (KeyCode::Home, _) => picker.select_first(),
-            (KeyCode::End, _) => picker.select_last(),
+            (KeyCode::Home, _) => {
+                picker.select_first();
+                selection_maybe_changed = true;
+            }
+            (KeyCode::End, _) => {
+                picker.select_last();
+                selection_maybe_changed = true;
+            }
             (KeyCode::Left, _) => picker.move_cursor_left(),
             (KeyCode::Right, _) => picker.move_cursor_right(),
-            (KeyCode::Backspace, _) => picker.pop_char(),
+            (KeyCode::Backspace, _) => {
+                picker.pop_char();
+                selection_maybe_changed = true;
+            }
             (KeyCode::Char(c), m) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) => {
                 picker.push_char(c);
+                selection_maybe_changed = true;
             }
             _ => {}
+        }
+        if selection_maybe_changed {
+            self.preview_selected_theme();
         }
     }
 
@@ -1419,7 +1647,7 @@ impl App {
         match answer_mouse(picker, m) {
             PickerMouse::Close => self.dismiss_list_picker(),
             PickerMouse::Accept => self.confirm_list_picker(),
-            PickerMouse::Stay => {}
+            PickerMouse::Stay => self.preview_selected_theme(),
         }
     }
 
@@ -1450,6 +1678,7 @@ impl App {
             label,
             buffer: String::new(),
             caret: usize::MAX,
+            anchor: None,
             kind: PromptKind::Create(kind),
             target_dir,
             error: None,
@@ -1469,11 +1698,30 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        // Select the last extension's stem, including the leading dot in
+        // dotfiles. A dotted folder name has no file extension (#1123).
+        let is_dir = self
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.path == path)
+            .map_or_else(|| path.is_dir(), |n| n.is_dir);
+        let end = if is_dir {
+            current.chars().count()
+        } else {
+            Path::new(&current)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&current)
+                .chars()
+                .count()
+        };
         let label = format!("Rename {}", self.status_path(&path));
         self.prompt = Some(Prompt {
             label,
             buffer: current,
-            caret: usize::MAX,
+            caret: end,
+            anchor: Some(0),
             kind: PromptKind::Rename(path),
             target_dir: parent,
             error: None,
@@ -1491,34 +1739,30 @@ impl App {
                 self.status = String::from("Cancelled");
             }
             KeyCode::Enter => self.commit_prompt(),
-            // The caret walks and deletes the way the find bar's does
-            // (#1729): Left/Right/Home/End, a word at a time with Ctrl, Cmd
-            // or Alt, and Delete forward.
             KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End => {
-                let word = key_walks_by_word(key);
                 if let Some(p) = self.prompt.as_mut() {
-                    match key.code {
-                        KeyCode::Left => {
-                            p.walk(|t, c| crate::widgets::line_edit::caret_left(t, c, word))
-                        }
-                        KeyCode::Right => {
-                            p.walk(|t, c| crate::widgets::line_edit::caret_right(t, c, word))
-                        }
-                        KeyCode::Home => p.caret = 0,
-                        _ => p.caret = usize::MAX,
+                    p.walk(key);
+                }
+            }
+            KeyCode::Backspace | KeyCode::Delete => {
+                if let Some(p) = self.prompt.as_mut() {
+                    p.delete(key);
+                }
+            }
+            _ if is_editor_select_all_key(key) => {
+                if let Some(p) = self.prompt.as_mut() {
+                    p.anchor = Some(0);
+                    p.caret = usize::MAX;
+                }
+            }
+            _ if is_editor_copy_key(key) || is_editor_cut_key(key) => {
+                if let Some(p) = self.prompt.as_mut()
+                    && let Some(text) = p.selected_text().map(str::to_owned)
+                {
+                    if is_editor_cut_key(key) {
+                        p.delete_selection();
                     }
-                }
-            }
-            KeyCode::Backspace => {
-                let word = key_walks_by_word(key);
-                if let Some(p) = self.prompt.as_mut() {
-                    p.edit(|t, c| crate::widgets::line_edit::delete_before(t, c, word));
-                }
-            }
-            KeyCode::Delete => {
-                let word = key_walks_by_word(key);
-                if let Some(p) = self.prompt.as_mut() {
-                    p.edit(|t, c| crate::widgets::line_edit::delete_at(t, c, word));
+                    self.copy_where_pasted(&text);
                 }
             }
             // Ctrl/Cmd+V that reaches us as a key rather than a bracketed
@@ -1529,7 +1773,7 @@ impl App {
                     && let Some(p) = self.prompt.as_mut()
                 {
                     let text: String = text.chars().filter(|c| !c.is_control()).collect();
-                    p.edit(|t, at| crate::widgets::line_edit::insert_at(t, at, &text));
+                    p.insert(&text);
                 }
             }
             KeyCode::Char(c) => {
@@ -1538,7 +1782,7 @@ impl App {
                     && !key.modifiers.contains(KeyModifiers::SUPER)
                     && let Some(p) = self.prompt.as_mut()
                 {
-                    p.edit(|t, at| crate::widgets::line_edit::insert_at(t, at, &c.to_string()));
+                    p.insert(&c.to_string());
                 }
             }
             _ => {}
@@ -1553,19 +1797,14 @@ impl App {
         match kind {
             PromptKind::Create(create_kind) => {
                 let name = prompt.buffer.trim().to_string();
-                if let Err(msg) = crate::widgets::file_tree::validate_new_name(&name) {
-                    if let Some(p) = self.prompt.as_mut() {
-                        p.error = Some(msg.to_string());
-                    }
-                    return;
-                }
                 let target_dir = prompt.target_dir.clone();
+                let root = self.roots.owning_root(&target_dir).unwrap_or(&target_dir);
                 let result = match create_kind {
                     CreateKind::File => {
-                        crate::widgets::file_tree::create_file_in(&target_dir, &name)
+                        crate::widgets::file_tree::create_file_in(root, &target_dir, &name)
                     }
                     CreateKind::Folder => {
-                        crate::widgets::file_tree::create_folder_in(&target_dir, &name)
+                        crate::widgets::file_tree::create_folder_in(root, &target_dir, &name)
                     }
                 };
                 match result {
@@ -1577,14 +1816,7 @@ impl App {
                                 format!("Created folder {}", self.status_path(&path))
                             }
                         };
-                        if let Some(idx) = self.tree.index_of_dir(&target_dir) {
-                            self.tree.refresh_children(idx);
-                            if let Some(new_idx) =
-                                self.tree.nodes.iter().position(|n| n.path == path)
-                            {
-                                self.tree.select(new_idx);
-                            }
-                        }
+                        self.tree.refresh_and_reveal(&path);
                         if create_kind == CreateKind::File {
                             // A tab of its own: `open` reloads the ACTIVE tab
                             // in place, discarding its unsaved edits.
@@ -1613,7 +1845,8 @@ impl App {
                 let parent = prompt.target_dir.clone();
                 // Validate now, while the prompt can still show the error;
                 // the rename itself may wait on the servers' edit (#610).
-                match crate::widgets::file_tree::rename_target(&parent, &old_path, &new_name) {
+                let root = self.roots.owning_root(&old_path).unwrap_or(&parent);
+                match crate::widgets::file_tree::rename_target(root, &old_path, &new_name) {
                     Ok(target) => {
                         self.prompt = None;
                         if target != old_path {
@@ -1747,6 +1980,7 @@ impl App {
                     } else {
                         format!("Renamed terminal to {name}")
                     };
+                    self.terminal_session_unrestored = false;
                     self.save_terminal_session();
                 }
             }

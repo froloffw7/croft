@@ -171,6 +171,14 @@ impl App {
     /// survives until the box goes), F4 hops to the next box, Shift+F4
     /// ignores this one.
     pub(super) fn handle_comment_focus_key(&mut self, key: KeyEvent) {
+        // Cmd+V / Ctrl+V where the terminal hands the chord over as a key
+        // rather than a bracketed paste: the reply field is the target.
+        if super::key_input::is_clipboard_paste_key(key) {
+            if let Some(text) = self.clipboard_text() {
+                self.comment_reply_insert(&text);
+            }
+            return;
+        }
         if matches!(key.code, KeyCode::F(4)) {
             if key.modifiers.contains(KeyModifiers::SHIFT) {
                 self.ignore_focused_comment();
@@ -181,7 +189,7 @@ impl App {
         }
         match key.code {
             KeyCode::Esc => {
-                self.editor.comment_focus = None;
+                self.editor.release_comment_focus();
                 return;
             }
             KeyCode::Enter => {
@@ -204,6 +212,13 @@ impl App {
                 focus.reply.remove(idx);
                 focus.cursor -= 1;
             }
+            KeyCode::Delete if focus.cursor < focus.reply.chars().count() => {
+                if let Some((idx, _)) = focus.reply.char_indices().nth(focus.cursor) {
+                    focus.reply.remove(idx);
+                }
+            }
+            KeyCode::Home => focus.cursor = 0,
+            KeyCode::End => focus.cursor = focus.reply.chars().count(),
             KeyCode::Left => focus.cursor = focus.cursor.saturating_sub(1),
             KeyCode::Right => {
                 focus.cursor = (focus.cursor + 1).min(focus.reply.chars().count());
@@ -224,6 +239,33 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Insert pasted text at the reply caret. The field is one line, so line
+    /// breaks become spaces and other control characters are dropped.
+    pub(super) fn comment_reply_insert(&mut self, text: &str) {
+        let Some(focus) = self.editor.comment_focus.as_mut() else {
+            return;
+        };
+        let clean: String = text
+            .chars()
+            .map(|c| {
+                if c == '\n' || c == '\r' || c == '\t' {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .filter(|c| !c.is_control())
+            .collect();
+        let idx = focus
+            .reply
+            .char_indices()
+            .nth(focus.cursor)
+            .map(|(i, _)| i)
+            .unwrap_or(focus.reply.len());
+        focus.reply.insert_str(idx, &clean);
+        focus.cursor += clean.chars().count();
     }
 
     /// Enter in the focused box: append the reply to the box (the running
@@ -293,8 +335,17 @@ impl App {
                 // retry, and appending first would duplicate the reply in
                 // the box on every attempt.
                 host.append_to_note(focus.id, &format!("you: {reply}"));
-                self.pair.turn_origin = Some((file, row));
+                // Show the echo now instead of at the next tick's snapshot,
+                // and keep the answer in this same thread.
+                self.pair
+                    .navigator_notes
+                    .insert(file.clone(), host.notes_snapshot(&file));
+                self.pair.reply_note = Some(focus.id);
+                self.reveal_box = Some(focus.id);
+                // The footer says so while the answer is on its way.
+                self.reply_waiting = Some(focus.id);
                 self.status = format!("Replied to {}", host.name());
+                self.begin_navigator_turn(file, row);
                 self.editor.comment_focus = None;
             }
             Err(e) => self.status = format!("Reply failed: {e}"),
@@ -317,6 +368,7 @@ impl App {
             label: format!("Note on line {}", self.editor.cursor_row + 1),
             buffer: String::new(),
             caret: usize::MAX,
+            anchor: None,
             kind: PromptKind::StickyNote,
             target_dir: self.tree.root.clone(),
             error: None,
@@ -443,6 +495,7 @@ impl App {
             label: format!("Comment on {rel}:{}", self.editor.cursor_row + 1),
             buffer: String::new(),
             caret: usize::MAX,
+            anchor: None,
             kind: PromptKind::ReviewComment,
             // Carries the repo-relative path, so the comment lands on the
             // file it was asked about.
@@ -759,6 +812,7 @@ impl App {
     /// from the local snapshot (the next poll would resurrect it otherwise
     /// only if the pilot still had it).
     pub(super) fn ignore_comment_box(&mut self, id: u64) {
+        self.editor.reply_drafts.remove(&id);
         // A note's ✕ resolves it (and a resolved note's reopens it): notes
         // are shared, so dismissing one is a decision for everyone.
         if self.change_note_box(id, |n| n.resolved = !n.resolved) {
@@ -880,11 +934,8 @@ impl App {
         let path = self.editor.path.clone().expect("comments imply a file");
         match self.open_at(&path, row, 0) {
             Ok(()) => {
-                self.editor.comment_focus = Some(crate::widgets::editor::CommentFocus {
-                    id,
-                    reply: String::new(),
-                    cursor: 0,
-                });
+                self.editor.release_comment_focus();
+                self.editor.comment_focus = Some(self.editor.focus_for_comment(id));
             }
             Err(e) => self.status = format!("Comment jump failed: {e}"),
         }

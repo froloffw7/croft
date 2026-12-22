@@ -58,7 +58,7 @@ impl ServerRegistry {
             .iter()
             .copied()
             .filter(|s| {
-                manifest::parse(s)
+                manifest::parse_shared(s)
                     .map(|m| !disabled.contains(&m.id))
                     .unwrap_or(true)
             })
@@ -67,7 +67,7 @@ impl ServerRegistry {
             user_sources
                 .iter()
                 .copied()
-                .filter(|s| manifest::parse(s).is_ok_and(|m| !disabled.contains(&m.id))),
+                .filter(|s| manifest::parse_shared(s).is_ok_and(|m| !disabled.contains(&m.id))),
         );
         Self::from_manifest_sources(&enabled)
     }
@@ -78,7 +78,7 @@ impl ServerRegistry {
     pub fn from_manifest_sources(sources: &[&str]) -> Self {
         let mut entries: Vec<manifest::ServerEntry> = Vec::new();
         for src in sources {
-            let parsed = manifest::parse(src).expect("bundled manifest must parse");
+            let parsed = manifest::parse_shared(src).expect("bundled manifest must parse");
             entries.extend(manifest::entries(&parsed));
         }
         entries.sort_by_key(|e| e.priority);
@@ -91,6 +91,28 @@ impl ServerRegistry {
 
     pub fn register(&mut self, language: Language, config: ServerConfig) {
         self.by_language.entry(language).or_default().push(config);
+    }
+
+    /// Languages in a family share a process only when the entire ordered
+    /// configuration agrees. A TSX-only extension or different server args
+    /// must leave TypeScript's clients and capabilities alone (#1061).
+    pub(super) fn server_language(&self, lang: Language) -> Language {
+        let family = lang.server_family();
+        if lang != family
+            && !self.for_language(lang).is_empty()
+            && self.for_language(lang) == self.for_language(family)
+        {
+            family
+        } else {
+            lang
+        }
+    }
+
+    /// Snapshot the worker's keys for cheap UI-side capability lookups.
+    pub(super) fn server_languages(&self) -> HashMap<Language, Language> {
+        self.languages()
+            .map(|lang| (lang, self.server_language(lang)))
+            .collect()
     }
 
     pub fn for_language(&self, language: Language) -> &[ServerConfig] {
@@ -127,6 +149,28 @@ mod tests {
     use std::collections::BTreeSet;
 
     const CODEQL: &str = crate::mcp::registry_index::CODEQL_MANIFEST;
+
+    #[test]
+    fn only_identical_server_configurations_share_a_family() {
+        let mut registry = ServerRegistry::with_defaults();
+        assert_eq!(
+            registry.server_language(Language::TSX),
+            Language::TYPESCRIPT
+        );
+        registry.register(Language::TSX, ServerConfig::ruff());
+        assert_eq!(registry.server_language(Language::TSX), Language::TSX);
+        assert_eq!(
+            registry.server_language(Language::JSX),
+            Language::TYPESCRIPT
+        );
+
+        let mut registry = ServerRegistry::new();
+        let mut custom = ServerConfig::vtsls();
+        custom.args.push("--custom".to_owned());
+        registry.register(Language::TYPESCRIPT, ServerConfig::vtsls());
+        registry.register(Language::TSX, custom);
+        assert_eq!(registry.server_languages()[&Language::TSX], Language::TSX);
+    }
 
     /// Empty registry, manual `register` appending, and extension lookup on
     /// default bundled servers (including unknown/empty extensions).

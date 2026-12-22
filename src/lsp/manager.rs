@@ -58,6 +58,7 @@ pub use completion::CompletionResult;
 pub use completion::CompletionTrigger;
 pub use completion::InlineCompletionResult;
 pub use completion::InlineItem;
+pub use completion::ListedItem;
 pub use completion::SignatureInfo;
 use completion::*;
 pub use decorations::ColorItem;
@@ -183,6 +184,13 @@ enum Cmd {
     ReplaceRegistry {
         registry: ServerRegistry,
     },
+    /// A managed server for `lang` just finished installing in the background
+    /// (#1119): probe and spawn any registered servers that are not already
+    /// running on the live roots of `lang` and of every other language that
+    /// server serves, without touching existing clients.
+    ProbeInstalledServers {
+        lang: Language,
+    },
     /// Spawn the servers for every language whose project-root marker sits
     /// in the workspace root, before any file of theirs is opened (#27):
     /// rust-analyzer's cold indexing then overlaps with the user browsing
@@ -212,8 +220,10 @@ enum Cmd {
     },
     RequestInlayHints {
         path: PathBuf,
+        start_line: u32,
         end: Position,
         seq: u64,
+        partial: bool,
     },
     RequestDocumentLinks {
         path: PathBuf,
@@ -259,7 +269,7 @@ enum Cmd {
     ResolveCompletion {
         request_id: u64,
         path: PathBuf,
-        item: Arc<lsp_types::CompletionItem>,
+        item: Arc<ListedItem>,
     },
     RequestSignatureHelp {
         request_id: u64,
@@ -486,6 +496,7 @@ pub struct LspManager {
     /// The servers registered per language once the disable set is
     /// applied (#1511), so the app can tell whether a server is in play.
     registered_servers: HashMap<Language, Vec<&'static str>>,
+    server_languages: HashMap<Language, Language>,
     /// Monotonic stamp handed to each semantic-token request. `seq`
     /// identifies CONTENT, not a request: `sync_lsp` and a server-driven
     /// refresh can have two full requests in flight at the same seq, and the
@@ -514,21 +525,30 @@ pub struct LspManager {
     /// Read by the app tests, to prove the servers follow a workspace change.
     #[cfg_attr(not(test), allow(dead_code))]
     workspace_root: PathBuf,
-    _runtime: LspRuntime,
+    /// Tokio runtime hosting [`worker_loop`]; populated immediately when eager,
+    /// or after Frame 1 when deferred so startup spawns 0 Tokio threads before paint.
+    runtime: Arc<StdMutex<Option<LspRuntime>>>,
+    /// Latched on `Drop` so a deferred post-first-frame init skips booting
+    /// Tokio if the manager already dropped before Frame 1 finished.
+    runtime_dropped: Arc<AtomicBool>,
 }
 
 impl Drop for LspManager {
     fn drop(&mut self) {
+        self.runtime_dropped.store(true, Ordering::Release);
         // Ask the worker to gracefully shut every server down, and block until
         // it acks. We run on the app's main thread (not inside the LSP runtime),
         // so block_on the runtime handle is valid. An overall cap keeps an
         // unresponsive server from hanging app exit; afterwards the fields drop
-        // — `cmd_tx` closes the worker loop and `_runtime` joins the thread.
-        let (done_tx, done_rx) = oneshot::channel();
-        if self.cmd_tx.send(Cmd::Shutdown { done: done_tx }).is_ok() {
-            let _ = self._runtime.handle().block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(3), done_rx).await
-            });
+        // — `cmd_tx` closes the worker loop and `runtime` joins the thread.
+        let rt = self.runtime.lock().ok().and_then(|mut g| g.take());
+        if let Some(rt) = rt {
+            let (done_tx, done_rx) = oneshot::channel();
+            if self.cmd_tx.send(Cmd::Shutdown { done: done_tx }).is_ok() {
+                let _ = rt.handle().block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(3), done_rx).await
+                });
+            }
         }
     }
 }
@@ -537,6 +557,7 @@ impl Drop for LspManager {
 /// length in UTF-16 units. A text ending in `\n` ends at the start of the
 /// empty line after it. This is the end of a whole-document request range;
 /// strict servers such as rust-analyzer reject any later end (#1490).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn document_end(text: &str) -> Position {
     let line = text.matches('\n').count() as u32;
     let last = text.rsplit('\n').next().unwrap_or("");
@@ -546,6 +567,7 @@ pub fn document_end(text: &str) -> Position {
 /// The end of a range over a document's rows up to `end_row` (exclusive):
 /// the start of that row, or the document's end when the range reaches it,
 /// since a row past the last one is out of range (#1490).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn rows_end(text: &str, end_row: u32) -> Position {
     let end = document_end(text);
     if end_row <= end.line {
@@ -557,7 +579,20 @@ pub fn rows_end(text: &str, end_row: u32) -> Position {
 
 impl LspManager {
     pub fn new(workspace_root: PathBuf) -> Result<Self> {
-        let runtime = LspRuntime::new()?;
+        let disabled = crate::prefs::Prefs::load_or_default().disabled_extensions;
+        Self::new_with_disabled(workspace_root, &disabled, false)
+    }
+
+    /// Build an `LspManager` reusing an already-loaded `disabled` extension set
+    /// (avoiding a duplicate `Prefs::load_or_default` disk read). When
+    /// `defer_runtime` is true, the Tokio thread pool and worker task boot via
+    /// [`crate::startup_gate::spawn_after_first_frame`] while commands buffer
+    /// safely in the unbounded channel.
+    pub fn new_with_disabled(
+        workspace_root: PathBuf,
+        disabled: &std::collections::BTreeSet<String>,
+        defer_runtime: bool,
+    ) -> Result<Self> {
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         let (senders, replies) = reply_channels();
         #[cfg(test)]
@@ -584,22 +619,50 @@ impl LspManager {
         // removal or toggle reaches a running manager through
         // `reload_extensions`.
         crate::lsp::languages::reload_with_user_sources(&user_refs);
-        let disabled = crate::prefs::Prefs::load_or_default().disabled_extensions;
-        let registry = ServerRegistry::with_user_extensions_filtered(&user_refs, &disabled);
+        let registry = ServerRegistry::with_user_extensions_filtered(&user_refs, disabled);
         let registered_servers = registered_servers_of(&registry);
-        runtime.handle().spawn(worker_loop(
-            root,
-            registry,
-            cmd_rx,
-            senders,
-            capability_support.clone(),
-            semantic_refresh.clone(),
-            inlay_refresh.clone(),
-            diagnostic_refresh.clone(),
-            servers_restarted.clone(),
-        ));
+        let server_languages = registry.server_languages();
+
+        let runtime: Arc<StdMutex<Option<LspRuntime>>> = Arc::new(StdMutex::new(None));
+        let runtime_dropped = Arc::new(AtomicBool::new(false));
+        let cap_clone = capability_support.clone();
+        let sem_clone = semantic_refresh.clone();
+        let inl_clone = inlay_refresh.clone();
+        let diag_clone = diagnostic_refresh.clone();
+        let rest_clone = servers_restarted.clone();
+
+        if defer_runtime {
+            let rt_slot = Arc::clone(&runtime);
+            let dropped = Arc::clone(&runtime_dropped);
+            crate::startup_gate::spawn_after_first_frame(move || {
+                if dropped.load(Ordering::Acquire) {
+                    return;
+                }
+                let Ok(rt) = LspRuntime::new() else {
+                    return;
+                };
+                rt.handle().spawn(worker_loop(
+                    root, registry, cmd_rx, senders, cap_clone, sem_clone, inl_clone, diag_clone,
+                    rest_clone,
+                ));
+                if let Ok(mut guard) = rt_slot.lock()
+                    && !dropped.load(Ordering::Acquire)
+                {
+                    *guard = Some(rt);
+                }
+            });
+        } else {
+            let rt = LspRuntime::new()?;
+            rt.handle().spawn(worker_loop(
+                root, registry, cmd_rx, senders, cap_clone, sem_clone, inl_clone, diag_clone,
+                rest_clone,
+            ));
+            *runtime.lock().unwrap() = Some(rt);
+        }
+
         Ok(Self {
             registered_servers,
+            server_languages,
             semantic_generation: std::sync::atomic::AtomicU64::new(0),
             cmd_tx,
             replies,
@@ -614,7 +677,8 @@ impl LspManager {
             servers_restarted,
             next_request_id: 1,
             workspace_root,
-            _runtime: runtime,
+            runtime,
+            runtime_dropped,
         })
     }
 
@@ -632,6 +696,10 @@ impl LspManager {
         id
     }
 
+    fn server_language(&self, lang: Language) -> Language {
+        self.server_languages.get(&lang).copied().unwrap_or(lang)
+    }
+
     /// What the servers for `lang` reported in the per-language capability
     /// map `pick` names. `None` means no server has reported yet.
     fn language_supports(
@@ -639,11 +707,13 @@ impl LspManager {
         lang: Language,
         pick: fn(&LangCapabilitySupport) -> &HashMap<Language, bool>,
     ) -> Option<bool> {
-        pick(&*self.capability_support.lock().ok()?)
-            .get(&lang)
-            .copied()
+        let support = self.capability_support.lock().ok()?;
+        pick(&support).get(&self.server_language(lang)).copied()
     }
 }
+
+/// Per-document `(result_id, flattened_data)` cache for `semanticTokens/full/delta`.
+type SemanticPrevCache = Arc<TokioMutex<HashMap<PathBuf, (String, Vec<u32>)>>>;
 
 struct ManagedClient {
     name: String,
@@ -689,6 +759,8 @@ struct ManagedClient {
     /// Whether to send this server `textDocument/didSave`, and with the text
     /// or without it, read from its `textDocumentSync` (#854).
     save_notify: SaveNotify,
+    /// Whether this server advertised `TextDocumentSyncKind::INCREMENTAL`.
+    supports_incremental_sync: bool,
     /// Whether the server answers `textDocument/diagnostic` (#866), which
     /// advertising `diagnosticProvider` at all promises. croft declares the
     /// pull capability for the workspace pull (#533), and servers such as
@@ -740,6 +812,14 @@ struct ManagedClient {
     /// slow whole-tree enumeration (e.g. basedpyright). See
     /// `request_semantic_tokens`.
     semantic_supports_range: bool,
+    /// Whether the server's `semanticTokensProvider` advertises
+    /// `full.delta == true` (`textDocument/semanticTokens/full/delta`).
+    semantic_supports_delta: bool,
+    /// Last `(result_id, flattened_data)` returned by this server per document
+    /// path so subsequent edits can issue `semanticTokens/full/delta` and
+    /// splice tiny `SemanticTokensEdit`s locally instead of re-fetching full
+    /// arrays.
+    semantic_prev: SemanticPrevCache,
     /// Whether the server advertises an `inlayHintProvider`
     /// (rust-analyzer, vtsls, gopls do; ruff does not).
     supports_inlay_hints: bool,
@@ -768,6 +848,7 @@ impl ManagedClient {
             supports_workspace_diagnostics,
             diagnostic_identifier,
             save_notify,
+            supports_incremental_sync,
             supports_document_diagnostics,
             supports_hover,
             supports_definition,
@@ -791,6 +872,7 @@ impl ManagedClient {
             supports_code_action,
             semantic_legend,
             semantic_supports_range,
+            semantic_supports_delta,
             supports_inlay_hints,
             supports_document_link,
             supports_code_lens,
@@ -816,6 +898,7 @@ impl ManagedClient {
             diagnostic_result_ids: Arc::new(TokioMutex::new(DiagnosticResultIds::default())),
             diagnostic_pull_stalled: Arc::new(AtomicBool::new(false)),
             save_notify,
+            supports_incremental_sync,
             supports_document_diagnostics,
             document_pull_stalled: Arc::new(AtomicBool::new(false)),
             prepare_rename_stalled: Arc::new(AtomicBool::new(false)),
@@ -842,6 +925,8 @@ impl ManagedClient {
             supports_code_action,
             semantic_legend,
             semantic_supports_range,
+            semantic_supports_delta,
+            semantic_prev: Arc::new(TokioMutex::new(HashMap::new())),
             supports_inlay_hints,
             supports_document_link,
             supports_code_lens,
@@ -858,7 +943,7 @@ impl ManagedClient {
 /// Servers are keyed by language AND the file's project root, not language
 /// alone. A monorepo has one `.venv` (and `pyproject.toml`) per sub-project, so
 /// a single server rooted at croft's workspace root can't resolve any of them.
-/// Following Zed's model, croft runs a server instance per (language, project
+/// Following Zed's model, croft runs a server instance per (configured language family, project
 /// root); each is rooted at the project so basedpyright/rust-analyzer/gopls
 /// auto-detect that project's environment.
 type ClientKey = (Language, PathBuf);
@@ -900,6 +985,10 @@ struct WorkerState {
     // notifications (rust-analyzer indexing, etc.) reach the status bar.
     progress_tx: std_mpsc::Sender<ServerUpdate>,
     restarts: ServerRestarts,
+    /// Latest in-flight background decoration task per `(path, kind)` so a new
+    /// edit/scroll immediately aborts superseded RPCs (which also triggers
+    /// `$/cancelRequest` via `async-lsp`'s `Drop` hook).
+    in_flight_decorations: HashMap<(PathBuf, &'static str), tokio::task::JoinHandle<()>>,
 }
 
 /// Restart bookkeeping for servers that exited under a live workspace.
@@ -925,8 +1014,20 @@ struct ServerRestarts {
 
 struct DocState {
     language: Language,
+    /// The canonical server-family language under which this document's client
+    /// set lives in `WorkerState::clients` (#1061).
+    server_language: Language,
     project_root: PathBuf,
     version: i32,
+    /// Last full text transmitted to servers for this document, used to compute
+    /// minimal UTF-16 incremental ranges and replay didOpen on late installs.
+    last_text: String,
+}
+
+impl DocState {
+    fn client_key(&self) -> ClientKey {
+        (self.server_language, self.project_root.clone())
+    }
 }
 
 /// The reply channels the worker sends results back on, bundled so

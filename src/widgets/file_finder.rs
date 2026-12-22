@@ -86,6 +86,10 @@ pub struct FileFinder {
     line_check_generation: u64,
     /// The thread the checks run on, started by the first one.
     line_worker: Option<LineWorker>,
+    /// Small stack of recent single-term `(needle, matching_indices)` entries
+    /// (up to 8) for incremental prefix narrowing on both forward typing and
+    /// Backspace without rescanning the whole file index.
+    prefix_cache: Vec<(String, Vec<u32>)>,
 }
 
 /// A `:line` check running on its own thread (#2127): the matches it is
@@ -245,6 +249,7 @@ impl FileFinder {
             line_candidates: Vec::new(),
             line_check_generation: 0,
             line_worker: None,
+            prefix_cache: Vec::new(),
         };
         me.refresh_results();
         me
@@ -371,11 +376,25 @@ impl FileFinder {
             return;
         }
         self.entries = entries;
+        self.prefix_cache.clear();
         self.rerun_keeping_the_pick();
     }
 
     pub fn push_char(&mut self, c: char) {
         picker_query::insert(&mut self.query, &mut self.cursor, c);
+        self.refresh_results();
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
+    /// Insert a pasted string at the caret and refresh results once.
+    pub fn push_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        for c in text.chars() {
+            picker_query::insert(&mut self.query, &mut self.cursor, c);
+        }
         self.refresh_results();
         self.selected = 0;
         self.scroll = 0;
@@ -524,67 +543,104 @@ impl FileFinder {
         } else {
             MAX_RESULTS
         };
-        // Score in parallel across available cores with per-thread top-K
-        // bounded heaps, then merge. Small workspaces stay inline to avoid
-        // thread-spawn overhead; huge trees fan out across `available_parallelism`.
-        let score_chunk = |base: usize, chunk: &[FileEntry]| -> (BinaryHeap<RankedSlot>, usize) {
-            let mut heap = BinaryHeap::<RankedSlot>::with_capacity(MAX_RESULTS + 1);
-            let mut matched = 0usize;
-            for (off, entry) in chunk.iter().enumerate() {
-                let Some((tier, score)) =
-                    score_entry(&needle, &entry.rel_lower, entry.filename_start_lower)
-                else {
-                    continue;
-                };
-                push_topk(
-                    &mut heap,
-                    RankedSlot {
-                        tier,
-                        rel_len: entry.rel.len() as u32,
-                        score,
-                        idx: base + off,
-                    },
-                    keep,
-                );
-                matched += 1;
-            }
-            (heap, matched)
-        };
-        let available = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
-        let threads = scoring_worker_count(entries.len(), available);
-        let (merged, matched): (BinaryHeap<RankedSlot>, usize) = if threads <= 1 {
-            score_chunk(0, entries)
+        let prepared = PreparedNeedle::new(&needle);
+        // Incremental prefix narrowing: search our small prefix stack (up to 8
+        // recent single-term queries) for the longest cached prefix of `needle`.
+        // Forward typing narrows incrementally, and Backspace hits the earlier
+        // prefix entry without rescanning the full corpus.
+        let narrow_idx = if !prepared.has_ws {
+            self.prefix_cache
+                .iter()
+                .enumerate()
+                .filter(|(_, (cached, indices))| {
+                    !cached.is_empty() && needle.starts_with(cached.as_str()) && !indices.is_empty()
+                })
+                .max_by_key(|(_, (cached, _))| cached.len())
+                .map(|(i, _)| i)
         } else {
-            let chunk_size = entries.len().div_ceil(threads);
-            let partials: Vec<(BinaryHeap<RankedSlot>, usize)> = std::thread::scope(|s| {
-                let mut handles = Vec::new();
-                let mut out = Vec::new();
-                for (ci, chunk) in entries.chunks(chunk_size).enumerate() {
-                    let base = ci * chunk_size;
-                    match std::thread::Builder::new()
-                        .spawn_scoped(s, move || score_chunk(base, chunk))
-                    {
-                        Ok(handle) => handles.push(handle),
-                        Err(_) => out.push(score_chunk(base, chunk)),
-                    }
-                }
-                for handle in handles {
-                    out.push(handle.join().unwrap());
-                }
-                out
-            });
-            let mut total_heap = BinaryHeap::<RankedSlot>::with_capacity(MAX_RESULTS + 1);
-            let mut total_matched = 0usize;
-            for (heap, n) in partials {
-                for slot in heap {
-                    push_topk(&mut total_heap, slot, keep);
-                }
-                total_matched += n;
-            }
-            (total_heap, total_matched)
+            None
         };
+        let (merged, matched, next_cache): (BinaryHeap<RankedSlot>, usize, Option<Vec<u32>>) =
+            if let Some(ci) = narrow_idx {
+                let source = &self.prefix_cache[ci].1;
+                let exact_reuse = self.prefix_cache[ci].0 == needle;
+                let mut heap = BinaryHeap::<RankedSlot>::with_capacity(keep.min(MAX_RESULTS) + 1);
+                let mut kept_indices = if exact_reuse {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(source.len() / 2 + 1)
+                };
+                let mut matched = 0usize;
+                for &raw_idx in source {
+                    let idx = raw_idx as usize;
+                    let Some(entry) = entries.get(idx) else {
+                        continue;
+                    };
+                    if (entry.char_mask & prepared.mask) != prepared.mask {
+                        continue;
+                    }
+                    let Some((tier, score)) =
+                        prepared.score(&entry.rel_lower, entry.filename_start_lower)
+                    else {
+                        continue;
+                    };
+                    if !exact_reuse {
+                        kept_indices.push(raw_idx);
+                    }
+                    push_topk(
+                        &mut heap,
+                        RankedSlot {
+                            tier,
+                            rel_len: entry.rel.len() as u32,
+                            score,
+                            idx,
+                        },
+                        keep,
+                    );
+                    matched += 1;
+                }
+                let cache_out = if exact_reuse {
+                    None
+                } else {
+                    Some(kept_indices)
+                };
+                (heap, matched, cache_out)
+            } else {
+                // Score in parallel across available cores with per-thread top-K
+                // bounded heaps, then merge. Small workspaces stay inline to avoid
+                // synchronization overhead; huge trees fan out across a persistent
+                // worker pool without spawning OS threads per keystroke.
+                let record_cache = !prepared.has_ws && entries.len() <= u32::MAX as usize;
+                let available = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1);
+                let threads = scoring_worker_count(entries.len(), available);
+                if threads <= 1 {
+                    let (h, m, idx) = score_entry_chunk(0, entries, &prepared, keep, record_cache);
+                    (h, m, record_cache.then_some(idx))
+                } else {
+                    score_entries_parallel(
+                        Arc::clone(&self.entries),
+                        &needle,
+                        keep,
+                        record_cache,
+                        threads,
+                    )
+                }
+            };
+        if let Some(cache) = next_cache {
+            const PREFIX_CACHE_MAX: usize = 8;
+            // Drop stale branches that are no longer prefixes of `needle` once
+            // the stack grows, keeping the prefix chain for instant Backspace.
+            self.prefix_cache
+                .retain(|(k, _)| k != &needle && needle.starts_with(k.as_str()));
+            if self.prefix_cache.len() >= PREFIX_CACHE_MAX {
+                self.prefix_cache.remove(0);
+            }
+            self.prefix_cache.push((needle, cache));
+        } else if prepared.has_ws {
+            self.prefix_cache.clear();
+        }
         // Our Ord orders BEST as LEAST (so the max-heap root is the
         // worst-of-top-K, evictable in O(log K)). into_sorted_vec
         // therefore returns ascending = best-first already.
@@ -747,6 +803,7 @@ fn check_lines(
     let mut budget = LINE_COUNT_BUDGET;
     let mut lines = Vec::with_capacity(MAX_RESULTS);
     let mut counted = Vec::new();
+    let mut read_buf = Vec::new();
     let mut kept = 0;
     for job in jobs {
         if kept == MAX_RESULTS || replaced() {
@@ -754,14 +811,14 @@ fn check_lines(
         }
         let found = match job.open {
             Some(n) => Some(n),
-            None => {
-                disk_line_count(&job.path, job.cached, needed, &mut budget).map(|(c, fresh)| {
+            None => disk_line_count(&job.path, job.cached, needed, &mut budget, &mut read_buf).map(
+                |(c, fresh)| {
                     if fresh {
                         counted.push((job.path.clone(), c));
                     }
                     c.lines
-                })
-            }
+                },
+            ),
         };
         if found.is_none_or(|n| n >= needed) {
             kept += 1;
@@ -781,6 +838,7 @@ fn disk_line_count(
     cached: Option<LineCount>,
     needed: usize,
     budget: &mut u64,
+    read_buf: &mut Vec<u8>,
 ) -> Option<(LineCount, bool)> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
@@ -794,7 +852,10 @@ fn disk_line_count(
     {
         return Some((c, false));
     }
-    let (lines, complete) = count_lines(path, needed, budget)?;
+    if read_buf.is_empty() {
+        read_buf.resize(64 * 1024, 0);
+    }
+    let (lines, complete) = count_lines_with_buf(path, needed, budget, read_buf)?;
     Some((
         LineCount {
             lines,
@@ -815,10 +876,20 @@ fn disk_line_count(
 /// UTF-16 text, which the editor decodes before it splits lines and whose
 /// bytes hold `\n` that are not line ends, or a binary the editor shows as
 /// hex; every other encoding the editor reads ends lines with these bytes.
+#[cfg(test)]
 fn count_lines(path: &Path, cap: usize, budget: &mut u64) -> Option<(usize, bool)> {
+    let mut buf = vec![0u8; 64 * 1024];
+    count_lines_with_buf(path, cap, budget, &mut buf)
+}
+
+fn count_lines_with_buf(
+    path: &Path,
+    cap: usize,
+    budget: &mut u64,
+    buf: &mut [u8],
+) -> Option<(usize, bool)> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; 64 * 1024];
     // Line ends seen; whether a line has begun since the last; whether the
     // last byte was a `\r`, which a `\n` right after only completes.
     let (mut ended, mut begun, mut after_cr) = (0usize, false, false);
@@ -829,7 +900,7 @@ fn count_lines(path: &Path, cap: usize, budget: &mut u64) -> Option<(usize, bool
         if *budget == 0 {
             return None;
         }
-        let n = file.read(&mut buf).ok()?;
+        let n = file.read(buf).ok()?;
         if n == 0 {
             break;
         }
@@ -1017,16 +1088,252 @@ fn scoring_worker_count(entries_len: usize, available: usize) -> usize {
         .min(MAX_SCORING_THREADS)
 }
 
+fn score_entry_chunk(
+    base: usize,
+    chunk: &[FileEntry],
+    prepared: &PreparedNeedle<'_>,
+    keep: usize,
+    record_cache: bool,
+) -> (BinaryHeap<RankedSlot>, usize, Vec<u32>) {
+    let mut heap = BinaryHeap::<RankedSlot>::with_capacity(MAX_RESULTS + 1);
+    let mut matched = 0usize;
+    let mut indices = Vec::new();
+    let mask = prepared.mask;
+    for (off, entry) in chunk.iter().enumerate() {
+        if (entry.char_mask & mask) != mask {
+            continue;
+        }
+        let Some((tier, score)) = prepared.score(&entry.rel_lower, entry.filename_start_lower)
+        else {
+            continue;
+        };
+        let idx = base + off;
+        if record_cache {
+            indices.push(idx as u32);
+        }
+        push_topk(
+            &mut heap,
+            RankedSlot {
+                tier,
+                rel_len: entry.rel.len() as u32,
+                score,
+                idx,
+            },
+            keep,
+        );
+        matched += 1;
+    }
+    (heap, matched, indices)
+}
+
+struct ChunkPartial {
+    chunk_idx: usize,
+    heap: BinaryHeap<RankedSlot>,
+    matched: usize,
+    indices: Vec<u32>,
+}
+
+struct ScoreTask {
+    entries: Arc<Vec<FileEntry>>,
+    needle: String,
+    keep: usize,
+    record_cache: bool,
+    chunks: usize,
+    chunk_size: usize,
+    next_chunk: std::sync::atomic::AtomicUsize,
+    remaining: std::sync::atomic::AtomicUsize,
+    partials: std::sync::Mutex<Vec<ChunkPartial>>,
+    finished: std::sync::Condvar,
+}
+
+impl ScoreTask {
+    fn drain_work(&self) {
+        let prepared = PreparedNeedle::new(&self.needle);
+        loop {
+            let ci = self
+                .next_chunk
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if ci >= self.chunks {
+                return;
+            }
+            let base = ci * self.chunk_size;
+            let end = (base + self.chunk_size).min(self.entries.len());
+            if base >= end {
+                if self
+                    .remaining
+                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+                    == 1
+                {
+                    let _guard = self.partials.lock().unwrap_or_else(|e| e.into_inner());
+                    self.finished.notify_one();
+                }
+                continue;
+            }
+            let (heap, matched, indices) = score_entry_chunk(
+                base,
+                &self.entries[base..end],
+                &prepared,
+                self.keep,
+                self.record_cache,
+            );
+            let mut guard = self.partials.lock().unwrap_or_else(|e| e.into_inner());
+            guard.push(ChunkPartial {
+                chunk_idx: ci,
+                heap,
+                matched,
+                indices,
+            });
+            if self
+                .remaining
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+                == 1
+            {
+                self.finished.notify_one();
+            }
+        }
+    }
+}
+
+struct ScorePoolState {
+    generation: u64,
+    task: Option<Arc<ScoreTask>>,
+}
+
+/// Persistent worker pool for large-index Quick Open scoring, initialized
+/// lazily on the first query over >= 8,192 files so keystrokes never pay
+/// OS thread spawn/teardown overhead.
+struct ScorePool {
+    dispatch_lock: std::sync::Mutex<()>,
+    state: std::sync::Mutex<ScorePoolState>,
+    wake: std::sync::Condvar,
+}
+
+impl ScorePool {
+    fn global() -> &'static Arc<Self> {
+        static POOL: std::sync::OnceLock<Arc<ScorePool>> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let pool = Arc::new(ScorePool {
+                dispatch_lock: std::sync::Mutex::new(()),
+                state: std::sync::Mutex::new(ScorePoolState {
+                    generation: 0,
+                    task: None,
+                }),
+                wake: std::sync::Condvar::new(),
+            });
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(8)
+                .saturating_sub(1);
+            for i in 0..workers {
+                let p = Arc::clone(&pool);
+                let _ = std::thread::Builder::new()
+                    .name(format!("croft-finder-{i}"))
+                    .spawn(move || {
+                        let mut seen = 0u64;
+                        loop {
+                            let task = {
+                                let mut guard = p.state.lock().unwrap_or_else(|e| e.into_inner());
+                                while guard.generation == seen {
+                                    guard = p.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                }
+                                seen = guard.generation;
+                                guard.task.clone()
+                            };
+                            if let Some(task) = task {
+                                task.drain_work();
+                            }
+                        }
+                    });
+            }
+            pool
+        })
+    }
+}
+
+fn score_entries_parallel(
+    entries: Arc<Vec<FileEntry>>,
+    needle: &str,
+    keep: usize,
+    record_cache: bool,
+    threads: usize,
+) -> (BinaryHeap<RankedSlot>, usize, Option<Vec<u32>>) {
+    let chunk_size = entries.len().div_ceil(threads);
+    let chunks = entries.len().div_ceil(chunk_size);
+    let task = Arc::new(ScoreTask {
+        entries,
+        needle: needle.to_string(),
+        keep,
+        record_cache,
+        chunks,
+        chunk_size,
+        next_chunk: std::sync::atomic::AtomicUsize::new(0),
+        remaining: std::sync::atomic::AtomicUsize::new(chunks),
+        partials: std::sync::Mutex::new(Vec::with_capacity(chunks)),
+        finished: std::sync::Condvar::new(),
+    });
+    let pool = ScorePool::global();
+    let _dispatch = pool.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut guard = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.task = Some(Arc::clone(&task));
+        guard.generation = guard.generation.wrapping_add(1);
+        pool.wake.notify_all();
+    }
+    // Calling thread participates in work-stealing so progress is guaranteed
+    // even if fewer pool workers were spawned.
+    task.drain_work();
+    let mut partials = {
+        let mut guard = task.partials.lock().unwrap_or_else(|e| e.into_inner());
+        while task.remaining.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            guard = task.finished.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        std::mem::take(&mut *guard)
+    };
+    {
+        let mut guard = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.task = None;
+    }
+    // Keep cached indices in ascending corpus order for deterministic narrowing.
+    partials.sort_unstable_by_key(|p| p.chunk_idx);
+    let mut total_heap = BinaryHeap::<RankedSlot>::with_capacity(MAX_RESULTS + 1);
+    let mut total_matched = 0usize;
+    let mut all_indices = if record_cache {
+        Vec::with_capacity(partials.iter().map(|p| p.indices.len()).sum())
+    } else {
+        Vec::new()
+    };
+    for mut part in partials {
+        for slot in part.heap {
+            push_topk(&mut total_heap, slot, keep);
+        }
+        total_matched += part.matched;
+        if record_cache {
+            all_indices.append(&mut part.indices);
+        }
+    }
+    (
+        total_heap,
+        total_matched,
+        record_cache.then_some(all_indices),
+    )
+}
+
 /// Whether some entry's file name is exactly `name` (already lower-cased).
 fn entries_have_filename(entries: &[FileEntry], name: &str) -> bool {
+    let name_mask = crate::file_index::ascii_char_mask(name);
+    let name_len = name.len();
+    let matches_entry = |e: &FileEntry| {
+        (e.char_mask & name_mask) == name_mask
+            && e.rel_lower.len() - e.filename_start_lower == name_len
+            && &e.rel_lower[e.filename_start_lower..] == name
+    };
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .min(8);
     if entries.len() < 32_768 || threads <= 1 {
-        return entries
-            .iter()
-            .any(|e| &e.rel_lower[e.filename_start_lower..] == name);
+        return entries.iter().any(matches_entry);
     }
     let found = std::sync::atomic::AtomicBool::new(false);
     let chunk_size = entries.len().div_ceil(threads);
@@ -1035,7 +1342,7 @@ fn entries_have_filename(entries: &[FileEntry], name: &str) -> bool {
             if found.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
-            if &e.rel_lower[e.filename_start_lower..] == name {
+            if matches_entry(e) {
                 found.store(true, std::sync::atomic::Ordering::Relaxed);
                 return;
             }
@@ -1071,12 +1378,98 @@ fn score_single_term(
     if filename.contains(term) {
         return Some((MatchTier::FilenameSubstring, 2_500));
     }
-    if hay_lower.contains(term) {
-        return Some((MatchTier::PathSubstring, 1_000));
+    if filename_start > 0 {
+        let dir_end = (filename_start + term.len().saturating_sub(1)).min(hay_lower.len());
+        if hay_lower.as_bytes()[..dir_end]
+            .windows(term.len())
+            .any(|w| w == term.as_bytes())
+        {
+            return Some((MatchTier::PathSubstring, 1_000));
+        }
     }
     fuzzy_score_single(term, hay_lower, filename_start).map(|s| (MatchTier::Subsequence, s))
 }
 
+/// Pre-parsed query reused across every entry of a Quick Open scan so we do
+/// not re-scan for whitespace, re-split terms, or rebuild substring finders
+/// on every file in the corpus.
+struct PreparedNeedle<'a> {
+    needle: &'a str,
+    mask: u64,
+    has_ws: bool,
+    terms: Vec<&'a str>,
+    finder: memchr::memmem::Finder<'a>,
+}
+
+impl<'a> PreparedNeedle<'a> {
+    fn new(needle: &'a str) -> Self {
+        let has_ws = needle.chars().any(char::is_whitespace);
+        let terms = if has_ws {
+            needle.split_whitespace().collect()
+        } else {
+            Vec::new()
+        };
+        let mask = crate::file_index::ascii_char_mask(needle);
+        let finder = memchr::memmem::Finder::new(needle.as_bytes());
+        Self {
+            needle,
+            mask,
+            has_ws,
+            terms,
+            finder,
+        }
+    }
+
+    fn score(&self, hay_lower: &str, filename_start: usize) -> Option<(MatchTier, i32)> {
+        if self.needle.is_empty() {
+            return Some((MatchTier::Subsequence, 0));
+        }
+        let filename = &hay_lower[filename_start..];
+        if filename == self.needle {
+            return Some((MatchTier::ExactFilename, 10_000));
+        }
+        if filename.starts_with(self.needle) {
+            return Some((MatchTier::FilenamePrefix, 5_000));
+        }
+        if self.finder.find(filename.as_bytes()).is_some() {
+            return Some((MatchTier::FilenameSubstring, 2_500));
+        }
+        // Only search up through the last possible match starting before
+        // `filename_start`; anything starting at or past `filename_start` was
+        // already checked against `filename` above.
+        if filename_start > 0 {
+            let prefix_end =
+                (filename_start + self.needle.len().saturating_sub(1)).min(hay_lower.len());
+            if self
+                .finder
+                .find(&hay_lower.as_bytes()[..prefix_end])
+                .is_some()
+            {
+                return Some((MatchTier::PathSubstring, 1_000));
+            }
+        }
+        if !self.has_ws {
+            return fuzzy_score_single(self.needle, hay_lower, filename_start)
+                .map(|s| (MatchTier::Subsequence, s));
+        }
+        let mut total_score: i64 = 0;
+        let mut count: i64 = 0;
+        for &term in &self.terms {
+            let (_tier, score) = score_single_term(term, hay_lower, filename_start)?;
+            total_score += i64::from(score);
+            count += 1;
+        }
+        if count == 0 {
+            return Some((MatchTier::Subsequence, 0));
+        }
+        Some((
+            MatchTier::Subsequence,
+            (total_score / count).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        ))
+    }
+}
+
+#[cfg(test)]
 pub fn score_entry(
     needle: &str,
     hay_lower: &str,
@@ -1129,6 +1522,51 @@ pub fn score_entry(
 fn fuzzy_score_raw(needle: &str, hay_lower: &str, filename_start: usize) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
+    }
+    // Fast ASCII byte path: avoids UTF-8 decoding on 99%+ of workspace paths
+    // and uses SIMD `memchr` to jump straight to each required byte.
+    if needle.is_ascii() && hay_lower.is_ascii() {
+        let nb = needle.as_bytes();
+        let hb = hay_lower.as_bytes();
+        if nb.len() > hb.len() {
+            return None;
+        }
+        let mut pos = memchr::memchr(nb[0], hb)?;
+        let mut score: i32 = 0;
+        let mut consecutive: i32 = 0;
+        let mut prev_match: Option<usize> = None;
+        for (ni, &want) in nb.iter().enumerate() {
+            let i = if ni == 0 {
+                pos
+            } else {
+                let rel = memchr::memchr(want, &hb[pos..])?;
+                pos + rel
+            };
+            let mut bonus: i32 = 1;
+            if i >= filename_start {
+                bonus += 4;
+            }
+            let at_word_boundary = i == 0
+                || i == filename_start
+                || matches!(hb[i - 1], b'/' | b'_' | b'-' | b'.' | b' ');
+            if at_word_boundary {
+                bonus += 5;
+            }
+            if prev_match == Some(i.wrapping_sub(1)) && i > 0 {
+                consecutive += 1;
+                bonus += consecutive * 5;
+            } else {
+                if let Some(p) = prev_match {
+                    let gap = i.saturating_sub(p + 1) as i32;
+                    bonus -= gap.min(20);
+                }
+                consecutive = 0;
+            }
+            score = score.saturating_add(bonus);
+            prev_match = Some(i);
+            pos = i + 1;
+        }
+        return Some(score);
     }
     // Chars, not bytes: comparing UTF-8 bytes let the pieces of two
     // different characters combine into a match (`é` found inside `ã©`),
@@ -1553,12 +1991,14 @@ mod tests {
         let rel_lower = rel.to_lowercase();
         let filename_start = rel.rfind('/').map(|i| i + 1).unwrap_or(0);
         let filename_start_lower = rel_lower.rfind('/').map(|i| i + 1).unwrap_or(0);
+        let char_mask = crate::file_index::ascii_char_mask(&rel_lower);
         FileEntry {
             path: PathBuf::from(rel),
             rel: rel.to_string(),
             rel_lower,
             filename_start,
             filename_start_lower,
+            char_mask,
         }
     }
 
@@ -2504,5 +2944,36 @@ mod tests {
 
         assert!(fuzzy_score("wrap toggle", "view: toggle word wrap", 0).is_some());
         assert!(fuzzy_score("wrap banana", "view: toggle word wrap", 0).is_none());
+    }
+
+    /// Typing forward through the persistent `ScorePool` and backspacing
+    /// through the 8-entry `prefix_cache` produces the exact same top results
+    /// as fresh full-corpus scans.
+    #[test]
+    fn prefix_cache_and_parallel_pool_match_fresh_scan() {
+        let mut raw = Vec::with_capacity(10_000);
+        for i in 0..10_000 {
+            raw.push(entry(&format!(
+                "pkg_{:02}/sub_{:02}/mod_{i:04}.rs",
+                i % 20,
+                (i / 20) % 25
+            )));
+        }
+        raw.push(entry("src/widgets/editor_finder.rs"));
+        let entries = Arc::new(raw);
+        let mut incremental = FileFinder::new(Arc::clone(&entries));
+        let steps = [
+            "e", "ed", "edi", "edit", "editor", "edit", "edi", "ed", "mod_0042",
+        ];
+        for q in steps {
+            incremental.set_query(q);
+            let mut fresh = FileFinder::new(Arc::clone(&entries));
+            fresh.set_query(q);
+            assert_eq!(
+                listed(&incremental),
+                listed(&fresh),
+                "incremental/backspace query {q:?} must match fresh scan"
+            );
+        }
     }
 }
