@@ -261,10 +261,28 @@ fn serve_openai_only(
     std::sync::Arc<Mutex<Vec<String>>>,
     std::thread::JoinHandle<()>,
 ) {
+    let (base_url, paths, _bodies, server) =
+        serve_openai_only_recording(deltas.to_vec(), connections);
+    (base_url, paths, server)
+}
+
+/// [`serve_openai_only`] that also keeps each request's `(path, body)`.
+#[allow(clippy::type_complexity)]
+fn serve_openai_only_recording(
+    deltas: Vec<&'static str>,
+    connections: usize,
+) -> (
+    String,
+    std::sync::Arc<Mutex<Vec<String>>>,
+    std::sync::Arc<Mutex<Vec<(String, Value)>>>,
+    std::thread::JoinHandle<()>,
+) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let paths = std::sync::Arc::new(Mutex::new(Vec::new()));
     let seen = paths.clone();
+    let bodies = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let seen_bodies = bodies.clone();
     let mut sse = String::new();
     for d in deltas {
         let ev = json!({ "choices": [{ "index": 0, "delta": { "content": d } }] });
@@ -272,9 +290,27 @@ fn serve_openai_only(
     }
     let fin = json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] });
     sse.push_str(&format!("data: {fin}\n\ndata: [DONE]\n\n"));
+    listener.set_nonblocking(true).unwrap();
     let server = std::thread::spawn(move || {
-        for _ in 0..connections {
-            let (mut sock, _) = listener.accept().unwrap();
+        for i in 0..connections {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut sock = loop {
+                match listener.accept() {
+                    Ok((sock, _)) => {
+                        sock.set_nonblocking(false).unwrap();
+                        break sock;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "serve_openai_only_recording timed out waiting for connection {}/{connections}",
+                            i + 1
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            };
             let req = drain_http_request(&mut sock);
             let text = String::from_utf8_lossy(&req);
             let path = text
@@ -284,6 +320,11 @@ fn serve_openai_only(
                 .unwrap_or("")
                 .to_string();
             seen.lock().unwrap().push(path.clone());
+            let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+            seen_bodies.lock().unwrap().push((
+                path.clone(),
+                serde_json::from_str(body).unwrap_or(Value::Null),
+            ));
             let resp = if path == "/v1/chat/completions" {
                 format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
@@ -298,7 +339,7 @@ fn serve_openai_only(
             let _ = sock.write_all(resp.as_bytes());
         }
     });
-    (base_url, paths, server)
+    (base_url, paths, bodies, server)
 }
 
 /// A guest PairState over the harness relay plus the same pump thread
@@ -1128,6 +1169,37 @@ fn the_credential_never_rides_cleartext_to_a_remote_host() {
     ] {
         assert_eq!(&auth_for(url, key), expected, "{label}");
     }
+}
+
+#[test]
+fn model_list_and_turn_trust_the_test_ca() {
+    crate::net::tests::with_test_ca(|| {
+        let url = crate::net::tests::https_reply(r#"{"data":[{"id":"fixture"}]}"#);
+        let list = super::models::fetch(&url).unwrap();
+        assert_eq!(list[0].id, "fixture");
+
+        let base = crate::net::tests::https_reply(
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        super::models::remember_failure_for_test(&base);
+        let harness = OwnerHarness::start("fixture");
+        let (state, stop, pump) = pumped_state(&harness);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut messages = vec![json!({"role":"user","content":"test"})];
+        local::stream_turn(
+            &base,
+            "fixture",
+            PAIR_SYSTEM_PROMPT,
+            &mut messages,
+            &state,
+            &tx,
+        );
+        stop.store(true, Ordering::Relaxed);
+        pump.join().unwrap();
+        let end = rx.try_recv().unwrap();
+        assert!(!end.is_error);
+        assert_eq!(messages[1]["content"], "hello");
+    });
 }
 
 /// Offline slice of the local backend: one canned `/v1/messages` SSE turn
@@ -2056,6 +2128,44 @@ fn the_seat_stays_busy_until_turn_done_is_consumed() {
         "consumed: the seat is idle again"
     );
     drop(host);
+    // External selection turns must arm the same pending gate until poll()
+    // consumes TurnDone so a subsequent workspace turn cannot steal its origin.
+    let (cmd, _) = fake_claude_cmd(&harness, "stream");
+    let mut host =
+        crate::pair_host::PairHost::spawn_cmd(&harness.socket, "nav", None, cmd).unwrap();
+    let state = host.state_for_tests().expect("pilot state");
+    host.send_external_selection_turn("/usr/include/x.h", (0, 0), "explain", "hello world")
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while state.lock().unwrap().turn_active() {
+        assert!(
+            Instant::now() < deadline,
+            "the external turn never finished"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        host.is_busy(),
+        "external turn must stay busy until poll() consumes TurnDone"
+    );
+    assert!(
+        host.send_yield_turn("demo.txt", "hello world").is_err(),
+        "a workspace turn must be refused before external TurnDone is consumed"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if host
+            .poll()
+            .iter()
+            .any(|e| matches!(e, crate::pair_host::PairEvent::TurnDone { .. }))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "external TurnDone never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!settle(&false, || host.is_busy()), "external turn consumed");
+    drop(host);
 }
 
 /// A turn cannot be sent while one is still streaming: the host rejects
@@ -2735,9 +2845,8 @@ fn the_endpoint_url_does_not_double_an_api_version() {
     );
 }
 
-/// A server's own instructions (text and file) and `.croft/pair.<server>.md`
-/// ride after the shared ones, in that order; another server's file and an
-/// entry name that is not a plain word add nothing.
+/// A window too small for the usual reserve leaves the answer a quarter of
+/// it, and that is what the request may ask for.
 #[test]
 fn a_small_context_window_caps_the_reply_it_asks_for() {
     assert_eq!(context::reserve(4096, 8192), 1024);
@@ -2785,184 +2894,6 @@ fn saved_history_is_private_to_the_owner() {
     assert_eq!(leftovers, 1, "no temp file is left behind");
 }
 
-/// A selection-scoped ask carries only the selected rows, numbered by their
-/// real file row, and never the rest of the file.
-#[test]
-fn selection_ask_turn_omits_rest_of_file() {
-    let t = compose_ask_turn_selection("a.rs", (2, 3), "explain", "l0\nl1\nl2\nl3\nl4");
-    assert!(t.contains("2|l2") && t.contains("3|l3"));
-    assert!(!t.contains("l0") && !t.contains("l4"));
-    assert!(t.contains("lines 3-4 in your partner's gutter"));
-    assert!(t.contains("explain"));
-}
-
-/// [`serve_openai_only`] that also keeps each request's `(path, body)`.
-#[allow(clippy::type_complexity)]
-fn serve_openai_only_recording(
-    deltas: Vec<&'static str>,
-    connections: usize,
-) -> (
-    String,
-    std::sync::Arc<Mutex<Vec<String>>>,
-    std::sync::Arc<Mutex<Vec<(String, Value)>>>,
-    std::thread::JoinHandle<()>,
-) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base_url = format!("http://{}", listener.local_addr().unwrap());
-    let paths = std::sync::Arc::new(Mutex::new(Vec::new()));
-    let seen = paths.clone();
-    let bodies = std::sync::Arc::new(Mutex::new(Vec::new()));
-    let seen_bodies = bodies.clone();
-    let mut sse = String::new();
-    for d in deltas {
-        let ev = json!({ "choices": [{ "index": 0, "delta": { "content": d } }] });
-        sse.push_str(&format!("data: {ev}\n\n"));
-    }
-    let fin = json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] });
-    sse.push_str(&format!("data: {fin}\n\ndata: [DONE]\n\n"));
-    let server = std::thread::spawn(move || {
-        for _ in 0..connections {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut req = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                let n = sock.read(&mut buf).unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                req.extend_from_slice(&buf[..n]);
-                let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
-                if let Some(head_end) = text.find("\r\n\r\n") {
-                    let len = text[..head_end]
-                        .lines()
-                        .find_map(|l| l.strip_prefix("content-length:"))
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                        .unwrap_or(0);
-                    if req.len() >= head_end + 4 + len {
-                        break;
-                    }
-                }
-            }
-            let text = String::from_utf8_lossy(&req).into_owned();
-            let path = text
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .unwrap_or("")
-                .to_string();
-            seen.lock().unwrap().push(path.clone());
-            let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
-            seen_bodies.lock().unwrap().push((
-                path.clone(),
-                serde_json::from_str(body).unwrap_or(Value::Null),
-            ));
-            let resp = if path == "/v1/chat/completions" {
-                format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
-                     connection: close\r\n\r\n{sse}"
-                )
-            } else {
-                String::from(
-                    "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\
-                     connection: close\r\n\r\n{\"error\":\"Not Found\"}",
-                )
-            };
-            let _ = sock.write_all(resp.as_bytes());
-        }
-    });
-    (base_url, paths, bodies, server)
-}
-
-/// Earlier exchanges lose their buffer copy once the newest message carries a
-/// fresh one; the task and the answers stay.
-#[test]
-fn superseded_buffers_are_stubbed_in_the_history() {
-    let buf = |t: &str| {
-        format!("Task: {t}\n\n--- CURRENT BUFFER (a.rs, each line) ---\n0|x\n--- END BUFFER ---")
-    };
-    let mut msgs = vec![
-        json!({"role": "user", "content": buf("one")}),
-        json!({"role": "assistant", "content": "answer one"}),
-        json!({"role": "user", "content": buf("two")}),
-    ];
-    super::history::stub_superseded_buffers(&mut msgs);
-    let first = msgs[0]["content"].as_str().unwrap();
-    assert!(
-        first.contains("Task: one") && first.contains("buffer of a.rs omitted"),
-        "{first}"
-    );
-    assert!(!first.contains("0|x"));
-    assert_eq!(msgs[1]["content"], "answer one");
-    assert!(
-        msgs[2]["content"].as_str().unwrap().contains("0|x"),
-        "the newest keeps its buffer"
-    );
-    // Nothing to supersede it with: leave the old copy alone.
-    let mut msgs = vec![
-        json!({"role": "user", "content": buf("one")}),
-        json!({"role": "assistant", "content": "a"}),
-        json!({"role": "user", "content": "just a question"}),
-    ];
-    super::history::stub_superseded_buffers(&mut msgs);
-    assert!(msgs[0]["content"].as_str().unwrap().contains("0|x"));
-}
-
-/// The Anthropic wire: top-level `system`, only user/assistant messages, the
-/// required `max_tokens`, and `anthropic-version` as a header.
-#[test]
-fn the_anthropic_body_keeps_system_top_level() {
-    let none = crate::session::PairTuning::default();
-    let r = local::request(local::Api::Anthropic, &params("SYS", &none), &convo());
-    assert_eq!(r.path, "/v1/messages");
-    assert_eq!(r.body["system"], "SYS");
-    assert_eq!(r.body["messages"].as_array().unwrap().len(), 3);
-    assert!(
-        r.body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|m| m["role"] != "system")
-    );
-    assert_eq!(r.body["max_tokens"], 1000);
-    assert!(
-        r.headers
-            .iter()
-            .any(|(n, v)| *n == "anthropic-version" && v == "2023-06-01")
-    );
-    assert!(r.body.get("anthropic-version").is_none());
-}
-
-/// After the 404 on /v1/messages the second request is the OpenAI body, not
-/// the Anthropic one on a new path: the system prompt reaches the model.
-#[test]
-fn the_fallback_request_is_rebuilt_in_the_openai_shape() {
-    let harness = OwnerHarness::start("hello world");
-    let (state, stop, pump) = pumped_state(&harness);
-    let (base_url, _paths, bodies, server) = serve_openai_only_recording(vec!["hi"], 2);
-    let (turn_tx, _turn_rx) = std::sync::mpsc::channel();
-    let mut messages = vec![json!({ "role": "user", "content": "go" })];
-    local::stream_turn(
-        &base_url,
-        "test-model",
-        "SYSTEM PROMPT",
-        &mut messages,
-        &state,
-        &turn_tx,
-    );
-    server.join().unwrap();
-    let bodies = bodies.lock().unwrap();
-    assert_eq!(bodies[0].0, "/v1/messages");
-    assert_eq!(bodies[0].1["system"], "SYSTEM PROMPT");
-    assert_eq!(bodies[1].0, "/v1/chat/completions");
-    assert!(bodies[1].1.get("system").is_none());
-    assert_eq!(
-        bodies[1].1["messages"][0],
-        json!({ "role": "system", "content": "SYSTEM PROMPT" })
-    );
-    stop.store(true, Ordering::Relaxed);
-    pump.join().unwrap();
-}
-
 const MODEL_LIST: &str = r#"{"object":"list","data":[
  {"id":"deepseek-v4.1-flash","type":"chat","recommended_api":"chat-completions",
   "api":{"chat-completions":{"base_url":"https://x.ai/go/openai/v1"}},
@@ -2980,31 +2911,6 @@ const MODEL_LIST: &str = r#"{"object":"list","data":[
  {"id":"text-embedding-3-small","type":"embedding","recommended_api":"embeddings"},
  {"id":"plain-model"}
 ]}"#;
-
-/// The model's list entry picks the wire, its base and a reply cap; a pinned
-/// wire or an explicit cap wins.
-#[test]
-fn the_model_entry_configures_the_turn_unless_pinned() {
-    let models = super::models::parse(MODEL_LIST);
-    let given = "https://x.ai/go";
-    let p = local::plan_for_test(Some(&models[0]), given, None, None);
-    assert_eq!(p.0, "https://x.ai/go/openai/v1");
-    assert!(p.1 == Some("openai") && p.2 == 65_536 && p.3.is_none());
-    let p = local::plan_for_test(Some(&models[1]), given, None, None);
-    assert_eq!(
-        (p.0.as_str(), p.1),
-        ("https://x.ai/go/anthropic/v1", Some("anthropic"))
-    );
-    assert_eq!(p.2, 65_536);
-    let p = local::plan_for_test(Some(&models[2]), given, None, None);
-    assert_eq!(p.3.as_deref(), Some("responses"));
-    // Pinned wire: the base stays, the list's wire is not applied.
-    let p = local::plan_for_test(Some(&models[1]), given, Some("openai"), Some(1000));
-    assert_eq!((p.0.as_str(), p.1, p.2), (given, None, 1000));
-    // No list: today's behaviour.
-    let p = local::plan_for_test(None, given, None, None);
-    assert_eq!((p.0.as_str(), p.1, p.2), (given, None, 8192));
-}
 
 /// The endpoint's list is read for wire, base, limits and the training flag;
 /// a plain OpenAI-style entry (id only) stays unclassified.
@@ -3035,131 +2941,29 @@ fn the_model_list_is_parsed_for_wire_limits_and_flags() {
     assert!(parse("<html>").is_empty() && parse("{\"error\":1}").is_empty());
 }
 
-/// The OpenAI wire carries the system prompt as the first message and never
-/// a top-level `system`; with no prompt none is invented.
+/// The model's list entry picks the wire, its base and a reply cap; a pinned
+/// wire or an explicit cap wins.
 #[test]
-fn the_openai_body_puts_the_system_prompt_in_messages() {
-    let none = crate::session::PairTuning::default();
-    let r = local::request(local::Api::OpenAi, &params("SYS", &none), &convo());
-    assert_eq!(r.path, "/v1/chat/completions");
-    assert!(r.body.get("system").is_none());
+fn the_model_entry_configures_the_turn_unless_pinned() {
+    let models = super::models::parse(MODEL_LIST);
+    let given = "https://x.ai/go";
+    let p = local::plan_for_test(Some(&models[0]), given, None, None);
+    assert_eq!(p.0, "https://x.ai/go/openai/v1");
+    assert!(p.1 == Some("openai") && p.2 == 65_536 && p.3.is_none());
+    let p = local::plan_for_test(Some(&models[1]), given, None, None);
     assert_eq!(
-        r.body["messages"][0],
-        json!({ "role": "system", "content": "SYS" })
+        (p.0.as_str(), p.1),
+        ("https://x.ai/go/anthropic/v1", Some("anthropic"))
     );
-    assert_eq!(r.body["messages"].as_array().unwrap().len(), 4);
-    assert_eq!(r.body["max_tokens"], 1000);
-    assert!(r.headers.iter().all(|(n, _)| *n != "anthropic-version"));
-    let r = local::request(local::Api::OpenAi, &params("", &none), &convo());
-    assert_eq!(r.body["messages"].as_array().unwrap().len(), 3);
-    assert_eq!(r.body["messages"][0]["role"], "user");
-}
-
-/// The user types above while the model is still working: its fences still
-/// land on the lines it meant, and a fence over text the user changed is stale.
-#[test]
-fn the_users_typing_shifts_fences_and_stales_the_lines_it_touches() {
-    let text = "a\nb\nc\nd";
-    let harness = OwnerHarness::start(text);
-    let (state, stop, pump) = pumped_state(&harness);
-    state.lock().unwrap().begin_turn("demo.txt", text, false);
-    wait_live(&state, "demo.txt");
-    harness
-        .owner
-        .lock()
-        .unwrap()
-        .local_change("demo.txt", "X\na\nb\nc\nd");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        {
-            let st = state.lock().unwrap();
-            if st.snaps.get("demo.txt").is_some_and(|m| !m.is_untouched()) {
-                break;
-            }
-        }
-        assert!(Instant::now() < deadline, "the pilot never saw the typing");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let fence = |start: (usize, usize), end: (usize, usize), body: &str| {
-        apply_fence_event(
-            &state,
-            FenceEvent::EditStart {
-                file: String::from("demo.txt"),
-                start,
-                end,
-            },
-        );
-        apply_fence_event(&state, FenceEvent::EditBody(body.to_string()));
-        apply_fence_event(&state, FenceEvent::EditEnd);
-    };
-    fence((2, 0), (2, 1), "C"); // the snapshot's "c"
-    assert_eq!(
-        state.lock().unwrap().session.doc_text("demo.txt").unwrap(),
-        "X\na\nb\nC\nd"
-    );
-    stop.store(true, Ordering::Relaxed);
-    pump.join().unwrap();
-}
-
-/// A reasoning model's `reasoning_content` deltas never reach the fence
-/// machine or the history, but arrive as one `Thinking` event per turn.
-#[test]
-fn reasoning_content_becomes_one_thinking_event() {
-    let harness = OwnerHarness::start("hello world");
-    let session = connect_session(&harness.socket, "pilot").unwrap();
-    let (ev_tx, ev_rx) = std::sync::mpsc::channel();
-    let state = Arc::new(Mutex::new(PairState::new(session, Some(ev_tx))));
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base_url = format!("http://{}", listener.local_addr().unwrap());
-    let mut sse = String::new();
-    for delta in [
-        json!({ "reasoning_content": "weigh " }),
-        json!({ "reasoning_content": "options" }),
-        json!({ "content": "done" }),
-    ] {
-        let ev = json!({ "choices": [{ "index": 0, "delta": delta }] });
-        sse.push_str(&format!("data: {ev}\n\n"));
-    }
-    sse.push_str("data: [DONE]\n\n");
-    let server = std::thread::spawn(move || {
-        for _ in 0..2 {
-            let (mut sock, _) = listener.accept().unwrap();
-            let req = drain_http_request(&mut sock);
-            let resp = if String::from_utf8_lossy(&req).contains("/v1/chat/completions") {
-                format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
-                     connection: close\r\n\r\n{sse}"
-                )
-            } else {
-                String::from(
-                    "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\
-                     connection: close\r\n\r\n{\"error\":\"Not Found\"}",
-                )
-            };
-            let _ = sock.write_all(resp.as_bytes());
-        }
-    });
-    let (turn_tx, turn_rx) = std::sync::mpsc::channel();
-    let mut messages = vec![json!({ "role": "user", "content": "think" })];
-    local::stream_turn(
-        &base_url,
-        "test-model",
-        PAIR_SYSTEM_PROMPT,
-        &mut messages,
-        &state,
-        &turn_tx,
-    );
-    server.join().unwrap();
-    assert!(!turn_rx.try_recv().expect("turn ended").is_error);
-    let thinking: Vec<String> = ev_rx
-        .try_iter()
-        .filter_map(|e| match e {
-            crate::pair_host::PairEvent::Thinking(t) => Some(t),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(thinking, ["weigh options"]);
-    assert!(!messages[1].to_string().contains("weigh"), "{messages:?}");
+    assert_eq!(p.2, 65_536);
+    let p = local::plan_for_test(Some(&models[2]), given, None, None);
+    assert_eq!(p.3.as_deref(), Some("responses"));
+    // Pinned wire: the base stays, the list's wire is not applied.
+    let p = local::plan_for_test(Some(&models[1]), given, Some("openai"), Some(1000));
+    assert_eq!((p.0.as_str(), p.1, p.2), (given, None, 1000));
+    // No list: today's behaviour.
+    let p = local::plan_for_test(None, given, None, None);
+    assert_eq!((p.0.as_str(), p.1, p.2), (given, None, 8192));
 }
 
 /// A fetch that fails after the picker published a list must not wipe it.
@@ -3288,54 +3092,131 @@ fn a_retired_seat_does_not_overwrite_its_replacements_history() {
     assert_eq!(kept[0]["content"], "new");
 }
 
-/// A NOTE's row is the snapshot's too: after the model's own edit above it,
-/// the note still lands on the line it meant.
+/// A reasoning model's `reasoning_content` deltas never reach the fence
+/// machine or the history, but arrive as one `Thinking` event per turn.
 #[test]
-fn a_note_row_is_counted_against_the_snapshot() {
-    let text = "a\nb\nc\nd";
-    let harness = OwnerHarness::start(text);
-    let (state, stop, pump) = pumped_state(&harness);
-    state.lock().unwrap().begin_turn("demo.txt", text, false);
-    apply_fence_event(
+fn reasoning_content_becomes_one_thinking_event() {
+    let harness = OwnerHarness::start("hello world");
+    let session = connect_session(&harness.socket, "pilot").unwrap();
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+    let state = Arc::new(Mutex::new(PairState::new(session, Some(ev_tx))));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let mut sse = String::new();
+    for delta in [
+        json!({ "reasoning_content": "weigh " }),
+        json!({ "reasoning_content": "options" }),
+        json!({ "content": "done" }),
+    ] {
+        let ev = json!({ "choices": [{ "index": 0, "delta": delta }] });
+        sse.push_str(&format!("data: {ev}\n\n"));
+    }
+    sse.push_str("data: [DONE]\n\n");
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().unwrap();
+            let req = drain_http_request(&mut sock);
+            let resp = if String::from_utf8_lossy(&req).contains("/v1/chat/completions") {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     connection: close\r\n\r\n{sse}"
+                )
+            } else {
+                String::from(
+                    "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\
+                     connection: close\r\n\r\n{\"error\":\"Not Found\"}",
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes());
+        }
+    });
+    let (turn_tx, turn_rx) = std::sync::mpsc::channel();
+    let mut messages = vec![json!({ "role": "user", "content": "think" })];
+    local::stream_turn(
+        &base_url,
+        "test-model",
+        PAIR_SYSTEM_PROMPT,
+        &mut messages,
         &state,
-        FenceEvent::EditStart {
-            file: String::from("demo.txt"),
-            start: (0, 0),
-            end: (0, 1),
-        },
+        &turn_tx,
     );
-    apply_fence_event(&state, FenceEvent::EditBody(String::from("A1\nA2\nA3")));
-    apply_fence_event(&state, FenceEvent::EditEnd);
-    apply_fence_event(
-        &state,
-        FenceEvent::NoteStart {
-            file: String::from("demo.txt"),
-            row: 2,
-        },
-    );
-    apply_fence_event(&state, FenceEvent::NoteBody(String::from("look")));
-    apply_fence_event(&state, FenceEvent::NoteEnd);
-    let st = state.lock().unwrap();
-    let lines = st.doc_lines("demo.txt").unwrap();
-    let off = st.notes.last().unwrap().offset;
-    assert_eq!(
-        position(&lines, off).0,
-        4,
-        "snapshot row 2 (\"c\") is row 4 now: {lines:?}"
-    );
-    drop(st);
-    stop.store(true, Ordering::Relaxed);
-    pump.join().unwrap();
+    server.join().unwrap();
+    assert!(!turn_rx.try_recv().expect("turn ended").is_error);
+    let thinking: Vec<String> = ev_rx
+        .try_iter()
+        .filter_map(|e| match e {
+            crate::pair_host::PairEvent::Thinking(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(thinking, ["weigh options"]);
+    assert!(!messages[1].to_string().contains("weigh"), "{messages:?}");
 }
 
-/// `<<<END>>>>` (one `>` too many) still terminates the fence.
-#[test]
-fn an_end_marker_with_an_extra_angle_bracket_still_closes() {
-    for chunk in [1, 6, 100] {
-        let events = run_chunks("<<<NOTE a.cpp:3>>>\nbody\n<<<END>>>>\nafter\n", chunk);
-        assert_eq!(note_body_of(&events), "body", "chunk {chunk}");
-        assert!(commentary_of(&events).contains("after"), "chunk {chunk}");
+fn params<'a>(
+    system: &'a str,
+    sampler: &'a crate::session::PairTuning,
+) -> local::RequestParams<'a> {
+    local::RequestParams {
+        model: "m",
+        system,
+        cap: 1000,
+        reasoning: None,
+        sampler,
     }
+}
+
+fn convo() -> Vec<Value> {
+    vec![
+        json!({ "role": "user", "content": "q1" }),
+        json!({ "role": "assistant", "content": "a1" }),
+        json!({ "role": "user", "content": "q2" }),
+    ]
+}
+
+/// The OpenAI wire carries the system prompt as the first message and never
+/// a top-level `system`; with no prompt none is invented.
+#[test]
+fn the_openai_body_puts_the_system_prompt_in_messages() {
+    let none = crate::session::PairTuning::default();
+    let r = local::request(local::Api::OpenAi, &params("SYS", &none), &convo());
+    assert_eq!(r.path, "/v1/chat/completions");
+    assert!(r.body.get("system").is_none());
+    assert_eq!(
+        r.body["messages"][0],
+        json!({ "role": "system", "content": "SYS" })
+    );
+    assert_eq!(r.body["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(r.body["max_tokens"], 1000);
+    assert!(r.headers.iter().all(|(n, _)| *n != "anthropic-version"));
+    let r = local::request(local::Api::OpenAi, &params("", &none), &convo());
+    assert_eq!(r.body["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(r.body["messages"][0]["role"], "user");
+}
+
+/// The Anthropic wire: top-level `system`, only user/assistant messages, the
+/// required `max_tokens`, and `anthropic-version` as a header.
+#[test]
+fn the_anthropic_body_keeps_system_top_level() {
+    let none = crate::session::PairTuning::default();
+    let r = local::request(local::Api::Anthropic, &params("SYS", &none), &convo());
+    assert_eq!(r.path, "/v1/messages");
+    assert_eq!(r.body["system"], "SYS");
+    assert_eq!(r.body["messages"].as_array().unwrap().len(), 3);
+    assert!(
+        r.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["role"] != "system")
+    );
+    assert_eq!(r.body["max_tokens"], 1000);
+    assert!(
+        r.headers
+            .iter()
+            .any(|(n, v)| *n == "anthropic-version" && v == "2023-06-01")
+    );
+    assert!(r.body.get("anthropic-version").is_none());
 }
 
 /// A system message already in the conversation wins; there is exactly one
@@ -3363,69 +3244,6 @@ fn an_existing_system_message_wins_and_is_never_duplicated() {
             .iter()
             .all(|m| m["role"] != "system")
     );
-}
-
-/// A fence over text an earlier fence changed is refused whole, owed to the
-/// model as a note, and the fences after it still apply.
-#[test]
-fn an_overlapping_fence_is_rejected_and_the_rest_applies() {
-    let text = "a\nb\nc\nd\ne";
-    let harness = OwnerHarness::start(text);
-    let (state, stop, pump) = pumped_state(&harness);
-    state.lock().unwrap().begin_turn("demo.txt", text, false);
-    let fence = |start: (usize, usize), end: (usize, usize), body: &str| {
-        apply_fence_event(
-            &state,
-            FenceEvent::EditStart {
-                file: String::from("demo.txt"),
-                start,
-                end,
-            },
-        );
-        apply_fence_event(&state, FenceEvent::EditBody(body.to_string()));
-        apply_fence_event(&state, FenceEvent::EditEnd);
-    };
-    fence((1, 0), (2, 1), "BC");
-    fence((2, 0), (3, 1), "XX"); // cuts through "c": refused
-    fence((4, 0), (4, 1), "E");
-    let st = state.lock().unwrap();
-    assert_eq!(st.session.doc_text("demo.txt").unwrap(), "a\nBC\nd\nE");
-    let owed = st.pending_note.clone().unwrap_or_default();
-    assert!(owed.contains("rejected (overlap)"), "{owed}");
-    drop(st);
-    stop.store(true, Ordering::Relaxed);
-    pump.join().unwrap();
-}
-
-/// A header or terminator wrapped in backticks / trailing spaces still counts.
-#[test]
-fn backtick_wrapped_fence_markers_still_work() {
-    for chunk in [1, 5, 100] {
-        let events = run_chunks(
-            "answer\n<<<NOTE a.cpp:252>>>`\nremark\n`<<<END>>>` \nafter\n",
-            chunk,
-        );
-        assert!(
-            events.iter().any(
-                |e| matches!(e, FenceEvent::NoteStart { file, row } if file == "a.cpp" && *row == 252)
-            ),
-            "chunk {chunk}"
-        );
-        assert_eq!(note_body_of(&events), "remark", "chunk {chunk}");
-        let c = commentary_of(&events);
-        assert!(
-            c.contains("answer") && c.contains("after") && !c.contains("<<<"),
-            "{c:?}"
-        );
-    }
-}
-
-fn convo() -> Vec<Value> {
-    vec![
-        json!({ "role": "user", "content": "q1" }),
-        json!({ "role": "assistant", "content": "a1" }),
-        json!({ "role": "user", "content": "q2" }),
-    ]
 }
 
 /// Sampler fields are sent only when set, and each wire gets only its own.
@@ -3501,6 +3319,37 @@ fn each_wire_receives_only_the_sampler_fields_it_supports() {
     );
 }
 
+/// After the 404 on /v1/messages the second request is the OpenAI body, not
+/// the Anthropic one on a new path: the system prompt reaches the model.
+#[test]
+fn the_fallback_request_is_rebuilt_in_the_openai_shape() {
+    let harness = OwnerHarness::start("hello world");
+    let (state, stop, pump) = pumped_state(&harness);
+    let (base_url, _paths, bodies, server) = serve_openai_only_recording(vec!["hi"], 2);
+    let (turn_tx, _turn_rx) = std::sync::mpsc::channel();
+    let mut messages = vec![json!({ "role": "user", "content": "go" })];
+    local::stream_turn(
+        &base_url,
+        "test-model",
+        "SYSTEM PROMPT",
+        &mut messages,
+        &state,
+        &turn_tx,
+    );
+    server.join().unwrap();
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies[0].0, "/v1/messages");
+    assert_eq!(bodies[0].1["system"], "SYSTEM PROMPT");
+    assert_eq!(bodies[1].0, "/v1/chat/completions");
+    assert!(bodies[1].1.get("system").is_none());
+    assert_eq!(
+        bodies[1].1["messages"][0],
+        json!({ "role": "system", "content": "SYSTEM PROMPT" })
+    );
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
 /// An ask about a file outside the workspace is read-only prose over the
 /// selected rows only.
 #[test]
@@ -3511,6 +3360,202 @@ fn external_selection_turn_is_read_only_and_scoped() {
     assert!(t.contains("1|b") && t.contains("2|c"));
     assert!(!t.contains("0|a") && !t.contains("3|d"));
     assert!(t.contains("Do NOT emit EDIT or NOTE"));
+}
+
+/// A selection-scoped ask carries only the selected rows, numbered by their
+/// real file row, and never the rest of the file.
+#[test]
+fn selection_ask_turn_omits_rest_of_file() {
+    let t = compose_ask_turn_selection("a.rs", (2, 3), "explain", "l0\nl1\nl2\nl3\nl4");
+    assert!(t.contains("2|l2") && t.contains("3|l3"));
+    assert!(!t.contains("l0") && !t.contains("l4"));
+    assert!(t.contains("lines 3-4 in your partner's gutter"));
+    assert!(t.contains("explain"));
+}
+
+/// Earlier exchanges lose their buffer copy once the newest message carries a
+/// fresh one; the task and the answers stay.
+#[test]
+fn superseded_buffers_are_stubbed_in_the_history() {
+    let buf = |t: &str| {
+        format!("Task: {t}\n\n--- CURRENT BUFFER (a.rs, each line) ---\n0|x\n--- END BUFFER ---")
+    };
+    let mut msgs = vec![
+        json!({"role": "user", "content": buf("one")}),
+        json!({"role": "assistant", "content": "answer one"}),
+        json!({"role": "user", "content": buf("two")}),
+    ];
+    super::history::stub_superseded_buffers(&mut msgs);
+    let first = msgs[0]["content"].as_str().unwrap();
+    assert!(
+        first.contains("Task: one") && first.contains("buffer of a.rs omitted"),
+        "{first}"
+    );
+    assert!(!first.contains("0|x"));
+    assert_eq!(msgs[1]["content"], "answer one");
+    assert!(
+        msgs[2]["content"].as_str().unwrap().contains("0|x"),
+        "the newest keeps its buffer"
+    );
+    // Nothing to supersede it with: leave the old copy alone.
+    let mut msgs = vec![
+        json!({"role": "user", "content": buf("one")}),
+        json!({"role": "assistant", "content": "a"}),
+        json!({"role": "user", "content": "just a question"}),
+    ];
+    super::history::stub_superseded_buffers(&mut msgs);
+    assert!(msgs[0]["content"].as_str().unwrap().contains("0|x"));
+}
+
+/// The user types above while the model is still working: its fences still
+/// land on the lines it meant, and a fence over text the user changed is stale.
+#[test]
+fn the_users_typing_shifts_fences_and_stales_the_lines_it_touches() {
+    let text = "a\nb\nc\nd";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    state.lock().unwrap().begin_turn("demo.txt", text, false);
+    wait_live(&state, "demo.txt");
+    harness
+        .owner
+        .lock()
+        .unwrap()
+        .local_change("demo.txt", "X\na\nb\nc\nd");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        {
+            let st = state.lock().unwrap();
+            if st.snaps.get("demo.txt").is_some_and(|m| !m.is_untouched()) {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "the pilot never saw the typing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let fence = |start: (usize, usize), end: (usize, usize), body: &str| {
+        apply_fence_event(
+            &state,
+            FenceEvent::EditStart {
+                file: String::from("demo.txt"),
+                start,
+                end,
+            },
+        );
+        apply_fence_event(&state, FenceEvent::EditBody(body.to_string()));
+        apply_fence_event(&state, FenceEvent::EditEnd);
+    };
+    fence((2, 0), (2, 1), "C"); // the snapshot's "c"
+    assert_eq!(
+        state.lock().unwrap().session.doc_text("demo.txt").unwrap(),
+        "X\na\nb\nC\nd"
+    );
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+/// A NOTE's row is the snapshot's too: after the model's own edit above it,
+/// the note still lands on the line it meant.
+#[test]
+fn a_note_row_is_counted_against_the_snapshot() {
+    let text = "a\nb\nc\nd";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    state.lock().unwrap().begin_turn("demo.txt", text, false);
+    apply_fence_event(
+        &state,
+        FenceEvent::EditStart {
+            file: String::from("demo.txt"),
+            start: (0, 0),
+            end: (0, 1),
+        },
+    );
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("A1\nA2\nA3")));
+    apply_fence_event(&state, FenceEvent::EditEnd);
+    apply_fence_event(
+        &state,
+        FenceEvent::NoteStart {
+            file: String::from("demo.txt"),
+            row: 2,
+        },
+    );
+    apply_fence_event(&state, FenceEvent::NoteBody(String::from("look")));
+    apply_fence_event(&state, FenceEvent::NoteEnd);
+    let st = state.lock().unwrap();
+    let lines = st.doc_lines("demo.txt").unwrap();
+    let off = st.notes.last().unwrap().offset;
+    assert_eq!(
+        position(&lines, off).0,
+        4,
+        "snapshot row 2 (\"c\") is row 4 now: {lines:?}"
+    );
+    drop(st);
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+/// `<<<END>>>>` (one `>` too many) still terminates the fence.
+#[test]
+fn an_end_marker_with_an_extra_angle_bracket_still_closes() {
+    for chunk in [1, 6, 100] {
+        let events = run_chunks("<<<NOTE a.cpp:3>>>\nbody\n<<<END>>>>\nafter\n", chunk);
+        assert_eq!(note_body_of(&events), "body", "chunk {chunk}");
+        assert!(commentary_of(&events).contains("after"), "chunk {chunk}");
+    }
+}
+
+/// A fence over text an earlier fence changed is refused whole, owed to the
+/// model as a note, and the fences after it still apply.
+#[test]
+fn an_overlapping_fence_is_rejected_and_the_rest_applies() {
+    let text = "a\nb\nc\nd\ne";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    state.lock().unwrap().begin_turn("demo.txt", text, false);
+    let fence = |start: (usize, usize), end: (usize, usize), body: &str| {
+        apply_fence_event(
+            &state,
+            FenceEvent::EditStart {
+                file: String::from("demo.txt"),
+                start,
+                end,
+            },
+        );
+        apply_fence_event(&state, FenceEvent::EditBody(body.to_string()));
+        apply_fence_event(&state, FenceEvent::EditEnd);
+    };
+    fence((1, 0), (2, 1), "BC");
+    fence((2, 0), (3, 1), "XX"); // cuts through "c": refused
+    fence((4, 0), (4, 1), "E");
+    let st = state.lock().unwrap();
+    assert_eq!(st.session.doc_text("demo.txt").unwrap(), "a\nBC\nd\nE");
+    let owed = st.pending_note.clone().unwrap_or_default();
+    assert!(owed.contains("rejected (overlap)"), "{owed}");
+    drop(st);
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+/// A header or terminator wrapped in backticks / trailing spaces still counts.
+#[test]
+fn backtick_wrapped_fence_markers_still_work() {
+    for chunk in [1, 5, 100] {
+        let events = run_chunks(
+            "answer\n<<<NOTE a.cpp:252>>>`\nremark\n`<<<END>>>` \nafter\n",
+            chunk,
+        );
+        assert!(
+            events.iter().any(
+                |e| matches!(e, FenceEvent::NoteStart { file, row } if file == "a.cpp" && *row == 252)
+            ),
+            "chunk {chunk}"
+        );
+        assert_eq!(note_body_of(&events), "remark", "chunk {chunk}");
+        let c = commentary_of(&events);
+        assert!(
+            c.contains("answer") && c.contains("after") && !c.contains("<<<"),
+            "{c:?}"
+        );
+    }
 }
 
 /// A box's Forget drops each answer found in its text with the turn that
@@ -3631,19 +3676,6 @@ fn later_fences_keep_snapshot_coordinates() {
     assert_eq!(doc, "a\nB1\nB2\nB3\nc\nD\ne");
     stop.store(true, Ordering::Relaxed);
     pump.join().unwrap();
-}
-
-fn params<'a>(
-    system: &'a str,
-    sampler: &'a crate::session::PairTuning,
-) -> local::RequestParams<'a> {
-    local::RequestParams {
-        model: "m",
-        system,
-        cap: 1000,
-        reasoning: None,
-        sampler,
-    }
 }
 
 /// A server's own instructions (text and file) and `.croft/pair.<server>.md`

@@ -542,6 +542,8 @@ mod tests {
                 max_tokens: Some(16000),
                 reasoning: Some("low".into()),
                 timeout: Some(3600),
+                temperature: Some(0.0),
+                seed: Some(7),
                 ..Default::default()
             },
         };
@@ -552,6 +554,12 @@ mod tests {
         assert_eq!(v["max_tokens"], 16000);
         assert_eq!(v["reasoning"], "low");
         assert_eq!(v["timeout"], 3600);
+        assert_eq!(v["temperature"], 0.0);
+        assert_eq!(v["seed"], 7);
+        assert!(
+            v.get("top_k").is_none(),
+            "unset sampler fields stay out of the record"
+        );
         assert_eq!(read_pair_record(&path), Some(record));
         std::fs::write(
             &path,

@@ -916,6 +916,35 @@ fn parses_pair_subcommand_flags_repl_task_and_providers() {
     assert!(Cli::try_parse_from(["croft", "pair", "--provider", "openai"]).is_err());
 }
 
+/// Sampler flags are optional and only carried when given.
+#[test]
+fn pair_sampler_flags_are_optional() {
+    let cli = Cli::parse_from([
+        "croft",
+        "pair",
+        "--temperature",
+        "0",
+        "--top-k",
+        "1",
+        "--presence-penalty",
+        "-0.5",
+    ]);
+    match cli.command {
+        Some(CliCommand::Pair { sampler, .. }) => {
+            assert_eq!(sampler.temperature, Some(0.0));
+            assert_eq!(sampler.top_k, Some(1));
+            assert_eq!(sampler.presence_penalty, Some(-0.5));
+            assert!(sampler.top_p.is_none() && sampler.seed.is_none());
+        }
+        _ => panic!("expected Pair"),
+    }
+    let cli = Cli::parse_from(["croft", "pair"]);
+    match cli.command {
+        Some(CliCommand::Pair { sampler, .. }) => assert!(sampler.temperature.is_none()),
+        _ => panic!("expected Pair"),
+    }
+}
+
 /// The default caret name follows the backend; a user-chosen name survives
 /// provider switches and an explicit `--name` wins.
 #[test]
