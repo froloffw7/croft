@@ -109,6 +109,7 @@ src/
 ├── launcher.rs           macOS `croft install-launcher`: builds a clickable Croft.app via `osacompile` (an AppleScript applet, so double-clicked documents arrive as `odoc` events), brands the plist with PlistBuddy, then ad-hoc `codesign` and `lsregister`
 ├── node.rs               where Node.js is: one lookup (PATH, nvm, Volta, Homebrew, `/usr/local/bin`, then the login shell, asked once) shared by the language servers, the JavaScript debugger, Prettier, vitest and jest, the TypeScript check and the ▷ on a JavaScript fence; a Node program croft starts gets that node's folder first on its PATH (#2809)
 ├── notebook.rs           Jupyter rendered view: .ipynb parses into the SAME (lines, images) state the Markdown preview renders, so wrap, scroll, image overlays and Reopen as Text all reuse; code cells run in a Jupyter kernel via notebook_kernel.rs
+├── notebook_edit.rs      in-place cell editor, cell structure and output changes to the notebook JSON (#1048)
 ├── notebook_kernel.rs    Jupyter kernels for notebook cells: jupyter_client bridge (assets/jupyter/bridge.py) over JSON lines, outputs folded into the .ipynb buffer
 ├── notifications.rs      notification sinks: the `notifications` config key, one delivery worker behind a bounded queue, pure request builders for ntfy and webhooks, plus `termux-notification` and `command` sinks; HTTP delivery uses the shared trust store and proxy selection and refuses redirects
 ├── outline_syntax.rs     tree-sitter outline provider: extracts the OUTLINE panel's symbol tree straight from the buffer's syntax tree via per-language queries so the panel paints before a cold LSP answers; the LSP reply supersedes it
@@ -332,8 +333,9 @@ src/
 │   ├── mouse_input.rs   all mouse handling (`handle_mouse_inner`), Explorer click and double-click focus, hover popups and tooltips, and closing stale popups on a click
 │   ├── nav.rs           editor back / forward navigation history
 │   ├── overlay.rs       inline-image overlay state + clear-on-hide latches (iTerm2 cell eviction; the Kitty path adds a delete-all on the same clear frames)
-│   ├── perf_hud.rs      F8 performance HUD
+│   ├── perf_hud.rs      performance HUD (Developer: Toggle Performance HUD)
 │   ├── popups.rs        every pop-up drawn over the middle of the screen, in one list, and whether pictures are held back while one is open; and, from what each frame drew, which pictures any other pop-up landed on
+│   ├── project_check.rs decides which project tools to run, executes each checker, and combines diagnostics and per-tool outcomes
 │   ├── prompts.rs       the input popup and the list picker (opening, keys, clicks, drawing), `submit_input_prompt` and `confirm_list_picker`, and caret movement, selection and replacement in the small inline prompt
 │   ├── remote_sessions.rs SSH connect and install, the ssh-pane offer, handing off to a remote croft, Remote Explorer keys, config sync, drop relay and scp uploads, port forwarding, and opening URLs on the local machine
 │   ├── review.rs        pull-request review tabs (fetching with gh, viewed marks, checks, per-file diffs, worktree checkout) and the comment boxes in the editor: review threads, navigator notes and sticky notes
@@ -341,7 +343,7 @@ src/
 │   ├── runners.rs       the Testing view, Tasks (Run Task, the build task, task inputs, problem matchers), runnable Markdown blocks, notebooks and kernels, Fleet, Live Run and .http requests
 │   ├── save_restore.rs  saving (save all, auto save, format on save, sudo save, encoding loss, explicit confirmation for protected workbooks), unsaved prompts, hot exit, session save and restore, Revert, New Untitled, Save As and the launch file
 │   ├── scm.rs           Source Control: the panel and its keys, background git and its log, commits, push, pull and sync, stash, branches and pickers, hunks, mapping selected diff lines to Git, permalinks, the commit graph, its dialogs, change gutters and inline blame
-│   ├── screencast.rs    Screencast Mode (Shift+F8): the keys pressed, the command each ran and the cell a click hit, drawn over the frame for a recording
+│   ├── screencast.rs    Screencast Mode (Ctrl+Shift+F8): the keys pressed, the command each ran and the cell a click hit, drawn over the frame for a recording
 │   ├── search.rs        the Search view and Replace All, Search Editor tabs, the find/replace bar (including patch gutters, diffs and logs), Quick Open, and Switch Header/Source
 │   ├── settings.rs      the Settings editor and hub, live and per-language settings, watching config files, snippets, file associations and encodings, the Keyboard Shortcuts editor and the F1 overlay, the theme picker and profiles
 │   ├── shortcut_capture.rs    Keyboard Shortcuts recording, conflict preview, confirmation and reset
@@ -370,7 +372,7 @@ src/
 │   │   ├── running_set.rs       the sessions in flight: their names, console streams and backlogs, and which one is focused
 │   │   ├── session_set_tests.rs the tests of the set of debug sessions in flight
 │   │   ├── start_requests.rs    `initialize`, each adapter family's `launch`, `configurationDone` and `disconnect`
-│   │   ├── stepping.rs          pause, continue, step over, into and out, and Step Into Target
+│   │   ├── stepping.rs          pause, continue, step over, into and out, Step Into Target, and Jump to Cursor
 │   │   ├── tests.rs             the debug session's own tests
 │   ├── configs.rs            launch.json, `.croft` over `.vscode`: its configurations and compounds, `inputs`, `presentation`, `${...}` variables and `envFile`, each entry resolved into its adapter's DAP request, and the entry Debug: Add Configuration… writes: what its parts share (`DebugConfig`, its `RequestKind` and its `preLaunchTask`); each part is in a file in `configs/` below
 │   ├── configs/         launch.json's feature files, beside configs.rs; each file's `//!` doc says what it holds
@@ -484,7 +486,7 @@ src/
     │   ├── folding.rs       folding and indent guides: fold ranges from indentation, language servers and #region markers, hidden lines, and the guides drawn at each indent
     │   ├── gutter.rs        the gutter and its marks: breakpoints, bookmarks, git change marks and blame, the overview ruler, line numbers, and keeping marks on their lines as text moves
     │   ├── highlighting.rs  syntax colouring: background passes with a zero wait from 200 KB, carrying colours across an edit, bracket-pair colours and colour swatches
-    │   ├── language.rs      language and indentation settings: picking a buffer's language, detecting and setting its indentation, whitespace display and rulers
+    │   ├── language.rs      language and indentation settings: picking a buffer’s language, resolving indentation from language defaults, settings, detection, EditorConfig and tab overrides, whitespace display and rulers
     │   ├── line_commands.rs whole-line commands: move, duplicate, delete, join and sort lines, indent and dedent selected row blocks, trim whitespace, replace in place, and converting indentation
     │   ├── lsp_overlays.rs  what language servers report, laid over the text: semantic tokens, inlay hints, links, colours, occurrences, diagnostics, inline values, code lenses and ghost text
     │   ├── mouse.rs         the mouse in the editor: clicks, double and triple clicks, drags, and what lies under the pointer (a word, a diagnostic, a hover region)
@@ -1003,7 +1005,7 @@ On-screen keyboard for Termux, needed because mouse tracking blocks the native s
 
 ### app/screencast.rs
 
-Developer: Toggle Screencast Mode, VS Code's keystroke overlay, on `Shift+F8`. A terminal recording shows what happened but not what was pressed: the palette closes before anyone reads it, and there is no mouse pointer in it. While the mode is on, `handle_key` hands each press to `Screencast::press` before dispatching it, and the keys show as key caps in a box at the bottom of the workspace for `LINGER` after the last one.
+Developer: Toggle Screencast Mode, VS Code's keystroke overlay, on `Ctrl+Shift+F8`. A terminal recording shows what happened but not what was pressed: the palette closes before anyone reads it, and there is no mouse pointer in it. While the mode is on, `handle_key` hands each press to `Screencast::press` before dispatching it, and the keys show as key caps in a box at the bottom of the workspace for `LINGER` after the last one.
 
 **Chips.** A run of typed characters is one chip, a held key is one chip with a count (`↓ ×12`), and a `Cmd+K` chord's second key joins the leader's chip (`Ctrl+K Z`). A key that answers an armed `cmd_k_leader` is recorded after dispatch instead, as a chord step (`note_chord_step`), whether `handle_cmd_k_chord` ran a chord for it or it completed none, which, as in VS Code, only ends the wait. A character that completed none where typing is left out (a masked prompt, the shell) stays out all the same: it reached neither, but it may be the first character of a secret typed after a stray `Cmd+K`. `run_command` names its command on the chip of the key being dispatched, so a palette Enter or a `keybindings.json` chord reads `Enter  View: Toggle Zen Mode`. The hard-wired chords call their methods directly, and the overlay does not guess a title for them from the keybinding hints: `Ctrl+C` is Copy in the editor and SIGINT in the terminal, and a guessed name would be wrong there.
 
@@ -1180,9 +1182,17 @@ The pipe is non-blocking now and drained by the same loop that waits for the exi
 
 The panel group's PROBLEMS tab: aggregated workspace diagnostics projected from the App's per-file store.
 
+**Keyboard navigation.** F8 and Shift+F8 walk matching diagnostics in panel order. Alt restricts the walk to the current file. The walk respects text and severity filters and expands a folded group when it reaches that file. The panel uses its live layout for selection, related locations and Enter. A refresh preserves the selected diagnostic by path and content. Mouse hits still use the frame the user saw.
+
 **Toolbar.** A severity filter cycling All / Errors / Errors & Warnings; a free-text filter typed while the tab is focused that substring-matches message or path and composes with the severity cycle; and a group-by-file toggle between collapsible per-file headers and a flat file-annotated list. Click a diagnostic to jump, a header to collapse. Under a diagnostic, each related location its server sent (`relatedInformation`: "immutable borrow occurs here") is an indented row of its own that jumps there. croft's `Diagnostic` stores no copy of them; `Diagnostic::related` builds them on demand from the server's own diagnostic, which it already keeps. The editor's hover lists them too. The filter drops files with no matching diagnostic, but the tab badge counts stay unfiltered.
 
+**Whole-project checks.** The explicit command builds a plan on a worker from the primary folder's TypeScript, ESLint, Python, Cargo and Go markers. A TypeScript solution checks each referenced project. The worker runs the tools in sequence and checks for cancellation between them. Each invocation uses the existing timeout and output limits. The app scans both output streams, reports per-tool failures, and replaces the project producer's batch. Automatic TypeScript checks preserve the other tools' rows. An explicit request during a background check reuses its compiler output and runs the remaining tools.
+
+**Workspace reports.** The empty state distinguishes an unanswered workspace request from an empty report. A successful workspace pull, including an empty one, reaches the UI separately from file updates. An explicit project check can also establish the result. In Whole Project scope the default for `ty.diagnosticMode` is `workspace`. The setting is applied when the server first requests configuration. Changing the effective mode restarts the server groups that run ty and sends open documents again. On retirement the worker also withdraws the old server’s findings for unopened files, even if it never supplied result ids.
+
 **Build problem matchers.** Every finished command's output — captured escape-free at the `133;D` mark into `FinishedCommand::output`, with a clock-rebased span from the C mark's row and a tail cap of 5000 lines. Once a wipe erases that row, the span starts at the top of the screen the wipe left; the reader stops the parser at each wipe, as at each mark, so the scroll clock still counts the rows that scroll after it — runs through `build_matchers::scan`. That covers rustc two-line pairs, tsc (both shapes), gcc/clang generic, python tracebacks (deepest frame), and eslint stylish. The hits land beside the LSP entries under their tool's source badge, with paths resolved lexically against the command's cwd.
+
+**Column units.** Each `BuildDiag` keeps its matcher's units across path resolution and project checks. Rust counts characters, TypeScript and ESLint use UTF-16, Go and Clang count UTF-8 bytes, and modern GCC uses display cells. For a generic compiler row we use `-fdiagnostics-column-unit` first, then `build_column_unit` or detection from the command. A hidden compiler defaults to display cells. A pattern in `matchers.json` can set `"columnUnit"` to `"char"` (default), `"utf16"`, `"byte"` or `"display"`. At installation we convert a file's rows together, grouped by line and unit, within the existing 8 MiB per file and 32 MiB per batch limits. Unresolved UTF-16 columns take the same path as LSP positions when opened.
 
 **Replacement, not accumulation.** A pane's next scanned command replaces its previous contribution, so a clean rebuild clears its errors. "Problems: Clear Build Diagnostics" wipes them all.
 
@@ -1497,6 +1507,8 @@ A three-way merge editor following VS Code's 2022 merge-editor model. `MergeView
 The Jupyter rendered view. An `.ipynb` file parses into the same `(lines, images)` state the Markdown preview machinery already renders, so wrap, scroll, the inline-image overlay and Reopen as Text (the raw JSON, sticky via `force_text`) all come for free.
 
 **Cell rendering.** Markdown cells go through the markdown builder, with anchors offset into the merged document. Code cells render as fenced blocks in the kernelspec language under an `In [n]` frame. Stream and error outputs paint dim or red with ANSI stripped, and a rich output shows the richest type croft can draw, in Jupyter's order (#1188): `image/png` and `image/jpeg` decode into hash-named scratch files that reserve overlay rows the way Markdown pictures do, `image/svg+xml` is rasterised through `svg::rasterize` and placed the same way, `text/markdown` renders as a Markdown cell does, and `text/html` is turned into Markdown first (`html_to_markdown`: headings, paragraphs, emphasis, lists, code and tables such as a DataFrame's survive, `<style>` and `<script>` contents are dropped). Only then does `text/plain` show.
+
+**Cell editing (#1048, `notebook_edit.rs`).** The preview maps visual rows to cells and keeps a single inline source editor. Typing replaces the highlighted lines of that cell and shifts later image and run anchors. Saving, leaving the cell or running it commits the source over the latest kernel output as a single JSON edit. Session recovery includes pending source. Structure changes wait for an empty execution queue because older notebooks identify cells by position. New cells carry unique IDs in nbformat 4.5 and later.
 
 **Dispatch.** The preview carries a `notebook` flag so the stale-rebuild and theme-switch paths route to this builder rather than the plain Markdown one.
 
@@ -1849,7 +1861,9 @@ Durable user preferences — color theme, Customize Layout chrome, format-on-sav
 
 ### settings_table.rs
 
-What serde cannot say about a setting, one row per key of `Prefs`: its `Scope` (whether a repo-controlled layer may set it), when a change `Applies`, and its `Values` (a fixed list, the shipped themes, the catalog languages, or an optional text or number). The keys a workspace may set, the settings read only at start, the optional settings' kinds and the choice lists used to be four lists beside `Prefs`, each kept by hand, and #2908 was a setting missing from one of them. They are read from this table now.
+The Settings hub and editor share searchable titles, descriptions and JSON keys. Only rows with `Help` appear. Layout and consent records still merge and round-trip through their own controls. A `disable_*` setting presents the positive feature name and inverts the displayed value, leaving the stored flag unchanged (#1555).
+
+What serde cannot say about a setting, one row per key of `Prefs`: its `Scope` (whether a repo-controlled layer may set it), when a change `Applies`, the title and description shown in Settings, and its `Values` (a fixed list, the shipped themes, the catalog languages, or an optional text or number). The keys a workspace may set, the settings read only at start, the optional settings' kinds and the choice lists used to be four lists beside `Prefs`, each kept by hand, and #2908 was a setting missing from one of them. They are read from this table now.
 
 **A setting cannot be added without a row.** A test compares the rows with `Prefs`'s serialized keys, so a new field fails until it says who may set it, when it applies and what it takes. Making a setting `Workspace` is a deliberate review decision, made on its row.
 

@@ -746,6 +746,7 @@ impl Editor {
         // the bump the server keeps analysing the old text and never sends
         // fresh semantic tokens — codeberg issue #39).
         self.edit_seq = self.edit_seq.wrapping_add(1);
+        self.lsp_single_line_edit = None;
         // A same-path reload diffs the marks across the new text; opening a
         // different file only clamps its marks and seeds its shadow.
         self.sync_bookmarks_to_buffer();
@@ -993,6 +994,7 @@ impl Editor {
         self.git_baseline_for = None;
         self.git_index_for = None;
         self.edit_seq = self.edit_seq.wrapping_add(1);
+        self.lsp_single_line_edit = None;
         self.sync_bookmarks_to_buffer();
         self.recompute_highlights();
         Ok(())
@@ -1682,6 +1684,14 @@ impl Editor {
     }
 
     pub(super) fn write_buffer_to_disk(&mut self, reason: SaveReason) -> Result<SaveOutcome> {
+        if self
+            .markdown_preview
+            .as_ref()
+            .is_some_and(|md| md.notebook_editing.is_some())
+            && !self.commit_notebook_edit()
+        {
+            anyhow::bail!("Could not save the edited notebook cell");
+        }
         // Preview tabs (image/PDF, sheet, diff, hex) hold the whole-
         // buffer-swap PLACEHOLDER in `lines`, not the file's content:
         // serialising it truncated the previewed file to nothing (#185).
@@ -1797,6 +1807,14 @@ impl Editor {
     /// fixes applied to the buffer first, as a save applies them. None when
     /// writing them would lose characters (see `SaveOutcome::EncodingLoss`).
     pub fn prepare_bytes_for_save(&mut self) -> Option<Vec<u8>> {
+        if self
+            .markdown_preview
+            .as_ref()
+            .is_some_and(|md| md.notebook_editing.is_some())
+            && !self.commit_notebook_edit()
+        {
+            return None;
+        }
         self.apply_editorconfig_on_save(SaveReason::Explicit);
         let content = self.content_for_disk();
         let (encoded, had_errors) = self.encode_for_disk(&content);

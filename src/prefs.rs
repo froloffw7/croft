@@ -259,6 +259,18 @@ impl WordWrap {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct LanguagePrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert_spaces: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detect_indentation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert_final_newline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_trailing_whitespace: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_final_newlines: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_on_save: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub code_actions_on_save: CodeActionsOnSave,
@@ -276,6 +288,12 @@ pub struct LanguagePrefs {
 
 /// The [`LanguagePrefs`] keys: the settings a language block may set.
 pub const LANGUAGE_KEYS: &[&str] = &[
+    "tab_size",
+    "insert_spaces",
+    "detect_indentation",
+    "insert_final_newline",
+    "trim_trailing_whitespace",
+    "trim_final_newlines",
     "format_on_save",
     "code_actions_on_save",
     "format_on_type",
@@ -295,6 +313,41 @@ pub struct LspServerPrefs {
     /// LSP configuration sections sent only to this server (#1026).
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub settings: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Default indentation before language, detection and EditorConfig overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndentPrefs {
+    /// Default indentation width in spaces (VS Code's `editor.tabSize`, #1553).
+    /// Unset (`None`) keeps croft's language default (2 for YAML, 4 otherwise).
+    /// Overridden by a per-language `languages.<id>.tab_size`, detected file
+    /// indentation (when `detect_indentation` is true), `.editorconfig`, and
+    /// the status-bar indent picker.
+    #[serde(default)]
+    pub tab_size: Option<u32>,
+    /// Whether Tab inserts spaces (`true`, default) or a literal tab (`false`)
+    /// (VS Code's `editor.insertSpaces`, #1553). Overridden by per-language
+    /// overrides, detected file indentation (when `detect_indentation` is
+    /// true), `.editorconfig`, and the status-bar indent picker.
+    #[serde(default = "default_true")]
+    pub insert_spaces: bool,
+    /// Whether opening a file sniffs its existing indentation style and width
+    /// before falling back to `tab_size` / `insert_spaces` (VS Code's
+    /// `editor.detectIndentation`, #1553). On by default. Turning it off lets
+    /// `tab_size` and `insert_spaces` apply even to files that already have
+    /// indentation. `.editorconfig` still wins either way.
+    #[serde(default = "default_true")]
+    pub detect_indentation: bool,
+}
+
+impl Default for IndentPrefs {
+    fn default() -> Self {
+        Self {
+            tab_size: None,
+            insert_spaces: true,
+            detect_indentation: true,
+        }
+    }
 }
 
 /// The on-disk preferences document. New fields must default so an older
@@ -332,12 +385,11 @@ pub struct Prefs {
     /// because a project may supply its own compiler executable.
     #[serde(default)]
     pub problems_project_scope: String,
-    /// What a gcc/clang-shaped build message counts its column in:
-    /// `display` (screen cells, a tab running to the next multiple of 8;
-    /// gcc 11 and newer), `byte` (clang, older gcc) or `char`. Unrecognised
-    /// or empty reads as `display`. It decides where "Go to Problem" and a
-    /// click in PROBLEMS put the caret on a line with a tab or a non-ASCII
-    /// character.
+    /// Column units for GCC/Clang-style build messages. `auto` (default)
+    /// recognises Clang and older versioned GCC as byte-based. Other
+    /// compilers use display cells with tab stops at 8. Use `byte`, `display`,
+    /// `char` or `utf16` for a compiler hidden by a build wrapper. An explicit
+    /// `-fdiagnostics-column-unit` flag on the command takes precedence.
     #[serde(default)]
     pub build_column_unit: String,
     /// Default whitespace handling for new diff views: `off` (every byte
@@ -389,6 +441,9 @@ pub struct Prefs {
     /// #1499). Wins over `default_formatter` for that language.
     #[serde(default)]
     pub language_formatters: BTreeMap<String, String>,
+    /// Indentation defaults share the top-level JSON keys with the save settings.
+    #[serde(flatten)]
+    pub indentation: IndentPrefs,
     /// When true, every save ends the file with a newline (VS Code's
     /// `files.insertFinalNewline`, #1657). Off by default, matching VS Code;
     /// a `.editorconfig` `insert_final_newline` wins for its file.

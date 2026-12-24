@@ -40,6 +40,7 @@ mod diagnostics;
 mod discovery;
 mod documents;
 mod eslint;
+pub(crate) use eslint::workspace_uses_eslint;
 mod formatting;
 mod hover;
 mod navigation;
@@ -190,6 +191,7 @@ enum Cmd {
         text: String,
         edit_seq: Option<u64>,
         epoch: u64,
+        cache_generation: Option<u64>,
     },
     /// Stop and start again the servers that serve `path` (#1621), leaving
     /// every other language's servers running.
@@ -235,6 +237,14 @@ enum Cmd {
         seq: u64,
         generation: u64,
     },
+    /// Persist a full semantic-token batch to the on-disk cache off the UI
+    /// thread using the worker's already-synced `DocState::last_text`.
+    StoreSemanticCache {
+        path: PathBuf,
+        seq: u64,
+        legend: Arc<Vec<String>>,
+        data: Vec<u32>,
+    },
     RequestInlayHints {
         path: PathBuf,
         start_line: u32,
@@ -268,6 +278,15 @@ enum Cmd {
     ChangeDoc {
         path: PathBuf,
         text: String,
+        edit_seq: Option<u64>,
+        epoch: u64,
+    },
+    /// Single-line in-place edit patch, avoiding a whole-document join on the
+    /// UI thread and full-document diff on the worker.
+    ChangeDocLine {
+        path: PathBuf,
+        row: usize,
+        line: String,
         edit_seq: Option<u64>,
         epoch: u64,
     },
@@ -787,6 +806,9 @@ struct ManagedClient {
     /// mutex the client is: a pull runs off the worker loop, so the cache has
     /// to outlive the borrow that started it.
     diagnostic_result_ids: Arc<TokioMutex<DiagnosticResultIds>>,
+    /// Paths with outstanding problems, including files with no result id
+    /// or open document. Retiring the server withdraws those rows too.
+    workspace_files: Arc<StdMutex<HashSet<PathBuf>>>,
     /// Set once this server has let a `workspace/diagnostic` request expire,
     /// after which it is never pulled again for the life of the client.
     ///
@@ -939,6 +961,7 @@ impl ManagedClient {
             supports_workspace_diagnostics,
             diagnostic_identifier,
             diagnostic_result_ids: Arc::new(TokioMutex::new(DiagnosticResultIds::default())),
+            workspace_files: Default::default(),
             diagnostic_pull_stalled: Arc::new(AtomicBool::new(false)),
             save_notify,
             supports_incremental_sync,
@@ -1026,6 +1049,9 @@ struct WorkerState {
     // Cloned into every spawned client's router so the server-pushed
     // `textDocument/publishDiagnostics` notifications reach the app.
     diagnostics_tx: std_mpsc::Sender<DiagnosticsUpdate>,
+    /// True on a successful workspace pull (even an empty one), false
+    /// when its server retires and the next report is still pending.
+    workspace_report_tx: std_mpsc::Sender<bool>,
     // Cloned into every spawned client's router so server `$/progress`
     // notifications (rust-analyzer indexing, etc.) reach the status bar.
     progress_tx: std_mpsc::Sender<ServerUpdate>,
@@ -1064,6 +1090,10 @@ struct DocState {
     server_language: Language,
     project_root: PathBuf,
     version: i32,
+    /// Editor `edit_seq` matching `last_text` when opened or edited via
+    /// sequence-tracked sync (`open_doc_seq` / `change_doc_seq` /
+    /// `change_doc_line_seq`); `None` after an untracked replacement.
+    last_seq: Option<u64>,
     /// Last full text transmitted to servers for this document, used to compute
     /// minimal UTF-16 incremental ranges and replay didOpen on late installs.
     last_text: String,
@@ -1114,6 +1144,7 @@ struct ResultSenders {
     document_colors: std_mpsc::Sender<DocumentColorsUpdate>,
     color_presentations: std_mpsc::Sender<ColorPresentationsResult>,
     diagnostics: std_mpsc::Sender<DiagnosticsUpdate>,
+    workspace_report: std_mpsc::Sender<bool>,
     progress: std_mpsc::Sender<ServerUpdate>,
 }
 
@@ -1152,6 +1183,7 @@ struct Replies {
     document_colors: std_mpsc::Receiver<DocumentColorsUpdate>,
     color_presentations: std_mpsc::Receiver<ColorPresentationsResult>,
     diagnostics: std_mpsc::Receiver<DiagnosticsUpdate>,
+    workspace_report: std_mpsc::Receiver<bool>,
     progress: std_mpsc::Receiver<ServerUpdate>,
 }
 
@@ -1188,6 +1220,7 @@ fn reply_channels() -> (ResultSenders, Replies) {
     let (document_colors, document_colors_rx) = std_mpsc::channel();
     let (color_presentations, color_presentations_rx) = std_mpsc::channel();
     let (diagnostics, diagnostics_rx) = std_mpsc::channel();
+    let (workspace_report, workspace_report_rx) = std_mpsc::channel();
     let (progress, progress_rx) = std_mpsc::channel();
     (
         ResultSenders {
@@ -1222,6 +1255,7 @@ fn reply_channels() -> (ResultSenders, Replies) {
             color_presentations,
             diagnostics,
             progress,
+            workspace_report,
         },
         Replies {
             completion: completion_rx,
@@ -1254,6 +1288,7 @@ fn reply_channels() -> (ResultSenders, Replies) {
             document_colors: document_colors_rx,
             color_presentations: color_presentations_rx,
             diagnostics: diagnostics_rx,
+            workspace_report: workspace_report_rx,
             progress: progress_rx,
         },
     )
@@ -1436,6 +1471,7 @@ struct WorkspacePull {
     client: Arc<TokioMutex<LspClient>>,
     identifier: Option<String>,
     result_ids: Arc<TokioMutex<DiagnosticResultIds>>,
+    workspace_files: Arc<StdMutex<HashSet<PathBuf>>>,
     /// Shared with the [`ManagedClient`], so a timeout recorded here is seen
     /// by every later `workspace_pull_targets` call.
     stalled: Arc<AtomicBool>,

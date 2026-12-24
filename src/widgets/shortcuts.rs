@@ -362,7 +362,17 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
-                keys: "Shift+F8",
+                keys: "F8 / Shift+F8",
+                description: "Go to the next or previous problem across files",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Alt+F8 / Alt+Shift+F8",
+                description: "Go to the next or previous problem in the current file",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+Shift+F8",
                 description: "Screencast Mode: show the keys you press and what they ran, for a recording",
                 handler: "",
             },
@@ -626,6 +636,41 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 keys: "Cmd/Ctrl+Enter",
                 description: "Markdown: run the runnable fence under the caret in a named pane, new or reused (confirms first; also the palette's Markdown: Run Code Block at Cursor)",
                 handler: "is_run_fence_key",
+            },
+            ShortcutEntry {
+                keys: "Enter / Esc in notebook",
+                description: "Notebook cell: edit the source or finish editing",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Shift+Enter in notebook",
+                description: "Notebook cell: finish editing, run and advance",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "A / B / Shift+A / Shift+B in notebook",
+                description: "Notebook: insert code above or below (hold Shift for Markdown)",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "D D in notebook",
+                description: "Notebook: delete the selected cell",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "M / Y in notebook",
+                description: "Notebook: convert the selected cell to Markdown or code",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "C / Shift+C in notebook",
+                description: "Notebook: clear this cell's outputs or all outputs",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Shift+Up / Shift+Down in notebook",
+                description: "Notebook: move the selected cell",
+                handler: "",
             },
             ShortcutEntry {
                 keys: "Cmd/Ctrl+Opt+Shift+F",
@@ -1279,6 +1324,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 keys: "Ctrl+F10",
                 description: "Run to cursor (debugger paused): resume and stop once at the caret line",
                 handler: "is_run_to_cursor_key",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+Shift+F10",
+                description: "Jump to Cursor (Set Next Statement) while paused",
+                handler: "is_jump_to_cursor_key",
             },
             ShortcutEntry {
                 keys: "F10",

@@ -45,10 +45,20 @@ key by key:
 
 ### The settings editor
 
-The **Preferences: Open Settings** hub is also a searchable settings editor:
+Use **Preferences: Open Settings** (Ctrl+, or Cmd+, on macOS) for quick
+toggles and shortcuts to individual settings. Choose **Browse all settings
+and edit layers** or run **Preferences: Open Settings (UI)** for the full
+editor. Internal state such as the saved layout, extension list and MCP
+permissions stays in its own controls.
 
-- Type to filter.
-- Enter flips a toggle or asks for a value.
+- Search by title, description or JSON key. For example, `files.exclude` and
+  `files_exclude` both find **Exclude files**. The selected row shows its
+  key and description. **On** means the feature is enabled, including for
+  keys such as `disable_bracket_colors`.
+- Enter flips a switch, asks for text or a number, or opens a list of
+  choices. Type to filter the choices, then press Enter to confirm or Esc
+  to cancel. Shift+Enter cycles to the next choice.
+- Lists and objects open the target JSON file at the setting when present.
 - Tab switches which layer the change is written to: your user config or the
   workspace.
 - Del resets the selected setting: it removes the key from that layer's
@@ -132,7 +142,7 @@ never change what croft trusts or executes. They are limited to an explicit
 allowlist — appearance and editor/terminal behavior:
 
 `theme`, `format_on_save`, `code_actions_on_save`, `default_formatter`, `language_formatters` (the formatter a project names,
-which croft runs only when it has it), `insert_final_newline`, `trim_trailing_whitespace`, `trim_final_newlines`, `format_on_type`, `auto_save`, `auto_save_on_focus_change`,
+which croft runs only when it has it), `tab_size`, `insert_spaces`, `detect_indentation`, `insert_final_newline`, `trim_trailing_whitespace`, `trim_final_newlines`, `format_on_type`, `auto_save`, `auto_save_on_focus_change`,
 `word_wrap`, `render_whitespace`, `rulers`, `word_based_suggestions`, `disable_inline_blame`, `disable_auto_close_pairs`, `disable_paste_reindent`, `disable_quick_suggestions`,
 `disable_inline_values`, `disable_save_before_debug`, `quick_open_preview`, `disable_bracket_colors`, `disable_indent_guides`, `line_numbers`,
 `disable_inlay_hints`, `copy_on_select`, `disable_log_highlight`, `explorer_views`,
@@ -166,6 +176,9 @@ setting means the same thing on either path.
 | `editor.codeActionsOnSave` | `code_actions_on_save` |
 | `editor.defaultFormatter` | `default_formatter` (an extension id such as `biomejs.biome`; inside a `"[typescript]"` block it sets that language's entry in `language_formatters`) |
 | `editor.formatOnType` | `format_on_type` |
+| `editor.tabSize` | `tab_size` (1–16, unset keeps croft's language default) |
+| `editor.insertSpaces` | `insert_spaces` |
+| `editor.detectIndentation` | `detect_indentation` |
 | `files.insertFinalNewline` | `insert_final_newline` |
 | `files.trimTrailingWhitespace` | `trim_trailing_whitespace` |
 | `files.trimFinalNewlines` | `trim_final_newlines` |
@@ -227,6 +240,35 @@ file, or `source.fixAll.eslint` below to apply safe fixes on explicit save.
 The ESLint version installed in the project determines which configuration
 formats it supports.
 
+## Whole-project checks
+
+Use **Problems: Check Whole Project** in a trusted project. Croft runs the
+matching tools in the primary folder. These commands can run project code,
+including Cargo build scripts and ESLint plugins.
+
+| Files at the project root | Commands |
+| --- | --- |
+| `tsconfig.json` | `tsc --noEmit`, including referenced projects |
+| ESLint configuration or an `eslint` dependency in `package.json` | The project's `node_modules/.bin/eslint --format stylish --no-color .` |
+| `pyproject.toml`, `ruff.toml`, `.ruff.toml`, `ty.toml`, `setup.cfg` or `setup.py` | `ruff check --no-fix --no-fix-only --output-format=concise .` and `ty check --output-format concise .` when available |
+| `Cargo.toml` | `cargo check --workspace --message-format=short` |
+| `go.mod` | `go vet ./...` |
+
+Python checks prefer `.venv` and `venv`, followed by your PATH and
+Croft's managed tools. The status line shows a count or failure for
+each checker when several apply. A failed tool leaves the other results
+visible. Automatic checks on open and save (`problems_project_scope`)
+run TypeScript only. The explicit command runs even when that setting
+is `off`.
+
+**Problems: Toggle Scope (Open Files / Whole Project)** changes which
+results appear in Problems. In Whole Project scope, Croft asks the ty
+language server for diagnostics in unopened files. An explicit
+`lsp.ty.settings.ty.diagnosticMode` overrides that default. Changing
+the effective mode restarts the affected Python servers. Until a workspace
+report or an explicit check completes, an empty panel says that the report
+is still pending.
+
 ## Source actions on save
 
 To run language server actions before formatting a file, set
@@ -274,7 +316,9 @@ Code's language id (`python`, `c`, `cpp`, `rust`, `markdown`,
 }
 ```
 
-- A block may set `format_on_save`, `code_actions_on_save`, `format_on_type`, `word_wrap`, `render_whitespace`,
+- A block may set `tab_size`, `insert_spaces`, `detect_indentation`,
+  `insert_final_newline`, `trim_trailing_whitespace`, `trim_final_newlines`,
+  `format_on_save`, `code_actions_on_save`, `format_on_type`, `word_wrap`, `render_whitespace`,
   `disable_inlay_hints` and `disable_auto_close_pairs`; any other key in it
   is ignored.
 - Blocks merge across layers a setting at a time: a workspace's
@@ -289,6 +333,23 @@ Code's language id (`python`, `c`, `cpp`, `rust`, `markdown`,
 - `"[javascript][typescript]"` sets both.
 - A key inside a block that croft has only globally, or not at all, is
   listed by `import-vscode` with its block, as `[python] editor.rulers`.
+
+## Indentation
+
+Three settings control default indentation when no `.editorconfig` rule or
+status-bar override is active.
+
+| Setting | Default | Effect |
+|---------|---------|--------|
+| `tab_size` | unset (2 for YAML, 4 otherwise) | indentation width in spaces (1–16) |
+| `insert_spaces` | `true` | Tab and Enter insert spaces by default. Set to `false` to insert a literal tab |
+| `detect_indentation` | `true` | when `true`, existing indentation in a file overrides `tab_size` / `insert_spaces`. When `false`, the settings apply even to indented files |
+
+- `.editorconfig` (`indent_style`, `indent_size`, `tab_width`) still wins over
+  both detection and settings, and the status-bar indent picker overrides
+  everything for the current tab.
+- All three may be set per language inside `languages.<id>` (or VS Code's
+  `"[<id>]"` blocks).
 
 ## Clean-up on save
 

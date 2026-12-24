@@ -51,6 +51,7 @@ mod nav;
 mod overlay;
 mod perf_hud;
 mod popups;
+mod project_check;
 mod prompts;
 mod remote_sessions;
 mod review;
@@ -99,6 +100,7 @@ use menus::*;
 use nav::{NavHistory, NavLoc};
 use overlay::OverlayManager;
 use perf_hud::PerfHud;
+use project_check::*;
 use prompts::*;
 use remote_sessions::*;
 use review::*;
@@ -900,6 +902,14 @@ enum MenuAction {
     /// resolve to the same toggle. Mirrors VS Code's glyph-margin menu.
     ToggleBreakpointAt {
         line: usize,
+    },
+    /// The clicked source line and the inspection that offered it. A jump
+    /// skips intervening statements while Run to Cursor executes them.
+    DebugCursorAt {
+        path: PathBuf,
+        line: usize,
+        inspection: u64,
+        jump: bool,
     },
     /// Editor gutter: open the breakpoint-condition editor for 1-based `line`,
     /// creating the breakpoint if absent. VS Code's "Add Conditional
@@ -1886,8 +1896,13 @@ pub struct App {
     /// `disable_paste_reindent` is set.
     paste_reindent: bool,
     /// The global on-save clean-ups (#1657), handed to each editor as it
-    /// saves. A `.editorconfig` property still wins for its file.
+    /// saves. A per-language override or `.editorconfig` property still wins
+    /// for its file.
     save_cleanup: crate::widgets::editor::SaveCleanup,
+    /// Global indentation defaults (`tab_size`, `insert_spaces`,
+    /// `detect_indentation`, #1553), copied onto editors (with each tab's
+    /// language override) by `apply_view_prefs`.
+    indent_prefs: crate::widgets::editor::IndentPrefs,
     /// LSP inlay hints (inline type / parameter annotations), on by default
     /// like VS Code's `editor.inlayHints.enabled`; toggled from the palette
     /// and persisted as `disable_inlay_hints` in config.json.
@@ -1930,12 +1945,15 @@ pub struct App {
     /// How many rows the last sweep produced (#256), counted before its
     /// items join a store shared with every other producer.
     project_check_rows: usize,
+    /// The last explicit non-TypeScript results. A background TypeScript
+    /// refresh replaces its own rows without clearing these.
+    project_check_extra: Vec<crate::build_matchers::BuildDiag>,
     /// Whether the sweep may run unasked (#256): `auto`, `on` or `off`.
     /// Only an explicit user setting enables automatic execution.
     problems_project_scope: String,
-    /// What gcc/clang-shaped build messages count their column in
-    /// (`build_column_unit`), applied when a scan installs its rows.
-    build_column_unit: crate::build_matchers::ColumnUnit,
+    /// Optional compiler column override (`build_column_unit`).
+    /// Without it, infer the compiler from the finished command.
+    build_column_unit: Option<crate::build_matchers::ColumnUnit>,
     /// The PROBLEMS entry Go to Next/Previous Problem last opened, as (its
     /// file, line, column, place in the walked list) plus where that left
     /// the caret (row, column). Repeating the command from that caret steps
@@ -4193,6 +4211,7 @@ impl App {
             project_check_auto_too_large: false,
             project_check_auto_limit: Self::PROJECT_CHECK_AUTO_MAX_FILES,
             project_check_rows: 0,
+            project_check_extra: Vec::new(),
             project_hint_rx,
             project_hint_tx,
             project_check_hinted: false,
@@ -4243,6 +4262,7 @@ impl App {
             auto_close_pairs: !built.disable_auto_close_pairs,
             paste_reindent: !built.disable_paste_reindent,
             save_cleanup: crate::widgets::editor::SaveCleanup::from_prefs(&built),
+            indent_prefs: built.indentation,
             inlay_hints_enabled: !built.disable_inlay_hints,
             // Keep the suite off the user's real ~/.config/croft/history: a
             // per-process temp root in test builds, the real dir otherwise.
@@ -5013,6 +5033,9 @@ impl App {
             let ec_paths = self.polled_editorconfig_paths();
             self.fs_watch.ensure_editorconfig_baseline(&ec_paths);
         }
+        let scope = editor_scope_id(&self.editor);
+        self.editor.indent_prefs = indent_prefs_in(&self.language_prefs, self.indent_prefs, scope);
+        self.editor.save_cleanup = save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
         self.sync_run_debug_if_file_changed();
     }
 
@@ -5256,13 +5279,20 @@ impl App {
     /// through here: one that set only the active tab left the rest, and
     /// every tab of another group, on the old look (#2075).
     pub(super) fn apply_view_prefs(&mut self) {
-        let (langs, ws_global) = (&self.language_prefs, self.whitespace_mode);
+        let (langs, ws_global, indent_global, cleanup_global) = (
+            &self.language_prefs,
+            self.whitespace_mode,
+            self.indent_prefs,
+            self.save_cleanup,
+        );
         for group in self.editor_layout.all_groups_mut(&mut self.editor) {
             for ed in &mut group.editors {
+                let scope = editor_scope_id(ed);
                 ed.show_indent_guides = self.indent_guides_enabled;
                 ed.show_bracket_colors = self.bracket_colors_enabled;
-                let scope = editor_scope_id(ed);
                 ed.whitespace_mode = whitespace_mode_in(langs, ws_global, scope);
+                ed.indent_prefs = indent_prefs_in(langs, indent_global, scope);
+                ed.save_cleanup = save_cleanup_in(langs, cleanup_global, scope);
                 ed.set_wrap_default(
                     langs
                         .get(scope)
@@ -5592,6 +5622,48 @@ fn whitespace_mode_in(
         .map_or(global, crate::widgets::editor::WhitespaceMode::from_pref)
 }
 
+/// Indentation defaults for a file in language `scope` (#1553): its language
+/// block's `tab_size` / `insert_spaces` / `detect_indentation`, else `global`.
+fn indent_prefs_in(
+    langs: &std::collections::BTreeMap<String, crate::prefs::LanguagePrefs>,
+    global: crate::widgets::editor::IndentPrefs,
+    scope: &str,
+) -> crate::widgets::editor::IndentPrefs {
+    let Some(l) = langs.get(scope) else {
+        return global;
+    };
+    crate::widgets::editor::IndentPrefs {
+        tab_size: l
+            .tab_size
+            .filter(|&w| (1..=16).contains(&w))
+            .or(global.tab_size),
+        insert_spaces: l.insert_spaces.unwrap_or(global.insert_spaces),
+        detect_indentation: l.detect_indentation.unwrap_or(global.detect_indentation),
+    }
+}
+
+/// On-save clean-ups for a file in language `scope` (#1553): its language
+/// block's `insert_final_newline` / `trim_trailing_whitespace` /
+/// `trim_final_newlines`, else `global`.
+fn save_cleanup_in(
+    langs: &std::collections::BTreeMap<String, crate::prefs::LanguagePrefs>,
+    global: crate::widgets::editor::SaveCleanup,
+    scope: &str,
+) -> crate::widgets::editor::SaveCleanup {
+    let Some(l) = langs.get(scope) else {
+        return global;
+    };
+    crate::widgets::editor::SaveCleanup {
+        insert_final_newline: l
+            .insert_final_newline
+            .unwrap_or(global.insert_final_newline),
+        trim_trailing_whitespace: l
+            .trim_trailing_whitespace
+            .unwrap_or(global.trim_trailing_whitespace),
+        trim_final_newlines: l.trim_final_newlines.unwrap_or(global.trim_final_newlines),
+    }
+}
+
 /// The VS Code language id of the file at `path`, as its tab would have
 /// it (#1440: which `languages` block applies).
 fn path_scope_id(path: &Path) -> &'static str {
@@ -5784,7 +5856,7 @@ struct CollabStreamInfo {
 }
 
 /// The stdout wrapper that is ratatui's writer. It counts the bytes each
-/// frame ships, to surface the per-frame payload size in the F8 perf HUD
+/// frame ships, to surface the per-frame payload size in the performance HUD
 /// (which reads and resets the count once per frame), and holds them until
 /// the frame flushes, so the whole frame reaches the terminal in one write.
 /// Straight through to stdout, a full repaint went out a kilobyte at a time,
@@ -6116,7 +6188,7 @@ pub fn run(
     // Wrap stdout so we can count exactly how many bytes ratatui's diff
     // ships per frame — over SSH that byte count, alongside the per-frame
     // render time, is the signal that tells a fat repaint from a slow
-    // remote CPU. Toggled on screen with F8.
+    // remote CPU. Toggled by Developer: Toggle Performance HUD.
     let perf_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     app.perf.attach_counter(perf_bytes.clone());
     let backend = crate::ansi_backend::CroftAnsiBackend::new(CountingWriter::new(out, perf_bytes));
@@ -6508,7 +6580,7 @@ fn main_loop(
     // Advances every UPDATE_SPINNER_FRAME_MS while a background update runs;
     // forces a status-bar redraw so the spinner animates. Constant otherwise.
     let mut last_spinner_phase = app.update_spinner_phase();
-    // Frame-rate accounting for the F8 HUD: count draws over a rolling 1s
+    // Frame-rate accounting for the performance HUD: count draws over a rolling 1s
     // window so a high idle FPS (always-dirty redraw loop saturating the
     // SSH link) is visible at a glance.
     let mut fps_window_start = std::time::Instant::now();
@@ -6849,7 +6921,7 @@ fn main_loop(
                 backend.end_frame_and_flush()?;
             }
             // Record complete render+overlay+flush time and true wire bytes
-            // (including inline images and sync framing) so the F8 HUD shows
+            // (including inline images and sync framing) so the performance HUD shows
             // accurate remote latency and bandwidth.
             app.perf.record_draw(draw_start.elapsed().as_micros());
             needs_redraw = false;

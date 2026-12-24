@@ -976,7 +976,10 @@ impl App {
             self.handle_shortcuts_modal_key(key);
             return Ok(());
         }
-        if self.settings_editor.is_some() && self.input_prompt.is_none() {
+        if self.settings_editor.is_some()
+            && self.input_prompt.is_none()
+            && self.list_picker.is_none()
+        {
             self.handle_settings_editor_key(key);
             return Ok(());
         }
@@ -1332,13 +1335,24 @@ impl App {
             self.open_shortcuts_modal();
             return Ok(());
         }
-        if key.code == KeyCode::F(8) && key.modifiers == KeyModifiers::SHIFT {
-            self.toggle_screencast_mode();
-            return Ok(());
-        }
-        if matches!(key.code, KeyCode::F(8)) {
-            self.perf.toggle();
-            return Ok(());
+        if key.code == KeyCode::F(8) {
+            use crate::widgets::command_palette::Command;
+            let command = match key.modifiers {
+                KeyModifiers::NONE => Some(Command::GoToNextProblem),
+                KeyModifiers::SHIFT => Some(Command::GoToPrevProblem),
+                KeyModifiers::ALT => Some(Command::GoToNextProblemInFile),
+                mods if mods == KeyModifiers::ALT | KeyModifiers::SHIFT => {
+                    Some(Command::GoToPrevProblemInFile)
+                }
+                mods if mods == KeyModifiers::CONTROL | KeyModifiers::SHIFT => {
+                    Some(Command::ToggleScreencastMode)
+                }
+                _ => None,
+            };
+            if let Some(cmd) = command {
+                self.run_command(cmd);
+                return Ok(());
+            }
         }
         // Debugger chords (VS Code defaults). F5 start/continue, Shift+F5 stop,
         // Shift+Cmd+F5 restart, Ctrl+F5 attach to a Python process, F9 toggle
@@ -1411,6 +1425,10 @@ impl App {
                 // one was on offer, and was swallowed while it ran.
                 self.debug_toggle_breakpoint();
             }
+            return Ok(());
+        }
+        if is_jump_to_cursor_key(key) && !terminal_owns_fkeys {
+            self.debug_jump_to_cursor();
             return Ok(());
         }
         if is_run_to_cursor_key(key) && !terminal_owns_fkeys {
@@ -3625,6 +3643,11 @@ pub(super) fn is_show_context_menu_key(key: KeyEvent) -> bool {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER),
         _ => false,
     }
+}
+
+/// Move execution directly to the caret, Visual Studio's Set Next Statement (#1403).
+pub(super) fn is_jump_to_cursor_key(key: KeyEvent) -> bool {
+    key.code == KeyCode::F(10) && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
 }
 
 /// Debug: Run to Cursor, `Ctrl+F10` (#611), Visual Studio's binding. Checked

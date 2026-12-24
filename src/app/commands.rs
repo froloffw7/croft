@@ -523,6 +523,16 @@ impl App {
         } else {
             crate::widgets::command_palette::Command::UnpinEditor
         }];
+        if self.editor.path.is_none()
+            || !self.editor_is_text()
+            || !self
+                .debug
+                .sessions
+                .focused()
+                .is_some_and(|s| s.can_jump_to_cursor())
+        {
+            hidden.push(crate::widgets::command_palette::Command::DebugJumpToCursor);
+        }
         // rust-analyzer's commands (#1626) only where it serves the file.
         if !self.rust_analyzer_serves_active_file() {
             use crate::widgets::command_palette::Command as C;
@@ -1232,8 +1242,11 @@ impl App {
                 }
             }
             Cmd::GoToNextChange => self.jump_editor_change(true),
-            Cmd::GoToNextProblem => self.go_to_problem(true),
-            Cmd::GoToPrevProblem => self.go_to_problem(false),
+            Cmd::GoToNextProblem => self.go_to_problem(true, false),
+            Cmd::GoToPrevProblem => self.go_to_problem(false, false),
+            Cmd::GoToNextProblemInFile => self.go_to_problem(true, true),
+            Cmd::GoToPrevProblemInFile => self.go_to_problem(false, true),
+            Cmd::TogglePerfHud => self.perf.toggle(),
             Cmd::GoToPrevChange => self.jump_editor_change(false),
             Cmd::MergePrevConflict => {
                 if self.editor.merge.is_some() {
@@ -1505,6 +1518,27 @@ impl App {
                 let target = self.palette_create_target_dir();
                 self.open_create_prompt(CreateKind::Folder, target);
             }
+            Cmd::Undo | Cmd::Redo if self.is_notebook_view() => {
+                self.notebook_history(matches!(cmd, Cmd::Redo));
+            }
+            Cmd::SelectAll
+                if self
+                    .editor
+                    .markdown_preview
+                    .as_ref()
+                    .is_some_and(|m| m.notebook_editing.is_some()) =>
+            {
+                self.focus_pane(Pane::Editor);
+                if let Some(ed) = self
+                    .editor
+                    .markdown_preview
+                    .as_mut()
+                    .and_then(|m| m.notebook_editing.as_mut())
+                {
+                    ed.select_all();
+                    self.editor.refresh_notebook_edit();
+                }
+            }
             Cmd::Undo => {
                 self.status = if self.editor.undo() {
                     String::from("Undo")
@@ -1696,13 +1730,14 @@ impl App {
                 None => self.status = String::from("No file in the active tab"),
             },
             Cmd::NotebookRunAll => {
-                let text = self.editor.lines.join("\n");
                 if self
                     .editor
                     .markdown_preview
                     .as_ref()
                     .is_some_and(|m| m.notebook)
                 {
+                    self.editor.commit_notebook_edit();
+                    let text = self.editor.lines.join("\n");
                     self.run_notebook_cells(crate::notebook_kernel::code_cells(&text));
                 } else {
                     self.status = String::from("Run All works on a notebook's rendered view");
@@ -1715,6 +1750,30 @@ impl App {
                 self.notebook_kernel_request(crate::notebook_kernel::Request::Restart)
             }
             Cmd::NotebookSelectKernel => self.select_notebook_kernel(),
+            Cmd::NotebookEditCell => self.notebook_start_edit(None),
+            Cmd::NotebookInsertCodeAbove => {
+                self.notebook_insert_cell(true, crate::notebook_edit::CellKind::Code)
+            }
+            Cmd::NotebookInsertCodeBelow => {
+                self.notebook_insert_cell(false, crate::notebook_edit::CellKind::Code)
+            }
+            Cmd::NotebookInsertMarkdownAbove => {
+                self.notebook_insert_cell(true, crate::notebook_edit::CellKind::Markdown)
+            }
+            Cmd::NotebookInsertMarkdownBelow => {
+                self.notebook_insert_cell(false, crate::notebook_edit::CellKind::Markdown)
+            }
+            Cmd::NotebookDeleteCell => self.notebook_delete_cell(),
+            Cmd::NotebookMoveCellUp => self.notebook_move_cell(-1),
+            Cmd::NotebookMoveCellDown => self.notebook_move_cell(1),
+            Cmd::NotebookChangeCellToCode => {
+                self.notebook_change_cell_type(crate::notebook_edit::CellKind::Code)
+            }
+            Cmd::NotebookChangeCellToMarkdown => {
+                self.notebook_change_cell_type(crate::notebook_edit::CellKind::Markdown)
+            }
+            Cmd::NotebookClearCellOutputs => self.notebook_clear_cell_outputs(),
+            Cmd::NotebookClearAllOutputs => self.notebook_clear_all_outputs(),
             Cmd::RestartLanguageServers => self.restart_language_servers(),
             Cmd::RestartLanguageServersForFile => self.restart_language_servers_for_file(),
             Cmd::TestingRunWithCoverage => self.run_all_tests_with_coverage(),
@@ -2157,6 +2216,7 @@ impl App {
             }
             Cmd::ProblemsToggleScope => {
                 self.problems.scope = self.problems.scope.next();
+                self.configure_language_servers();
                 // Rebuild rather than filter in the panel: the badge counts
                 // the same list, so both follow the scope from one place.
                 self.rebuild_problems();
@@ -2256,6 +2316,7 @@ impl App {
             Cmd::DebugAddFunctionBreakpoint => self.debug_add_function_breakpoint(),
             Cmd::DebugRemoveFunctionBreakpoints => self.debug_clear_function_breakpoints(),
             Cmd::DebugRunToCursor => self.debug_run_to_cursor(),
+            Cmd::DebugJumpToCursor => self.debug_jump_to_cursor(),
             Cmd::DebugBreakOnValueChange => self.debug_break_on_value_change(),
             Cmd::DebugRemoveDataBreakpoints => self.debug_clear_data_breakpoints(),
             Cmd::RunCodeLens => self.run_code_lens_at_cursor(),
