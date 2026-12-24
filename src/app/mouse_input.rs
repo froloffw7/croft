@@ -229,10 +229,10 @@ impl App {
         let over_text = self.terminal_inner_at_pos(col, row).is_some()
             || (self.sidebar_view == SidebarView::Remote
                 && rect_contains(self.remote.last_area, col, row))
-            || (!covered && self.editor_is_text() && self.editor.text_hit(col, row))
+            || (!covered && self.editor_is_text() && self.editor.over_text(col, row))
             || (!covered
                 && self.editor_layout.inactive_groups().any(|g| {
-                    !g.has_non_text_view() && g.markdown_preview.is_none() && g.text_hit(col, row)
+                    !g.has_non_text_view() && g.markdown_preview.is_none() && g.over_text(col, row)
                 }));
         if over_text {
             PointerShape::Text
@@ -1066,9 +1066,18 @@ impl App {
     /// (#956), in every tab of every editor group: a key or click that
     /// switched tabs or groups has left the line in the one it came from.
     pub(super) fn trim_auto_indents(&mut self) {
-        self.editor.trim_auto_indents(true);
+        // Typing into a diff leaves the insertion point in its text
+        // tab, even if that tab is behind the diff or in another group.
+        let editing = self
+            .editor
+            .diff
+            .as_ref()
+            .filter(|d| d.is_editing_right())
+            .and_then(|d| d.right_buffer)
+            .map(|(id, _)| id);
+        self.editor.trim_auto_indents(true, editing);
         for group in self.editor_layout.inactive_groups_mut() {
-            group.trim_auto_indents(false);
+            group.trim_auto_indents(false, editing);
         }
     }
 
@@ -2860,7 +2869,6 @@ impl App {
                 if self.bottom_panel_tab == BottomPanelTab::Problems
                     && rect_contains(self.problems.last_area, m.column, m.row)
                 {
-                    use crate::widgets::problems::ProblemHit;
                     // The list's scrollbar jumps on a press and follows a
                     // drag (#2848).
                     if rect_contains(self.problems.last_scrollbar, m.column, m.row) {
@@ -2874,26 +2882,10 @@ impl App {
                     if self.problems.click(m.column, m.row) {
                         return;
                     }
-                    match self.problems.hit_at(m.row) {
-                        Some(ProblemHit::Header(path)) => self.problems.toggle_collapse(&path),
-                        Some(ProblemHit::Diagnostic {
-                            path,
-                            line,
-                            col,
-                            col_utf16,
-                        }) => {
-                            // An LSP diagnostic's column is UTF-16; a build
-                            // tool's is already a character column.
-                            let opened = if col_utf16 {
-                                self.open_at_utf16(&path, line, col)
-                            } else {
-                                self.open_at(&path, line as usize, col as usize)
-                            };
-                            if let Err(e) = opened {
-                                self.status = format!("Open failed: {e}");
-                            }
-                        }
-                        None => self.focus_pane(Pane::Terminal),
+                    if let Some(hit) = self.problems.select_at(m.row) {
+                        self.open_problem_hit(hit);
+                    } else {
+                        self.focus_pane(Pane::Terminal);
                     }
                     return;
                 }
@@ -3281,6 +3273,11 @@ impl App {
                 if in_tree && self.sidebar_view == SidebarView::RunDebug {
                     self.focus_pane(Pane::Tree);
                     if self.run_debug.debug_active
+                        && self.run_debug.repl_completion_click(m.column, m.row)
+                    {
+                        return;
+                    }
+                    if self.run_debug.debug_active
                         && rect_contains(self.run_debug.last_scrollbar, m.column, m.row)
                     {
                         self.run_debug.scroll_to_bar_y(m.row);
@@ -3574,28 +3571,7 @@ impl App {
                             }));
                         }
                         if let Some(path) = self.tree.activate() {
-                            let result = if is_double {
-                                self.editor.open_pinned(&path)
-                            } else {
-                                self.editor.open_preview(&path)
-                            };
-                            match result {
-                                Ok(()) => {
-                                    self.sync_open_file_poll_mtime();
-                                    self.status = self.editor.status.clone();
-                                    // Opening a FILE hands the keyboard to the
-                                    // editor (VS Code parity), single click or
-                                    // double: otherwise the new tab's own
-                                    // navigation keys are dead and a PDF sits
-                                    // frozen on page 1 while the arrows walk
-                                    // the file list. `activate()` returns None
-                                    // for a folder, so a folder click never
-                                    // reaches here and browsing keeps focus.
-                                    self.focus_pane(Pane::Editor);
-                                    self.poke_cursor();
-                                }
-                                Err(e) => self.status = format!("Error: {e}"),
-                            }
+                            self.open_explorer_file(&path, is_double);
                         }
                         if is_double {
                             self.tree_click.clear();

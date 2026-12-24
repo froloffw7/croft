@@ -185,10 +185,12 @@ impl EditorTabs {
     /// [`Editor::trim_auto_indent`] over every tab (#956): the active one
     /// keeps the line its caret is still on when `focused_group`, and every
     /// other tab has been switched away from, so its line was left.
-    pub fn trim_auto_indents(&mut self, focused_group: bool) {
+    pub fn trim_auto_indents(&mut self, focused_group: bool, editing: Option<u64>) {
         let active = self.active;
         for (i, editor) in self.editors.iter_mut().enumerate() {
-            editor.trim_auto_indent(!(focused_group && i == active));
+            editor.trim_auto_indent(
+                !(focused_group && i == active) && editing != Some(editor.tab_id),
+            );
         }
     }
 
@@ -686,7 +688,8 @@ impl EditorTabs {
     pub fn scroll_tabs(&mut self, delta: isize) {
         let last = self.editors.len().saturating_sub(1);
         self.tab_strip.scroll = self.tab_strip.scroll.saturating_add_signed(delta).min(last);
-        self.tab_strip.revealed = Some((self.active, self.editors.len()));
+        let width = self.tab_strip.widths_scratch.get(self.active).copied();
+        self.tab_strip.revealed = Some((self.active, self.editors.len(), width.unwrap_or(0)));
     }
 
     /// Full filesystem path for a tab, used as the hover tooltip that
@@ -1164,15 +1167,19 @@ impl EditorTabs {
         right_unsaved: Option<String>,
     ) -> Result<()> {
         let left_text = Self::text_to_diff(left_unsaved, left)?;
+        let right_is_unsaved = right_unsaved.is_some();
         let right_text = Self::text_to_diff(right_unsaved, right)?;
         let left_lines: Vec<String> = left_text.lines().map(str::to_string).collect();
         let right_lines: Vec<String> = right_text.lines().map(str::to_string).collect();
-        let mut data = crate::widgets::diff::DiffData::build(
+        let mut data = crate::widgets::diff::DiffData::build_with_byte_check(
             left.to_path_buf(),
             right.to_path_buf(),
             left_lines,
             right_lines,
+            Some(&left_text),
+            Some(&right_text),
         );
+        data.right_is_unsaved = right_is_unsaved;
         data.left_is_real_file = true;
         data.source = crate::widgets::diff::DiffSource::TwoFiles;
         data.stamp_sides();
@@ -1299,6 +1306,9 @@ impl EditorTabs {
             .find_tab_matching(right, |e| e.diff.is_some())
             .or_else(|| self.find_tab_with_path(right))
             && !self.editors[idx].dirty
+            // A clean tab with undo/redo is still the working file's
+            // history. Editing in the diff must keep that history (#1604).
+            && self.editors[idx].undo_history_size().0 == 0
         {
             self.replace_tab(idx, e);
             self.select(idx);
@@ -1664,10 +1674,11 @@ pub(super) struct TabStripState {
     /// there are more of them than fit (wheel over the strip, or the active
     /// tab changing).
     scroll: usize,
-    /// The `(active, tab count)` the strip last scrolled itself to reveal, so
-    /// a wheel scroll away from the active tab is not undone on the next
-    /// frame.
-    revealed: Option<(usize, usize)>,
+    /// The `(active, tab count, active tab width)` the strip last scrolled
+    /// itself to reveal, so a wheel scroll away from the active tab is not
+    /// undone on the next frame. The width is in the key because a preview
+    /// tab reopened on another file keeps its slot but not its label.
+    revealed: Option<(usize, usize, usize)>,
     /// Cells at the strip's right end the app paints over (the Customize
     /// Layout icons); tabs stop short of them. Set before each render.
     reserved_right: u16,
@@ -2035,8 +2046,14 @@ impl Widget for &mut EditorTabs {
             }
             first
         };
-        if self.tab_strip.revealed != Some((active, n)) {
-            self.tab_strip.revealed = Some((active, n));
+        let active_width = self
+            .tab_strip
+            .widths_scratch
+            .get(active)
+            .copied()
+            .unwrap_or(0);
+        if self.tab_strip.revealed != Some((active, n, active_width)) {
+            self.tab_strip.revealed = Some((active, n, active_width));
             if active < self.tab_strip.scroll {
                 self.tab_strip.scroll = active;
             } else {
