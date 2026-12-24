@@ -355,7 +355,7 @@ impl Editor {
     /// Whether the cell `(col, row)` lies over the text itself: inside the
     /// pane, right of the gutter and off the scrollbars. Where the pointer is
     /// an I-beam.
-    pub fn text_hit(&self, col: u16, row: u16) -> bool {
+    pub fn over_text(&self, col: u16, row: u16) -> bool {
         let inner = self.last_inner;
         let text_x = inner.x.saturating_add(self.last_gutter_width + 1);
         col >= text_x
