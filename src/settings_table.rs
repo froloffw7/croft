@@ -282,6 +282,7 @@ review_ai_prefix | Review AI prefix | Set the marker for AI review comments. Lea
 screen_reader | Screen reader mode | Keep a steady caret and describe changes in the status bar.
 screen_reader_command | Speech command | Set the program that reads screen reader messages aloud.
 software_cursor_blink | Blink software cursor | Blink the caret drawn by Croft.
+pointer_shape_names | Pointer shape names | Choose the names Croft sends to the terminal to change the mouse pointer: X11 or CSS.
 codeql_cli_path | CodeQL executable | Choose the path to the CodeQL CLI.
 locale | Language | Choose the display language for menus and messages or follow the system.
 notifications | Notifications | Choose where Croft sends notifications.
@@ -372,7 +373,7 @@ mod tests {
             assert!(seen.insert(key), "duplicate help key: {key}");
             assert!(setting(key).is_some(), "help for unknown setting: {key}");
         }
-        assert_eq!(seen.len(), 73);
+        assert_eq!(seen.len(), 74);
     }
 
     /// An optional setting is `null` by default and a declared optional
