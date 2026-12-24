@@ -496,32 +496,34 @@
 493 | ToggleNavigator | navigator_toggle | Navigator: Activate or Deactivate |  |  |  |
 494 | ChooseNavigatorModel | navigator_choose_model | Navigator: Choose Model |  |  |  |
 495 | ClearNavigatorNotes | navigator_clear_notes | Navigator: Clear Comments |  |  |  |
-496 | NewNavigatorConversation | navigator_new_conversation | Navigator: New Conversation |  |  |  |
-497 | ShowNavigatorThinking | navigator_show_thinking | Navigator: Show Thinking |  |  |  |
-498 | ToggleProactiveNavigator | navigator_toggle_proactive | Navigator: Toggle Proactive Comments |  |  |  |
-499 | NextComment | navigator_next_comment | Navigator: Next Comment |  | F4 | F4 |
-500 | IgnoreComment | navigator_ignore_comment | Navigator: Ignore Comment |  | Shift+F4 | Shift+F4 |
-501 | CompareActiveFileWithSaved | compare_active_file_with_saved | File: Compare Active File with Saved |  | Cmd+K Cmd+D | Ctrl+K Ctrl+D |
-502 | CompareActiveFileWithClipboard | compare_active_file_with_clipboard | File: Compare Active File with Clipboard |  | Cmd+K Cmd+C | Ctrl+K Ctrl+C |
-503 | CancelHttpRequest | http_cancel_request | HTTP: Cancel Request |  | Esc | Esc |
-504 | SourceAction | source_action | Source Action… |  | Shift+Alt+S | Shift+Alt+S |
-505 | OrganizeImports | organize_imports | Organize Imports |  | Shift+Alt+O | Shift+Alt+O |
-506 | EditorCut | cut | Cut |  | Cmd+X | Ctrl+X |
-507 | EditorCopy | copy | Copy |  | Cmd+C | Ctrl+C |
-508 | EditorPaste | paste | Paste |  | Cmd+V | Ctrl+V |
-509 | NotebookEditCell | notebook_edit_cell | Notebook: Edit Cell |  | Enter in notebook | Enter in notebook |
-510 | NotebookInsertCodeAbove | notebook_insert_code_above | Notebook: Insert Code Cell Above |  | A in notebook | A in notebook |
-511 | NotebookInsertCodeBelow | notebook_insert_code_below | Notebook: Insert Code Cell Below |  | B in notebook | B in notebook |
-512 | NotebookInsertMarkdownAbove | notebook_insert_markdown_above | Notebook: Insert Markdown Cell Above |  | Shift+A in notebook | Shift+A in notebook |
-513 | NotebookInsertMarkdownBelow | notebook_insert_markdown_below | Notebook: Insert Markdown Cell Below |  | Shift+B in notebook | Shift+B in notebook |
-514 | NotebookDeleteCell | notebook_delete_cell | Notebook: Delete Cell |  | D D in notebook | D D in notebook |
-515 | NotebookMoveCellUp | notebook_move_cell_up | Notebook: Move Cell Up |  | Shift+↑ in notebook | Shift+↑ in notebook |
-516 | NotebookMoveCellDown | notebook_move_cell_down | Notebook: Move Cell Down |  | Shift+↓ in notebook | Shift+↓ in notebook |
-517 | NotebookChangeCellToCode | notebook_change_cell_to_code | Notebook: Change Cell to Code |  | Y in notebook | Y in notebook |
-518 | NotebookChangeCellToMarkdown | notebook_change_cell_to_markdown | Notebook: Change Cell to Markdown |  | M in notebook | M in notebook |
-519 | NotebookClearCellOutputs | notebook_clear_cell_outputs | Notebook: Clear Cell Outputs |  | C in notebook | C in notebook |
-520 | NotebookClearAllOutputs | notebook_clear_all_outputs | Notebook: Clear All Outputs |  | Shift+C in notebook | Shift+C in notebook |
-521 | DebugJumpToCursor | debug_jump_to_cursor | Debug: Jump to Cursor | set next statement | Ctrl+Shift+F10 | Ctrl+Shift+F10 |
+496 | SaveNavigatorContext | navigator_save_context | Navigator: Save Context to CONTEXT.md |  |  |  |
+497 | NewNavigatorConversation | navigator_new_conversation | Navigator: New Conversation |  |  |  |
+498 | ShowNavigatorThinking | navigator_show_thinking | Navigator: Show Thinking |  |  |  |
+499 | ToggleProactiveNavigator | navigator_toggle_proactive | Navigator: Toggle Proactive Comments |  |  |  |
+500 | NextComment | navigator_next_comment | Navigator: Next Comment |  | F4 | F4 |
+501 | PreviousComment | navigator_previous_comment | Navigator: Previous Comment |  | Shift+F4 | Shift+F4 |
+502 | IgnoreComment | navigator_ignore_comment | Navigator: Hide Comment |  | Cmd+F4 | Ctrl+F4 |
+503 | CompareActiveFileWithSaved | compare_active_file_with_saved | File: Compare Active File with Saved |  | Cmd+K Cmd+D | Ctrl+K Ctrl+D |
+504 | CompareActiveFileWithClipboard | compare_active_file_with_clipboard | File: Compare Active File with Clipboard |  | Cmd+K Cmd+C | Ctrl+K Ctrl+C |
+505 | CancelHttpRequest | http_cancel_request | HTTP: Cancel Request |  | Esc | Esc |
+506 | SourceAction | source_action | Source Action… |  | Shift+Alt+S | Shift+Alt+S |
+507 | OrganizeImports | organize_imports | Organize Imports |  | Shift+Alt+O | Shift+Alt+O |
+508 | EditorCut | cut | Cut |  | Cmd+X | Ctrl+X |
+509 | EditorCopy | copy | Copy |  | Cmd+C | Ctrl+C |
+510 | EditorPaste | paste | Paste |  | Cmd+V | Ctrl+V |
+511 | NotebookEditCell | notebook_edit_cell | Notebook: Edit Cell |  | Enter in notebook | Enter in notebook |
+512 | NotebookInsertCodeAbove | notebook_insert_code_above | Notebook: Insert Code Cell Above |  | A in notebook | A in notebook |
+513 | NotebookInsertCodeBelow | notebook_insert_code_below | Notebook: Insert Code Cell Below |  | B in notebook | B in notebook |
+514 | NotebookInsertMarkdownAbove | notebook_insert_markdown_above | Notebook: Insert Markdown Cell Above |  | Shift+A in notebook | Shift+A in notebook |
+515 | NotebookInsertMarkdownBelow | notebook_insert_markdown_below | Notebook: Insert Markdown Cell Below |  | Shift+B in notebook | Shift+B in notebook |
+516 | NotebookDeleteCell | notebook_delete_cell | Notebook: Delete Cell |  | D D in notebook | D D in notebook |
+517 | NotebookMoveCellUp | notebook_move_cell_up | Notebook: Move Cell Up |  | Shift+↑ in notebook | Shift+↑ in notebook |
+518 | NotebookMoveCellDown | notebook_move_cell_down | Notebook: Move Cell Down |  | Shift+↓ in notebook | Shift+↓ in notebook |
+519 | NotebookChangeCellToCode | notebook_change_cell_to_code | Notebook: Change Cell to Code |  | Y in notebook | Y in notebook |
+520 | NotebookChangeCellToMarkdown | notebook_change_cell_to_markdown | Notebook: Change Cell to Markdown |  | M in notebook | M in notebook |
+521 | NotebookClearCellOutputs | notebook_clear_cell_outputs | Notebook: Clear Cell Outputs |  | C in notebook | C in notebook |
+522 | NotebookClearAllOutputs | notebook_clear_all_outputs | Notebook: Clear All Outputs |  | Shift+C in notebook | Shift+C in notebook |
+523 | DebugJumpToCursor | debug_jump_to_cursor | Debug: Jump to Cursor | set next statement | Ctrl+Shift+F10 | Ctrl+Shift+F10 |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

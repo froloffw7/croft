@@ -312,6 +312,13 @@ screen_reader | Screen reader mode | Keep a steady caret and describe changes in
 screen_reader_command | Speech command | Set the program that reads screen reader messages aloud.
 software_cursor_blink | Blink software cursor | Blink the caret drawn by Croft.
 pointer_shape_names | Pointer shape names | Choose the names Croft sends to the terminal to change the mouse pointer: X11 or CSS.
+hover_heading | Heading hover | Choose how a hovered heading, such as a panel tab, shows the pointer.
+hover_heading_color | Heading hover color | Set the color of a hovered heading in color mode.
+hover_icon | Icon hover | Choose how a hovered icon shows the pointer.
+hover_icon_color | Icon hover color | Set the color of a hovered icon in color mode.
+hover_heading_pill_color | Heading pill color | Set the pill fill for hovered headings.
+hover_icon_pill_color | Icon pill color | Set the pill fill for hovered icons.
+popup_border | Popup border | Choose the border style of hover and tooltip popups.
 codeql_cli_path | CodeQL executable | Choose the path to the CodeQL CLI.
 locale | Language | Choose the display language for menus and messages or follow the system.
 notifications | Notifications | Choose where Croft sends notifications.
@@ -402,7 +409,7 @@ mod tests {
             assert!(seen.insert(key), "duplicate help key: {key}");
             assert!(setting(key).is_some(), "help for unknown setting: {key}");
         }
-        assert_eq!(seen.len(), 73);
+        assert_eq!(seen.len(), 81);
     }
 
     /// An optional setting is `null` by default and a declared optional
