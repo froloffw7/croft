@@ -144,9 +144,12 @@ pub static SETTINGS: &[Setting] = &[
     user("build_column_unit").values(Values::OneOf(&["auto", "display", "byte", "char", "utf16"])),
     user("column_select_mode").values(Values::OneOf(&["vscode", "shift_alt"])),
     user("diff_ignore_whitespace").values(Values::OneOf(&["off", "leading", "all"])),
+    user("push_follow_tags"),
     user("disabled_extensions").applies(Applies::NextStart),
     user("tour_done").applies(Applies::NextStart),
+    user("disable_editor_restore").applies(Applies::NextStart),
     user("mcp_consented"),
+    user("mcp_consented_manifests"),
     user("mcp_tool_fingerprints"),
     user("layout").applies(Applies::NextStart),
     workspace("format_on_save"),
@@ -269,6 +272,7 @@ disable_paste_reindent | Reindent pasted text | Align pasted lines with the inde
 disable_quick_suggestions | Quick suggestions | Show completion suggestions while typing.
 disable_inline_values | Inline debug values | Show variable values in the editor while paused in the debugger.
 disable_save_before_debug | Save before debugging | Save edited files before starting a debug session.
+push_follow_tags | Follow tags on push | Push missing annotated tags that point to the commits you push.
 quick_open_preview | Quick Open preview | Preview a file before confirming your choice in Go to File.
 vim_mode | Vim mode | Use modal editing and Vim key bindings.
 multi_cursor_persist | Keep multiple cursors | Keep all carets when moving through a file.
@@ -285,6 +289,7 @@ disable_proactive_navigator | Proactive navigator | Let the navigator comment on
 copy_on_select | Copy on selection | Copy mouse selections in the terminal to the clipboard.
 files_exclude | Exclude files | Hide matching paths from Explorer, Go to File and Search.
 search_exclude | Search exclusions | Exclude additional paths from Search, Replace All and Go to File.
+disable_editor_restore | Restore editors | Reopen saved editors and expanded Explorer folders at startup.
 disable_compact_folders | Compact folders | Show a chain of single-child folders on one Explorer row.
 files_associations | File associations | Choose a language for each filename pattern.
 languages | Language overrides | Override editor settings for individual languages.
@@ -411,7 +416,7 @@ mod tests {
             assert!(seen.insert(key), "duplicate help key: {key}");
             assert!(setting(key).is_some(), "help for unknown setting: {key}");
         }
-        assert_eq!(seen.len(), 82);
+        assert_eq!(seen.len(), 84);
     }
 
     /// An optional setting is `null` by default and a declared optional

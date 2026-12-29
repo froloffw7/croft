@@ -32,11 +32,11 @@ pub(super) type PendingTestDebug = (
     PathBuf,
 );
 
-/// A CodeLLDB `cargo` launch building its program on a background thread
+/// A CodeLLDB or .NET launch building its program on a background thread
 /// (#1392): the receiver for the executable (or the build error), the
 /// config to launch with it, the slot it launches into, and the workspace
 /// root it builds for (so a re-root mid-build discards the binary).
-pub(super) type PendingCargoLaunch = (
+pub(super) type PendingProgramLaunch = (
     std::sync::mpsc::Receiver<Result<PathBuf, String>>,
     Box<crate::dap::configs::ResolvedConfig>,
     LaunchSlot,
@@ -545,10 +545,21 @@ impl App {
             self.status = format!("The install target changed. Install again to run: {command}");
             return;
         }
-        match crate::widgets::terminal::PtyTerminal::new(&self.active_test_root) {
+        self.install_in_terminal(
+            self.active_test_root.clone(),
+            "coverage install",
+            tool,
+            &command,
+        );
+    }
+
+    /// Run the installation the user just picked with its command and full
+    /// output visible, and surface completion or failure in the status bar.
+    fn install_in_terminal(&mut self, cwd: PathBuf, title: &str, tool: &str, command: &str) {
+        match crate::widgets::terminal::PtyTerminal::new(&cwd) {
             Ok(mut term) => {
                 let uid = term.uid();
-                term.set_manual_name(Some(String::from("coverage install")));
+                term.set_manual_name(Some(title.to_string()));
                 term.write_input(format!("{command}\r").as_bytes());
                 self.insert_terminal(term);
                 self.show_terminal = true;
@@ -1187,21 +1198,23 @@ impl App {
     /// `refs`, and its file's `inputs` to `defs` (#1424).
     pub(super) fn task_inputs(
         &self,
+        root: &Path,
         label: &str,
         refs: &mut Vec<String>,
         defs: &mut Vec<crate::dap::configs::LaunchInput>,
     ) {
-        let tasks = crate::tasks::discover_tasks(&self.active_workspace_root());
-        let Some(task) = tasks.into_iter().find(|t| t.label == label) else {
+        let tasks = crate::tasks::discover_tasks(root);
+        let Some(task) = tasks.iter().find(|t| t.label == label) else {
             return;
         };
-        for r in task.input_refs() {
-            if !refs.contains(&r) {
-                refs.push(r);
+        if let Ok(plan) = crate::tasks::resolve_execution_plan(task.clone(), &tasks) {
+            let (more, inputs) = crate::tasks::plan_input_refs(&plan);
+            for id in more {
+                if !refs.contains(&id) {
+                    refs.push(id);
+                }
             }
-        }
-        if let Some(v) = task.vscode {
-            defs.extend(v.inputs);
+            defs.extend(inputs);
         }
     }
 
@@ -1333,33 +1346,35 @@ impl App {
         );
     }
 
-    /// The line `run_project_task` types for `task`: tasks.json variables
-    /// expanded against the active workspace and file. The preLaunchTask
-    /// gate matches the pane's finished command against this same line.
-    pub(super) fn task_command_line(&self, task: &crate::tasks::Task) -> Result<String, String> {
-        self.task_command_line_in(task, self.active_workspace_root())
-    }
-
-    /// [`Self::task_command_line`] against the workspace folder `root`: a
-    /// compound member's preLaunchTask from another folder (#1425) expands
-    /// `${workspaceFolder}` to that folder, not the active one.
-    pub(super) fn task_command_line_in(
+    /// Build a [`crate::dap::configs::SubstCtx`] for workspace folder `root`
+    /// and answered `inputs`, carrying the active editor's path, 1-based line
+    /// number, and selected text (#967).
+    pub(in crate::app) fn subst_ctx(
         &self,
-        task: &crate::tasks::Task,
         root: PathBuf,
-    ) -> Result<String, String> {
-        task.command_line(&crate::dap::configs::SubstCtx {
+        inputs: std::collections::BTreeMap<String, String>,
+    ) -> crate::dap::configs::SubstCtx {
+        let has_file = self.editor.path.is_some();
+        crate::dap::configs::SubstCtx {
             workspace_folder: root,
             file: self.editor.path.clone(),
-            inputs: Default::default(),
+            inputs,
             folders: self.workspace_folders(),
-        })
+            line_number: has_file.then_some(self.editor.cursor_row + 1),
+            selected_text: has_file.then(|| self.editor.selection_text()),
+        }
     }
 
-    /// Run `task` in its own named terminal pane. Rerunning a task whose
-    /// pane sits idle at a prompt writes the command into that pane
-    /// instead of stacking a new one; a busy pane gets a fresh sibling.
-    /// Run a task in its named pane. Returns the pane's uid so a caller can
+    /// The command for a task run from the active editor.
+    #[cfg(test)]
+    pub(super) fn task_command_line(&self, task: &crate::tasks::Task) -> Result<String, String> {
+        task.command_line(&self.subst_ctx(self.active_workspace_root(), Default::default()))
+    }
+
+    /// Run `task` in its own named terminal pane (or run its `dependsOn` chain
+    /// first, #967). Rerunning a task whose pane sits idle at a prompt writes
+    /// the command into that pane instead of stacking a new one; a busy pane
+    /// gets a fresh sibling. Returns the started pane's uid so a caller can
     /// correlate the task's FinishedCommand (the preLaunchTask gate, #250);
     /// `None` when no pane could be started (already reported in `status`).
     pub fn run_project_task(&mut self, task: crate::tasks::Task) -> Option<u64> {
@@ -1369,83 +1384,52 @@ impl App {
 
     /// [`Self::run_project_task`] in the workspace folder `folder`, whichever
     /// is active by the time its inputs are answered.
-    fn run_project_task_from(&mut self, task: crate::tasks::Task, folder: PathBuf) -> Option<u64> {
-        // Its `${input:…}` values first (#1424); the task runs once they
-        // are answered.
-        let refs = task.input_refs();
-        if !refs.is_empty() {
-            let (defs, answers) = task
-                .vscode
-                .as_ref()
-                .map(|v| (v.inputs.clone(), v.answers.clone()))
-                .unwrap_or_default();
-            let label = task.label.clone();
-            match self.ask_inputs(
-                &refs,
-                &defs,
-                &answers,
-                InputThen::Task(Box::new(task.clone()), folder.clone()),
-            ) {
-                Ok(true) => {}
-                Ok(false) => return None,
-                Err(e) => {
-                    self.status = format!("Task \u{201c}{label}\u{201d} not run: {e}");
-                    return None;
-                }
-            }
-        }
-        self.run_project_task_in(task, folder)
-    }
-
-    /// [`Self::run_project_task`] in the workspace folder `folder`: the pane
-    /// starts there and the task's variables expand against it, so a
-    /// compound member's preLaunchTask from another folder (#1425) builds
-    /// that folder's project.
-    pub(super) fn run_project_task_in(
+    pub(super) fn run_project_task_from(
         &mut self,
         task: crate::tasks::Task,
         folder: PathBuf,
     ) -> Option<u64> {
+        self.start_task_chain_in(task, folder, None)
+    }
+
+    /// Start a prepared command. Only the requested task owns the final
+    /// status. Dependencies report their outcomes to the chain instead.
+    pub(super) fn run_single_task_in(
+        &mut self,
+        task: &crate::tasks::Task,
+        folder: &Path,
+        line: &str,
+        task_cwd: Option<&Path>,
+        dependency_of: Option<&str>,
+    ) -> Option<u64> {
         let pane_name = format!("Task: {}", task.label);
-        let subst_ctx = crate::dap::configs::SubstCtx {
-            workspace_folder: folder.clone(),
-            file: self.editor.path.clone(),
-            inputs: Default::default(),
-            folders: self.workspace_folders(),
-        };
         // The task's problemMatcher (#252), translated up front so both the
         // reuse and fresh-pane paths assign the same thing (or clear a
         // previous task's leftover). `${cwd}` expands to the task's resolved
         // working directory rather than always reusing the workspace root
         // (#1065).
-        let task_cwd = task.resolved_cwd(&subst_ctx);
         let matcher = task
             .problem_matcher
             .as_ref()
-            .and_then(|v| {
-                crate::problem_matchers::from_tasks_json_with_cwd(v, &folder, task_cwd.as_deref())
-            })
+            .and_then(|v| crate::problem_matchers::from_tasks_json_with_cwd(v, folder, task_cwd))
             .map(std::sync::Arc::new);
         // The line cleared first: the idle shell's line editor may hold a
         // half-typed command that would otherwise concatenate and run
         // (same rule `format_cd_command` pins for the cd seed).
-        let line = match task.command_line(&subst_ctx) {
-            Ok(line) => line,
-            Err(e) => {
-                self.status = format!("Task \u{201c}{}\u{201d} not run: {e}", task.label);
-                return None;
-            }
-        };
         let command = format!("{}{line}\r", crate::widgets::terminal::CLEAR_TYPED_LINE);
-        self.last_task = Some(task.clone());
-        self.last_task_root = folder.clone();
+        let running_status = match dependency_of {
+            Some(parent) => format!("Running {} (dependency of {parent})", task.label),
+            None => format!("Running {}", task.label),
+        };
         // Reuse only a pane whose shell is standing exactly where this
         // task will run: after a re-root the old pane's label still
         // matches, and running the new project's build there builds the
         // old one. Shares `pane_is_idle_at` with the runnable-fence path
         // (#430) — this guard existed twice and only one copy was fixed,
         // which is precisely how the two defects survived a green suite.
-        let canonical = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+        let canonical = folder
+            .canonicalize()
+            .unwrap_or_else(|_| folder.to_path_buf());
         if let Some(idx) = self
             .terminals
             .iter()
@@ -1464,11 +1448,13 @@ impl App {
             self.terminals[idx].write_input(command.as_bytes());
             self.show_terminal = true;
             self.focus_pane(Pane::Terminal);
-            self.status = format!("Running {}", task.label);
-            self.await_pane_outcome(uid, task.label);
+            self.status = running_status;
+            if dependency_of.is_none() {
+                self.await_pane_outcome(uid, task.label.clone());
+            }
             return Some(uid);
         }
-        match crate::widgets::terminal::PtyTerminal::new(&folder) {
+        match crate::widgets::terminal::PtyTerminal::new(folder) {
             Ok(mut term) => {
                 term.set_manual_name(Some(pane_name));
                 let uid = term.uid();
@@ -1478,8 +1464,10 @@ impl App {
                 if let Some(t) = self.terminals.iter_mut().find(|t| t.uid() == uid) {
                     t.write_input(command.as_bytes());
                 }
-                self.status = format!("Running {}", task.label);
-                self.await_pane_outcome(uid, task.label);
+                self.status = running_status;
+                if dependency_of.is_none() {
+                    self.await_pane_outcome(uid, task.label.clone());
+                }
                 Some(uid)
             }
             Err(e) => {
@@ -1575,11 +1563,16 @@ impl App {
     pub(super) fn notebook_kernel_chip(&self) -> Option<String> {
         let run = self.notebook_kernels.get(self.editor.path.as_ref()?)?;
         let name = run.kernel.as_deref()?;
-        Some(if run.running_indices().is_empty() {
-            format!(" kernel: {name} ")
+        let busy = if run.running_indices().is_empty() {
+            ""
         } else {
-            format!(" kernel: {name} \u{b7} busy ")
-        })
+            " · busy"
+        };
+        if let Some(python) = &run.interpreter {
+            let path = python.strip_prefix(self.workspace_root()).unwrap_or(python);
+            return Some(format!(" kernel: {}{busy} ", path.display()));
+        }
+        Some(format!(" kernel: {name}{busy} "))
     }
 
     // ---- Python interpreter discovery & selection (#1373) ----
@@ -1621,6 +1614,13 @@ impl App {
         self.cache_python_status_for(root);
     }
 
+    /// [`Self::restore_python_interpreter_for`] a folder whose Python a
+    /// worker has looked up already.
+    pub(super) fn install_folder_python(&mut self, python: &crate::python_env::FolderPython) {
+        python.install();
+        self.set_python_status(&python.root, &python.label);
+    }
+
     /// Do what [`Self::restore_python_interpreter_for`] put off.
     fn restore_deferred_python_interpreters(&mut self) -> bool {
         if self.python_roots_deferred.is_empty() || crate::startup_gate::first_frame_pending() {
@@ -1638,28 +1638,26 @@ impl App {
         true
     }
 
-    /// Apply the user-level `python_interpreter` setting (#1373), restarting
-    /// running Python language servers if it changed.
-    pub(super) fn apply_python_interpreter_setting(&mut self, p: &crate::prefs::Prefs) {
+    /// Take over the user-level `python_interpreter` setting without looking
+    /// at a folder, restarting running Python language servers. Returns
+    /// whether it changed.
+    pub(super) fn adopt_python_interpreter_setting(&mut self, p: &crate::prefs::Prefs) -> bool {
         if p.python_interpreter == self.python_interpreter_setting {
-            return;
+            return false;
         }
         self.python_interpreter_setting = p.python_interpreter.clone();
-        let resolved = p.python_interpreter.as_deref().and_then(|raw| {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
-                && let Some(home) = std::env::var_os("HOME")
-            {
-                PathBuf::from(home).join(rest)
-            } else {
-                PathBuf::from(trimmed)
-            };
-            Some(expanded)
-        });
-        crate::python_env::set_user_default(resolved);
+        crate::python_env::set_user_default(crate::python_env::user_default_of(
+            p.python_interpreter.as_deref(),
+        ));
+        self.restart_python_language_servers();
+        true
+    }
+
+    /// Apply the user-level `python_interpreter` setting (#1373).
+    pub(super) fn apply_python_interpreter_setting(&mut self, p: &crate::prefs::Prefs) {
+        if !self.adopt_python_interpreter_setting(p) {
+            return;
+        }
         let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
         for root in &roots {
             self.restore_python_interpreter_for(root);
@@ -1669,7 +1667,6 @@ impl App {
                 self.kick_python_interpreter_discovery_for(root);
             }
         }
-        self.restart_python_language_servers();
     }
 
     /// Discover Poetry / Pipenv / Hatch / pyenv / conda / venv interpreters
@@ -1814,7 +1811,7 @@ impl App {
         let Some(lsp) = self.lsp.manager.as_ref() else {
             return;
         };
-        let Some(python) = crate::lsp::languages::resolve("python") else {
+        let Some(python) = crate::ext_manifest::languages::resolve("python") else {
             return;
         };
         lsp.restart_servers_for_language(python);
@@ -1920,6 +1917,8 @@ impl App {
                 list.insert(0, desc);
                 self.cache_python_status_for(&root);
                 self.restart_python_language_servers();
+                // One being prepared may have read the earlier choice.
+                self.refresh_pending_workspace();
                 self.status = format!("Python interpreter: {label}");
             }
             None => {
@@ -1939,6 +1938,7 @@ impl App {
                 if !cfg!(test) {
                     self.kick_python_interpreter_discovery_for(&root);
                 }
+                self.refresh_pending_workspace();
                 self.status = String::from("Python interpreter: auto-detect");
             }
         }
@@ -2003,6 +2003,10 @@ impl App {
                     })
             })
             .unwrap_or_else(|| String::from("python3"));
+        self.set_python_status(root, &label);
+    }
+
+    fn set_python_status(&mut self, root: &Path, label: &str) {
         let formatted = format!(" {label} ");
         if root == self.workspace_root() {
             self.python_interpreter_status = formatted.clone();
@@ -2734,6 +2738,7 @@ impl App {
     pub(super) fn poll_notebook_kernels(&mut self) -> bool {
         let mut changed = self.poll_kernel_listing();
         let mut choice = None;
+        let mut setup = None;
         let mut failed = None;
         for (path, run) in self.notebook_kernels.iter_mut() {
             if self.editor.path.as_ref() != Some(path) || !run.collect() {
@@ -2753,6 +2758,9 @@ impl App {
             if let Some(note) = notes.last() {
                 self.status = note.clone();
             }
+            if let Some(python) = run.needs_ipykernel.take() {
+                setup = Some((path.clone(), python));
+            }
             if let Some(c) = run.choice.take() {
                 choice = Some((path.clone(), c));
             }
@@ -2768,6 +2776,11 @@ impl App {
         }
         if let Some((path, c)) = choice {
             self.open_kernel_picker(path, c.specs, Some(c.requested));
+        }
+        if let Some((path, python)) = setup
+            && !self.popup_open()
+        {
+            self.offer_notebook_setup(path, python);
         }
         self.poll_notebook_input() || changed
     }
@@ -2831,6 +2844,54 @@ impl App {
         true
     }
 
+    /// A setup failure leaves outputs in place. Enter can open the interpreter
+    /// picker, but installation requires choosing the separate install row.
+    fn offer_notebook_setup(&mut self, path: PathBuf, python: PathBuf) {
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        let root = &self.notebook_root(&path).to_path_buf();
+        let uv = crate::lsp::install::uv_program();
+        let label = python.strip_prefix(root).unwrap_or(&python);
+        let title = format!("Missing ipykernel · {}", label.display());
+        let mut rows = vec![ListRow {
+            id: "choose".into(),
+            label: "Python: Select Interpreter…".into(),
+        }];
+        let dir = path.parent().unwrap_or(root);
+        self.notebook_install =
+            crate::notebook_kernel::current_install(root, dir, &python, uv.as_deref()).map(
+                |command| {
+                    rows.push(ListRow {
+                        id: "install".into(),
+                        label: format!("Install ipykernel  {command}"),
+                    });
+                    (path, python, command)
+                },
+            );
+        self.open_list_picker(ListPicker::new(ListPurpose::NotebookSetup, title, rows), "");
+    }
+
+    pub(super) fn choose_notebook_setup(&mut self, id: &str) {
+        let offer = self.notebook_install.take();
+        if id == "choose" {
+            self.open_python_interpreter_picker();
+            return;
+        }
+        let Some((path, python, command)) = offer.filter(|_| id == "install") else {
+            return;
+        };
+        let root = &self.notebook_root(&path).to_path_buf();
+        let uv = crate::lsp::install::uv_program();
+        let dir = path.parent().unwrap_or(root);
+        if self.editor.path.as_ref() != Some(&path)
+            || crate::notebook_kernel::current_install(root, dir, &python, uv.as_deref()).as_ref()
+                != Some(&command)
+        {
+            self.status = String::from("Notebook environment changed. Run the cell again.");
+            return;
+        }
+        self.install_in_terminal(dir.to_path_buf(), "notebook setup", "ipykernel", &command);
+    }
+
     /// Notebook: Select Kernel (#1377): ask the bridge which kernels are
     /// installed; the picker opens when it answers.
     pub(super) fn select_notebook_kernel(&mut self) {
@@ -2850,7 +2911,9 @@ impl App {
 
     /// The Python the workspace has for the notebook at `path` now.
     fn notebook_python(&self, path: &Path) -> Option<PathBuf> {
-        crate::python_env::active_project_python(self.notebook_root(path))
+        let root = self.notebook_root(path);
+        let dir = path.parent().unwrap_or(root);
+        Some(crate::notebook_kernel::project_python(root, dir))
     }
 
     /// The workspace folder whose Python runs the notebook at `path` (#1373).
@@ -4317,7 +4380,8 @@ pub(super) fn stage_block(dir: &Path, interpreter: &str, code: &str) -> std::io:
 /// module prefix to filter on), a binary under `src/bin` or an integration
 /// test (each its own test binary, which the name filter cannot pick), any
 /// jest or vitest file
-/// (their suites are describe titles, not files), and a file outside `root`.
+/// (their suites are describe titles, not files), any C# or F# file (its name
+/// says nothing about the classes in it), and a file outside `root`.
 pub(super) fn file_test_suite(
     runner: crate::testing::worker::Runner,
     root: &Path,
@@ -4351,9 +4415,12 @@ pub(super) fn file_test_suite(
                 _ => Some(module.replace('/', "::")),
             }
         }
-        Runner::Vitest | Runner::Jest | Runner::NodeTest | Runner::Mocha | Runner::NpmScript => {
-            None
-        }
+        Runner::Vitest
+        | Runner::Jest
+        | Runner::NodeTest
+        | Runner::Mocha
+        | Runner::NpmScript
+        | Runner::Dotnet => None,
     }
 }
 

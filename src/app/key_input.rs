@@ -277,6 +277,12 @@ impl App {
                 self.drop_to_local_if_remote();
                 true
             }
+            // Cmd+K Cmd+Shift+X: Extensions: Update All, beside Cmd+Shift+X for
+            // the Extensions view. Must precede the Shift+X arm below.
+            KeyCode::Char(c) if shifted && plain && cmd_held && c.eq_ignore_ascii_case(&'x') => {
+                self.update_extensions();
+                true
+            }
             // Cmd+K Shift+X: close the other tabs of the focused group, as the
             // tab menu's Close Others and View: Close Other Editors in Group
             // do (#2072). The menu's old ⌥⌘T hint was iTerm2's New Tab and a
@@ -502,6 +508,16 @@ impl App {
             }
             KeyCode::Char(c) if plain && c.eq_ignore_ascii_case(&'p') => {
                 self.toggle_tab_pin(self.editor.active_index());
+                true
+            }
+            // Hold the primary modifier for path pickers. Releasing it
+            // keeps the Copy and Move into New Window shortcuts.
+            KeyCode::Char(c) if plain && cmd_held && c.eq_ignore_ascii_case(&'o') => {
+                if shifted {
+                    self.open_folder_picker();
+                } else {
+                    self.open_file_picker();
+                }
                 true
             }
             // Cmd+K Shift+O: move the active tab into a new window. Must precede
@@ -1223,6 +1239,12 @@ impl App {
             }
             return Ok(());
         }
+        // A popup keeps its own Esc. Otherwise the current workspace
+        // stays usable while it is waiting on an incoming folder (#3121).
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() && self.cancel_workspace_load() {
+            self.status = String::from("Workspace load cancelled");
+            return Ok(());
+        }
         // History scrubber (#371): arrows step, Home returns to the working
         // tree, Esc closes.
         //
@@ -1373,7 +1395,8 @@ impl App {
             }
         }
         // Debugger chords (VS Code defaults). F5 start/continue, Shift+F5 stop,
-        // Shift+Cmd+F5 restart, Ctrl+F5 attach to a Python process, F9 toggle
+        // Shift+Cmd+F5 restart, Alt+F5 run without debugging,
+        // Ctrl+F5 attach to a Python process, F9 toggle
         // breakpoint, F10 step over, F11/Shift+F11 step in/out. Cmd is SUPER on
         // macOS, Ctrl on Linux/Termux.
         //
@@ -1391,7 +1414,9 @@ impl App {
             let shift = key.modifiers.contains(KeyModifiers::SHIFT);
             let cmd = key.modifiers.contains(KeyModifiers::SUPER)
                 || key.modifiers.contains(KeyModifiers::CONTROL);
-            if shift && cmd {
+            if key.modifiers == KeyModifiers::ALT {
+                self.debug_run_without_debugging();
+            } else if shift && cmd {
                 self.debug_restart();
             } else if key.modifiers.contains(KeyModifiers::CONTROL)
                 && !shift
@@ -1623,6 +1648,18 @@ impl App {
         if self.is_explorer_focused() && self.handle_explorer_shortcut(key) {
             return Ok(());
         }
+        // File: Open Recent… (`Ctrl+R`, #1498): VS Code's chord, yielding to
+        // Explorer rename (handled above), a focused terminal's shell history
+        // search, Search input, and Vim Normal mode redo.
+        let search_focused = self.focus == Pane::Tree && self.sidebar_view == SidebarView::Search;
+        if is_open_recent_key(key)
+            && self.focus != Pane::Terminal
+            && !search_focused
+            && !(self.vim.enabled && self.focus == Pane::Editor)
+        {
+            self.open_recent_picker();
+            return Ok(());
+        }
         if is_search_jump_key(key) {
             // Jumping to global Search supersedes the in-file find: tear the
             // local find bar down first, otherwise its overlay keeps painting
@@ -1728,7 +1765,7 @@ impl App {
         let terminal_owns_ctrl = self.focus == Pane::Terminal
             && matches!(self.bottom_panel_tab, BottomPanelTab::Terminal)
             && key.modifiers == KeyModifiers::CONTROL;
-        if is_sidebar_toggle_key(key) && !terminal_owns_ctrl {
+        if is_sidebar_toggle_key(key) && !terminal_owns_ctrl && !self.vim_owns_ctrl_key(key) {
             self.toggle_side_bar();
             return Ok(());
         }
@@ -2177,6 +2214,14 @@ pub(super) fn is_editor_replace_key(key: KeyEvent) -> bool {
         return false;
     }
     key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::SUPER)
+}
+
+/// VS Code-style `Ctrl+R`: open **File: Open Recent…** (#1498). Bare
+/// `Control` only (no Shift / Alt / Super), matching VS Code on both macOS
+/// and Linux, and yielded to Explorer rename, Terminal shell history, Search,
+/// and Vim Normal mode redo at the dispatch site.
+pub(super) fn is_open_recent_key(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('r' | 'R')) && key.modifiers == KeyModifiers::CONTROL
 }
 
 /// VS Code-style `Cmd+P` / `Ctrl+P`: open the Quick Open file finder.

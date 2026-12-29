@@ -24,6 +24,7 @@ mod add_configuration;
 mod compounds;
 mod debug_test;
 mod discovery;
+mod dotnet;
 mod env_files;
 mod go;
 mod inputs;
@@ -46,6 +47,7 @@ pub use debug_test::debug_test_config;
 pub use debug_test::with_debug_test_config;
 #[cfg(test)]
 use debug_test::*;
+#[cfg(any(test, feature = "test-hooks"))]
 pub use discovery::discover_compounds;
 pub use discovery::discover_configs;
 pub use discovery::discover_configs_all;
@@ -53,6 +55,11 @@ pub use discovery::discover_configs_all;
 pub use discovery::parse_launch_json;
 pub use discovery::workspace_folders;
 use discovery::*;
+pub use discovery::{WORKSPACE_LAUNCH, launch_entries};
+pub use dotnet::build_dotnet_program;
+pub use dotnet::dotnet_project_launch;
+pub use dotnet::find_csproj_for;
+pub use dotnet::netcoredbg_request;
 use env_files::*;
 pub use go::delve_remote_address;
 pub use go::delve_request;
@@ -74,6 +81,7 @@ pub use lldb::cargo_spec;
 pub use lldb::lldb_attach_has_target;
 pub use lldb::lldb_debugs_rust;
 pub use lldb::lldb_request;
+pub use lldb::lldb_terminal_io;
 pub use lldb::parse_ps_processes;
 #[cfg(test)]
 use lldb::*;
@@ -130,6 +138,9 @@ pub struct DebugConfig {
     /// the active one: a compound member named with `"folder"` (#1425)
     /// resolves `${workspaceFolder}` against its own folder.
     pub root: Option<PathBuf>,
+    /// Run Without Debugging (#1404): launch with DAP `noDebug: true`,
+    /// without `stopOnEntry` or breakpoints.
+    pub no_debug: bool,
     raw: Map<String, Value>,
 }
 

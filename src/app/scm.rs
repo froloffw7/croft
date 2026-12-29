@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::widgets::confirm_frame::{ConfirmFrame, Inset, draw_confirm, yes_no_keys};
+use crate::widgets::list_picker::TagAction;
 use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 use crate::widgets::source_control::{CardButton, KeyStop};
 
@@ -141,6 +142,21 @@ impl ScmWrite {
                 | Self::StashAndSwitch
                 | Self::MigrateAndSwitch
         )
+    }
+
+    /// Whether this write takes the index as it is, so a file saved just
+    /// before it stays out (#3308). A plain commit with nothing staged takes
+    /// every tracked change instead.
+    pub(super) fn leaves_unstaged_out(self, any_staged: bool) -> bool {
+        match self {
+            Self::Commit | Self::CommitAndSync | Self::CommitAndPush => any_staged,
+            Self::CommitStaged | Self::Amend | Self::StashStaged => true,
+            Self::CommitAll
+            | Self::Stash
+            | Self::StashIncludeUntracked
+            | Self::StashAndSwitch
+            | Self::MigrateAndSwitch => false,
+        }
     }
 
     /// The verb the prompt's buttons and status lines use.
@@ -1042,7 +1058,7 @@ impl App {
             title: &title,
             accent,
             title_fg: Color::Black,
-            height: 8,
+            height: if pending.staged_only { 10 } else { 8 },
             inset: Inset::Wide,
         };
         let verb = pending.op.verb();
@@ -1072,7 +1088,16 @@ impl App {
                     white,
                 )),
                 ratatui::text::Line::from(ratatui::text::Span::styled(
-                    format!("{verb} records the files on disk, without these edits."),
+                    // Read from the last status poll, and the commit reads the
+                    // index itself, so this says what holds either way.
+                    if pending.staged_only {
+                        format!(
+                            "Saving does not stage. While anything is staged, {verb} takes only \
+                             that, and these edits stay in Changes."
+                        )
+                    } else {
+                        format!("{verb} records the files on disk, without these edits.")
+                    },
                     dim,
                 )),
                 ratatui::text::Line::from(""),
@@ -1300,6 +1325,19 @@ impl App {
             (KeyCode::BackTab, _) => self.step_source_control_keys(false),
             (KeyCode::Tab, _) => self.step_source_control_keys(true),
             (KeyCode::Char('r'), _) => self.refresh_source_control_from_key(),
+            (KeyCode::Up | KeyCode::Down, _) if key.modifiers == KeyModifiers::SHIFT => {
+                let n = sc.extend_selection(key.code == KeyCode::Up);
+                self.say_changes_selected(n);
+            }
+            // S and U take every selected row (#3280): each acts on the ones
+            // it can, so a selection across both sections stages or unstages
+            // its own part.
+            (KeyCode::Char(' ' | 's'), Some(idx)) if sc.acts_on_selection(idx) => {
+                self.stage_selected_source_control_entries()
+            }
+            (KeyCode::Char('u'), Some(idx)) if sc.acts_on_selection(idx) => {
+                self.unstage_selected_source_control_entries()
+            }
             (KeyCode::Up, _) => {
                 if !sc.move_selection(true) {
                     sc.keys = KeyStop::Message;
@@ -1789,8 +1827,13 @@ impl App {
             let result = crate::git::show_commit(&root, &hash);
             Box::new(move |app: &mut App| match result {
                 Ok(text) => {
+                    // The diff viewer, as every other git diff opens in: as
+                    // plain text the patch had no colour at all (#3264).
                     let label = format!("commit {short_hash}");
-                    match app.editor.open_text_buffer(Path::new(&label), &text) {
+                    match app
+                        .editor
+                        .open_git_diff_side_by_side(Path::new(&label), &text)
+                    {
                         Ok(()) => {
                             app.focus_pane(Pane::Editor);
                             app.sync_open_file_poll_mtime();
@@ -1814,6 +1857,40 @@ impl App {
     pub fn open_source_control_entry(&mut self, entry_idx: usize) {
         let root = self.scm_root();
         self.open_source_control_entry_in(&root, entry_idx);
+    }
+
+    /// The diff a Staged Changes row opens (#3307): `rel` in HEAD against
+    /// its staged version. Returns whether it opened.
+    fn open_staged_diff(&mut self, root: &Path, rel: &str, abs: &Path) -> bool {
+        let enc = self.open_tab_encoding(abs);
+        let texts = match head_and_index_texts(root, rel, enc) {
+            Ok(texts) => texts,
+            Err(e) => {
+                let why = self.git_error_line("show staged", &e);
+                self.status = format!("Could not read the staged version: {why}");
+                return false;
+            }
+        };
+        let label = PathBuf::from(format!("{rel} (HEAD)"));
+        match self
+            .editor
+            .open_head_diff_with_texts(label, &texts.0, &texts.1, abs, false, false)
+        {
+            Ok(()) => {
+                self.tag_open_diff(crate::widgets::diff::DiffSource::HeadVsIndex {
+                    root: root.to_path_buf(),
+                    rel: rel.to_string(),
+                });
+                if let Some(diff) = self.editor.diff.as_mut() {
+                    diff.text_encoding = enc;
+                }
+                true
+            }
+            Err(e) => {
+                self.status = format!("Diff failed: {e}");
+                false
+            }
+        }
     }
 
     /// [`Self::open_source_control_entry`] for the repository at
@@ -1888,7 +1965,10 @@ impl App {
                     }
                 }
             }
-            ChangeKind::Modified | ChangeKind::StagedModified => {
+            // A staged row is what a commit takes: HEAD against the index, and
+            // not the file, which may hold later edits (#3307).
+            ChangeKind::StagedModified => self.open_staged_diff(scm_root, &entry.path, &abs),
+            ChangeKind::Modified => {
                 // Both sides decoded the way the file's open tab decodes it,
                 // so a windows-1252 or UTF-16 file diffs too (#1242).
                 let enc = self.open_tab_encoding(&abs);
@@ -2029,6 +2109,48 @@ impl App {
         }
     }
 
+    /// Say how many changes are selected, and what to press (#3280).
+    pub(super) fn say_changes_selected(&mut self, n: usize) {
+        self.status = match n {
+            0 => String::from("No change selected"),
+            1 => String::from("1 change selected"),
+            n => format!("{n} changes selected: S stages them, U unstages them"),
+        };
+    }
+
+    /// Unstage the staged rows of the selection, and leave its other rows
+    /// and every unselected file as they are (#3280).
+    pub(super) fn unstage_selected_source_control_entries(&mut self) {
+        if self.repo_git_busy() {
+            return;
+        }
+        let sc = &self.source_control;
+        let paths: Vec<String> = sc
+            .multi_selection
+            .iter()
+            .filter_map(|&i| sc.entries.get(i))
+            .filter(|e| e.kind.section() == crate::git::ChangeSection::Staged)
+            .map(|e| e.path.clone())
+            .collect();
+        if paths.is_empty() {
+            self.status = String::from("Nothing selected is staged");
+            return;
+        }
+        match crate::git::unstage_paths(&self.scm_root(), &paths) {
+            Ok(()) if paths.len() == 1 => self.status = format!("Unstaged {}", paths[0]),
+            Ok(()) => self.status = format!("Unstaged {} files", paths.len()),
+            Err(err) => {
+                let why = self.git_error_line("reset -q HEAD --", &err);
+                self.status = format!("Unstage failed: {why}");
+                self.source_control.commit_feedback = Some(why);
+                self.source_control.commit_feedback_is_error = true;
+            }
+        }
+        self.active_git_bypass_debounce();
+        self.refresh_git_status_debounced();
+        self.refresh_source_control();
+    }
+
     pub fn stage_selected_source_control_entries(&mut self) {
         if self.repo_git_busy() {
             return;
@@ -2086,8 +2208,9 @@ impl App {
     /// having to type a no-op commit message first.
     pub fn push_source_control(&mut self) {
         let root = self.scm_root();
+        let follow_tags = self.applied_settings.push_follow_tags;
         self.spawn_git_net("push", move || {
-            let r = crate::git::push_or_publish(&root);
+            let r = crate::git::push_or_publish(&root, follow_tags);
             Box::new(move |app: &mut App| app.finish_push(r))
         });
     }
@@ -2173,13 +2296,16 @@ impl App {
     /// branch with no upstream has nothing to pull, so it is published.
     pub fn sync_source_control(&mut self) {
         let root = self.scm_root();
+        let follow_tags = self.applied_settings.push_follow_tags;
         self.spawn_git_net("sync", move || {
             let pull = match crate::git::unpublished_branch(&root) {
                 Some(_) => Ok(String::from("nothing, branch not published yet")),
                 None => crate::git::pull_current_branch(&root),
             };
             // Never push on top of a failed pull.
-            let push = pull.is_ok().then(|| crate::git::push_or_publish(&root));
+            let push = pull
+                .is_ok()
+                .then(|| crate::git::push_or_publish(&root, follow_tags));
             Box::new(move |app: &mut App| app.finish_sync(pull, push))
         });
     }
@@ -2891,7 +3017,17 @@ impl App {
             return false;
         }
         let root = self.scm_root();
-        self.pending_unsaved_scm = Some(PendingUnsavedScm { op, root, files });
+        let any_staged = self
+            .source_control
+            .entries
+            .iter()
+            .any(|e| e.kind.section() == crate::git::ChangeSection::Staged);
+        self.pending_unsaved_scm = Some(PendingUnsavedScm {
+            staged_only: op.leaves_unstaged_out(any_staged),
+            op,
+            root,
+            files,
+        });
         true
     }
 
@@ -3176,8 +3312,9 @@ impl App {
             self.source_control.commit_feedback_is_error = true;
             return;
         };
+        let follow_tags = self.applied_settings.push_follow_tags;
         self.spawn_scm_op("push -u", "Published", "Publish branch", move |root| {
-            crate::git::publish_branch(root, &branch)
+            crate::git::publish_branch(root, &branch, follow_tags)
         });
     }
 
@@ -3310,41 +3447,74 @@ impl App {
                 "Tag name (e.g. v1.0.0)",
             )),
             ScmAction::DeleteTag => self.open_tag_picker(),
-            ScmAction::PushTags => self.push_tags_source_control(),
-            ScmAction::DeleteRemoteTag => self.open_remote_tag_picker(),
+            ScmAction::PushTags => self.choose_tag_remote(TagAction::Push),
+            ScmAction::DeleteRemoteTag => self.choose_tag_remote(TagAction::Delete),
         }
     }
 
-    /// Source Control > Tags > Push Tags (#1582): every local tag to the
-    /// remote a new branch would be published to.
-    pub(super) fn push_tags_source_control(&mut self) {
-        let remote = match crate::git::tag_remote(&self.scm_root()) {
-            Ok(remote) => remote,
+    /// Source Control > Tags > Push Tags (#1582) and Delete Remote Tag.
+    /// A single remote needs no extra step. With several, preselect the one
+    /// a new branch would be published to, and let the user choose.
+    fn choose_tag_remote(&mut self, action: TagAction) {
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        let root = self.scm_root();
+        let remotes = match crate::git::list_remotes(&root) {
+            Ok(remotes) => remotes,
             Err(err) => {
-                self.status = format!("Push tags: {err}");
+                self.status = format!("Remotes: {err}");
                 return;
             }
         };
-        self.spawn_scm_op("push --tags", "Pushed tags", "Push tags", move |root| {
-            crate::git::push_tags(root, &remote)
-        });
+        match remotes.as_slice() {
+            [] => {
+                let name = match action {
+                    TagAction::Push => "Push tags",
+                    TagAction::Delete => "Delete remote tag",
+                };
+                self.status = format!("{name}: no remote to push tags to");
+                return;
+            }
+            [only] => return self.run_remote_tag_action(action, only.name.clone()),
+            _ => {}
+        }
+        let preferred = crate::git::tag_remote(&root);
+        let title = match action {
+            TagAction::Push => "Push Tags to Remote",
+            TagAction::Delete => "Delete Tag from Remote",
+        };
+        let selected = remotes
+            .iter()
+            .position(|r| preferred.as_ref().ok() == Some(&r.name));
+        let rows = remotes
+            .into_iter()
+            .map(|r| ListRow {
+                id: r.name.clone(),
+                label: r.name,
+            })
+            .collect();
+        let mut picker = ListPicker::new(ListPurpose::TagRemote(action), title, rows);
+        picker.selected = selected.unwrap_or(0);
+        self.remote_tag_root = Some(root);
+        self.open_list_picker(picker, "No remotes configured");
     }
 
-    /// Source Control > Tags > Delete Remote Tag (#1582): list the push
-    /// remote's tags off the UI thread, then pick one to delete there.
-    pub(super) fn open_remote_tag_picker(&mut self) {
-        let root = self.scm_root();
-        let remote = match crate::git::tag_remote(&root) {
-            Ok(remote) => remote,
-            Err(err) => {
-                self.status = format!("Delete remote tag: {err}");
-                return;
+    /// Push every local tag or list the chosen remote's tags off the UI
+    /// thread, then pick one to delete there.
+    pub(super) fn run_remote_tag_action(&mut self, action: TagAction, remote: String) {
+        match action {
+            TagAction::Push => {
+                self.spawn_scm_op("push --tags", "Pushed tags", "Push tags", move |root| {
+                    crate::git::push_tags(root, &remote)
+                });
             }
-        };
-        self.spawn_git_net("ls-remote --tags", move || {
-            let tags = crate::git::list_remote_tags(&root, &remote);
-            Box::new(move |app: &mut App| app.show_remote_tags(&root, &remote, tags))
-        });
+            TagAction::Delete => {
+                let root = self.scm_root();
+                self.spawn_git_net("ls-remote --tags", move || {
+                    let tags = crate::git::list_remote_tags(&root, &remote);
+                    Box::new(move |app: &mut App| app.show_remote_tags(&root, &remote, tags))
+                });
+            }
+        }
     }
 
     /// Whether Source Control now points at a repository other than
@@ -3726,8 +3896,9 @@ impl App {
                 // branch, never from the detached HEAD it works on.
                 let push = move |app: &mut App| {
                     let root = app.scm_root();
+                    let follow_tags = app.applied_settings.push_follow_tags;
                     app.spawn_git_net("push", move || {
-                        let r = crate::git::push_or_publish(&root);
+                        let r = crate::git::push_or_publish(&root, follow_tags);
                         Box::new(move |app: &mut App| app.finish_commit_and_push(commit_summary, r))
                     });
                     app.active_git_bypass_debounce();
@@ -3809,6 +3980,10 @@ impl App {
     pub(super) fn diff_hunk_patch_at_caret(&mut self) -> Option<(String, String)> {
         let built = match self.editor.diff.as_ref() {
             None => self.editor_hunk_patch_at_caret().map_err(str::to_string),
+            Some(diff) if diff.right_is_index() => Err(
+                "This is the staged version: open the file under Changes to revert a hunk"
+                    .to_string(),
+            ),
             Some(diff) if !diff.left_is_git_head => {
                 Err("Hunk actions need a working-tree diff from Source Control".to_string())
             }
@@ -3965,7 +4140,7 @@ impl App {
         &self,
         diff: &crate::widgets::diff::DiffData,
     ) -> Result<HunkTarget, String> {
-        if !diff.left_is_git_head {
+        if !diff.left_is_git_head && !diff.right_is_index() {
             return Err("Hunk actions need a working-tree diff from Source Control".into());
         }
         if diff.right_is_unsaved {
@@ -4013,7 +4188,8 @@ impl App {
             .diff
             .as_ref()
             .and_then(|d| match &d.source {
-                crate::widgets::diff::DiffSource::HeadVsWorking { root, .. } => Some(root.clone()),
+                crate::widgets::diff::DiffSource::HeadVsWorking { root, .. }
+                | crate::widgets::diff::DiffSource::HeadVsIndex { root, .. } => Some(root.clone()),
                 _ => None,
             })
             .unwrap_or_else(|| self.scm_root());
@@ -5285,8 +5461,24 @@ struct HunkTarget {
     selected: bool,
 }
 
+/// `rel` in HEAD and in the index, decoded as `enc`.
+pub(super) fn head_and_index_texts(
+    root: &Path,
+    rel: &str,
+    enc: &'static encoding_rs::Encoding,
+) -> Result<(String, String), String> {
+    let head = crate::git::read_bytes_at_head(root, rel)?;
+    let index = crate::git::read_bytes_at_index(root, rel)?
+        .ok_or_else(|| format!("{rel} is not staged any more"))?;
+    let decode = |b: &[u8]| crate::widgets::editor::decode_blob(b, enc);
+    decode(&head)
+        .zip(decode(&index))
+        .ok_or_else(|| format!("{rel} is not {}", enc.name()))
+}
+
 /// HEAD's and the working tree's texts for `rel` as they are now, provided
-/// the open view `diff` still shows exactly them: a view drawn from older
+/// the open view `diff` still shows exactly them (the staged text in place of
+/// the working tree's when the view shows that): a view drawn from older
 /// text would put the reader's rows on other lines (#1090). Each comes back
 /// with its bytes as stored, byte-order mark included.
 fn current_view_texts(
@@ -5296,8 +5488,12 @@ fn current_view_texts(
 ) -> Result<(crate::git::FileLines, crate::git::FileLines), String> {
     let head = crate::git::read_bytes_at_head(root, rel)
         .map_err(|_| String::from("This file has no version in HEAD"))?;
-    let work =
-        std::fs::read(&diff.right_path).map_err(|_| String::from("Could not read the file"))?;
+    let work = if diff.right_is_index() {
+        crate::git::read_bytes_at_index(root, rel)?
+            .ok_or_else(|| String::from("This file has no staged version"))?
+    } else {
+        std::fs::read(&diff.right_path).map_err(|_| String::from("Could not read the file"))?
+    };
     let decode = |b: &[u8]| crate::widgets::editor::decode_blob(b, diff.text_encoding);
     let shown = match (decode(&head), decode(&work)) {
         (Some(h), Some(w)) => diff.shows(&h, &w),

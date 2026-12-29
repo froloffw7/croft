@@ -13,7 +13,8 @@
 //! of folders, is found through [`find`], by one rule for what can run.
 //!
 //! [`info`] reads what the operating system says about a process that is
-//! already running.
+//! already running, and [`peer`] which one is at the other end of a local
+//! connection.
 
 use std::ffi::OsString;
 use std::process::{Command, Stdio};
@@ -21,6 +22,8 @@ use std::process::{Command, Stdio};
 mod bounded;
 pub mod find;
 pub mod info;
+pub mod peer;
+mod probe;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod record;
 #[cfg(test)]
@@ -28,6 +31,7 @@ mod starts;
 mod ui_turn;
 
 pub use bounded::{Apart, Bounded, Keep, Kept, RunError, Short as BoundedStop};
+pub use probe::{PROBE_TAIL, run_probe};
 pub use ui_turn::{UiTurn, about_to_wait};
 
 /// The program croft starts for `name`: `name` itself, or in a test the
@@ -47,7 +51,7 @@ pub fn command(name: &str) -> Command {
 
 /// A [`Command`] for an already-resolved executable path, still honoring any
 /// test stand-in registered under `name`.
-pub(crate) fn command_at(name: &str, path: impl AsRef<std::ffi::OsStr>) -> Command {
+pub fn command_at(name: &str, path: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg(test)]
     if let Some(stand_in) = STAND_INS.with(|s| s.borrow().get(name).cloned()) {
         return Command::new(stand_in);

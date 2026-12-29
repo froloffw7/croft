@@ -164,6 +164,17 @@ pub(super) fn apply_fence_event(state: &Mutex<PairState>, event: FenceEvent) {
                 return;
             }
             revert_region(&mut st);
+            drop(st);
+            say(
+                state,
+                "\n[navigator] an edit was not closed with «END»: reverted\n",
+            );
+        }
+        FenceEvent::Malformed(line) => {
+            say(
+                state,
+                &format!("\n[navigator] malformed fence line ignored: {line}\n"),
+            );
         }
         FenceEvent::NoteStart { file, row } => {
             let mut st = state.lock().unwrap();
@@ -252,7 +263,7 @@ pub(super) fn apply_fence_event(state: &Mutex<PairState>, event: FenceEvent) {
             });
             match sink {
                 Some(tx) => {
-                    let _ = tx.send(crate::pair_host::PairEvent::NoteAdded {
+                    let _ = tx.send(crate::pair::PairEvent::NoteAdded {
                         file,
                         row: row_now,
                         body,
@@ -268,7 +279,17 @@ pub(super) fn apply_fence_event(state: &Mutex<PairState>, event: FenceEvent) {
             }
         }
         FenceEvent::NoteAbort => {
-            state.lock().unwrap().note_in_flight = None;
+            let dropped = {
+                let mut st = state.lock().unwrap();
+                let dropped = st.note_in_flight.take().is_some() && !st.cancelled;
+                dropped
+            };
+            if dropped {
+                say(
+                    state,
+                    "\n[navigator] a note was not closed with «END»: dropped\n",
+                );
+            }
         }
     }
 }
@@ -553,7 +574,7 @@ pub(super) fn pump_session(state: &Mutex<PairState>, sink: &TurnSink, req_id: &A
                     interrupt = st.can_interrupt;
                     match st.events.clone() {
                         Some(tx) => {
-                            let _ = tx.send(crate::pair_host::PairEvent::Commentary(
+                            let _ = tx.send(crate::pair::PairEvent::Commentary(
                                 "[stream cancelled by a participant; reverted]".to_string(),
                             ));
                         }

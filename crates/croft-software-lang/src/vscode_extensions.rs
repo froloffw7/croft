@@ -34,6 +34,16 @@ pub struct Mapping {
     pub note: &'static str,
 }
 
+/// A built-in language server and the VS Code extension it covers.
+const fn builtin_lsp(vscode: &'static str, croft: &'static str, note: &'static str) -> Mapping {
+    Mapping {
+        vscode,
+        croft,
+        status: Status::Builtin,
+        note,
+    }
+}
+
 /// The curated table.
 pub const TABLE: &[Mapping] = &[
     Mapping {
@@ -139,12 +149,6 @@ pub const TABLE: &[Mapping] = &[
         note: "no CMake syntax support yet",
     },
     Mapping {
-        vscode: "ms-vscode.makefile-tools",
-        croft: "",
-        status: Status::None,
-        note: "no Makefile integration; run make through tasks.json or the terminal",
-    },
-    Mapping {
         vscode: "ms-vscode.vscode-typescript-next",
         croft: "lsp-typescript",
         status: Status::Builtin,
@@ -198,12 +202,16 @@ pub const TABLE: &[Mapping] = &[
         status: Status::None,
         note: "no Svelte language server bundled",
     },
-    Mapping {
-        vscode: "bradlc.vscode-tailwindcss",
-        croft: "",
-        status: Status::None,
-        note: "no Tailwind language server bundled",
-    },
+    builtin_lsp(
+        "angular.ng-template",
+        "lsp-angular",
+        "angular-language-server ships built in and activates in Angular projects",
+    ),
+    builtin_lsp(
+        "bradlc.vscode-tailwindcss",
+        "lsp-tailwindcss",
+        "tailwindcss-language-server ships built in and activates in Tailwind projects",
+    ),
     Mapping {
         vscode: "dsznajder.es7-react-js-snippets",
         croft: "snippets",
@@ -270,30 +278,33 @@ pub const TABLE: &[Mapping] = &[
         status: Status::None,
         note: "no PowerShell support",
     },
-    Mapping {
-        vscode: "ms-dotnettools.csharp",
-        croft: "",
-        status: Status::None,
-        note: "no C# language server bundled",
-    },
-    Mapping {
-        vscode: "ms-dotnettools.csdevkit",
-        croft: "",
-        status: Status::None,
-        note: "no C# language server bundled",
-    },
-    Mapping {
-        vscode: "redhat.java",
-        croft: "",
-        status: Status::None,
-        note: "no Java language server bundled",
-    },
-    Mapping {
-        vscode: "vscjava.vscode-java-pack",
-        croft: "",
-        status: Status::None,
-        note: "no Java language server bundled",
-    },
+    // Built-in integrations with language servers discovered on PATH.
+    builtin_lsp(
+        "ms-vscode.makefile-tools",
+        "lsp-makefile",
+        "Makefile editing via make-ls on PATH. Run make through tasks or the terminal.",
+    ),
+    builtin_lsp(
+        "ms-azuretools.vscode-docker",
+        "lsp-docker",
+        "Dockerfile editing via docker-langserver on PATH. Use the terminal to manage containers.",
+    ),
+    builtin_lsp(
+        "ms-dotnettools.csharp",
+        "lsp-csharp",
+        "C# editing via csharp-ls, testing via dotnet test, debugging via netcoredbg.",
+    ),
+    builtin_lsp(
+        "ms-dotnettools.csdevkit",
+        "lsp-csharp",
+        "C# editing via csharp-ls, testing via dotnet test, debugging via netcoredbg. The project manager is separate.",
+    ),
+    builtin_lsp("redhat.java", "lsp-java", "Java editing via jdtls on PATH."),
+    builtin_lsp(
+        "vscjava.vscode-java-pack",
+        "lsp-java",
+        "Java editing via jdtls on PATH. Other tools in the pack are separate.",
+    ),
     Mapping {
         vscode: "dart-code.dart-code",
         croft: "",
@@ -317,12 +328,6 @@ pub const TABLE: &[Mapping] = &[
         croft: "",
         status: Status::None,
         note: "no Kubernetes integration",
-    },
-    Mapping {
-        vscode: "ms-azuretools.vscode-docker",
-        croft: "",
-        status: Status::None,
-        note: "no Docker integration; the terminal is one keystroke away",
     },
     Mapping {
         vscode: "ms-vscode-remote.remote-ssh",
@@ -783,7 +788,7 @@ mod tests {
         // Every built-in target that looks like an extension id is one croft
         // bundles, so the panel's "you have this" is true.
         let bundled: Vec<String> =
-            crate::lsp::manifest::summaries(crate::lsp::manifest::BUNDLED_MANIFESTS)
+            crate::ext_manifest::summaries(crate::ext_manifest::BUNDLED_MANIFESTS)
                 .into_iter()
                 .map(|s| s.id)
                 .collect();
@@ -822,6 +827,10 @@ mod tests {
             ("ms-vscode-remote.remote-containers", "croft devcontainer"),
             ("naumovs.color-highlight", "colour swatches"),
             ("ms-vsliveshare.vsliveshare", "croft attach"),
+            ("ms-dotnettools.csharp", "lsp-csharp"),
+            ("ms-dotnettools.csdevkit", "lsp-csharp"),
+            ("angular.ng-template", "lsp-angular"),
+            ("bradlc.vscode-tailwindcss", "lsp-tailwindcss"),
         ] {
             let m = lookup(id).unwrap();
             assert_eq!((m.status, m.croft), (Status::Builtin, croft), "{id}");

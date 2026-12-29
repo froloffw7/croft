@@ -68,7 +68,7 @@ pub fn python_version(python: &Path) -> Option<PyVersion> {
     if from_cfg.is_some() {
         return from_cfg;
     }
-    let out = run_probe(
+    let out = crate::proc::run_probe(
         Command::new(python).args(["-c", "import sys; print('%d.%d' % sys.version_info[:2])"]),
         Duration::from_secs(5),
         crate::proc::Apart::No,
@@ -334,44 +334,6 @@ pub fn node_bin_dir(node: &str) -> Option<PathBuf> {
     p.is_absolute().then(|| p.parent().map(Path::to_path_buf))?
 }
 
-/// Run a probe, `cmd`, to its exit or `timeout`: a program asked one
-/// question whose answer it prints last, such as a login shell asked where
-/// `node` is (a shell with a chatty or blocking rc must never wedge croft).
-/// Returns the end of its stdout, decoded lossily so one stray byte from an
-/// rc cannot hide the rest, or `None` when it could not start or outlived
-/// `timeout`.
-///
-/// Its stdout is read as it runs, so an rc that prints more than a pipe
-/// holds cannot block the probe, and only the last [`PROBE_TAIL`] bytes are
-/// kept, where the answer is. One that runs in a session of its own
-/// ([`crate::proc::Apart::Session`]), as [`crate::node`]'s probe does, is
-/// killed with everything it started once croft is done with it, at its
-/// exit or at `timeout`, so whatever its rc left running goes with it
-/// (#2755).
-pub fn run_probe(
-    cmd: &mut Command,
-    timeout: Duration,
-    apart: crate::proc::Apart,
-) -> Option<String> {
-    // A program written a moment ago (a test's stand-in interpreter) is "Text
-    // file busy" while another thread's forked child still holds its write
-    // descriptor; that read as "no version" instead of waiting it out.
-    let ran = crate::proc::Bounded {
-        stdout: crate::proc::Keep::Tail(PROBE_TAIL),
-        stderr: crate::proc::Keep::Nothing,
-        apart,
-        limit: timeout,
-        retry_busy: true,
-    }
-    .run(cmd)
-    .ok()?;
-    Some(ran.stdout.text())
-}
-
-/// How much of a probe's stdout [`run_probe`] keeps: its last 64 KiB, which
-/// hold its answer after any rc chatter before it.
-pub const PROBE_TAIL: usize = 64 * 1024;
-
 /// Whether `bin` resolves on PATH (a `command -v` check via the shell-less
 /// `which`-style scan of PATH entries).
 fn which(bin: &str) -> bool {
@@ -543,6 +505,37 @@ pub fn dlv_program() -> Result<PathBuf> {
     .ok_or_else(|| anyhow::anyhow!(dlv_missing_message(go_on_path())))
 }
 
+/// Locate `netcoredbg` on `path_var`, in `$HOME/.dotnet/tools`, or in common
+/// system install folders (#2021).
+pub(crate) fn find_netcoredbg(
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = path_var
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+        .collect();
+    if let Some(h) = home {
+        dirs.push(h.join(".dotnet").join("tools"));
+        dirs.push(h.join(".local").join("bin"));
+    }
+    dirs.push(PathBuf::from("/usr/local/netcoredbg"));
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    crate::proc::find::first_in("netcoredbg", dirs)
+}
+
+/// `netcoredbg` for this machine, or an error explaining how to install it (#2021).
+pub fn netcoredbg_program() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    find_netcoredbg(std::env::var_os("PATH").as_deref(), home.as_deref()).ok_or_else(|| {
+        anyhow::anyhow!(
+            ".NET debugging needs netcoredbg on PATH (https://github.com/Samsung/netcoredbg/releases)"
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,23 +620,6 @@ mod tests {
                 "{ran}"
             );
         }
-    }
-
-    /// A login shell with a chatty rc (a `fastfetch` banner, `set -x`
-    /// tracing) can emit more than the OS pipe buffer. The child then blocks
-    /// in write() and never exits, so waiting for exit before reading
-    /// deadlocks until the timeout and reports node as missing. Output must
-    /// be drained while the child runs.
-    #[test]
-    fn a_probe_survives_output_larger_than_the_pipe_buffer() {
-        let out = run_probe(
-            Command::new("/bin/sh").args(["-c", "yes croft | head -c 200000; echo answer"]),
-            Duration::from_secs(3),
-            crate::proc::Apart::No,
-        )
-        .expect("the probe answers");
-        assert_eq!(out.len(), PROBE_TAIL, "only the end is kept");
-        assert!(out.ends_with("answer\n"), "{:?}", &out[out.len() - 20..]);
     }
 
     #[test]
@@ -905,5 +881,32 @@ mod tests {
             Some("home = /usr/bin\ninclude-system-site-packages = false\n"),
         );
         assert_eq!(python_version(&bare_cfg), None);
+    }
+
+    /// #2021: `netcoredbg` is found on PATH first, then in `$HOME/.dotnet/tools`.
+    #[cfg(unix)]
+    #[test]
+    fn find_netcoredbg_searches_path_and_dotnet_tools() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path_bin = tmp.path().join("bin");
+        let tools_dir = tmp.path().join("home").join(".dotnet").join("tools");
+        std::fs::create_dir_all(&path_bin).unwrap();
+        std::fs::create_dir_all(&tools_dir).unwrap();
+        let in_tools = tools_dir.join("netcoredbg");
+        std::fs::write(&in_tools, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&in_tools, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_var = std::env::join_paths([&path_bin]).unwrap();
+        assert_eq!(
+            find_netcoredbg(Some(&path_var), Some(&tmp.path().join("home"))),
+            Some(in_tools)
+        );
+        let on_path = path_bin.join("netcoredbg");
+        std::fs::write(&on_path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&on_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            find_netcoredbg(Some(&path_var), Some(&tmp.path().join("home"))),
+            Some(on_path)
+        );
     }
 }
