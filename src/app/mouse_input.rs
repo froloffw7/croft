@@ -89,11 +89,11 @@ impl App {
         let Some(y) = self.terminal_splitter_y else {
             return false;
         };
-        let in_x_range = match self.last_panel_area {
+        let in_splitter_x_range = match self.last_panel_area {
             Some(p) => col >= p.x && col < p.x.saturating_add(p.width),
             None => self.sidebar_splitter_x.is_none_or(|x| col >= x),
         };
-        in_x_range && (row == y || row == y.saturating_sub(1))
+        in_splitter_x_range && (row == y || row == y.saturating_sub(1))
     }
 
     /// Whether `(col, row)` is over a single-line input the user types into:

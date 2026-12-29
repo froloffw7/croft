@@ -233,6 +233,7 @@ pub static SETTINGS: &[Setting] = &[
     user("screen_reader"),
     user("screen_reader_command").values(Values::OptionalText),
     user("software_cursor_blink"),
+    user("pointer_shape_names").values(Values::OneOf(&["x11", "css"])),
     user("codeql_cli_path").values(Values::OptionalText),
     user("python_interpreter").values(Values::OptionalText),
     user("locale")
@@ -416,7 +417,7 @@ mod tests {
             assert!(seen.insert(key), "duplicate help key: {key}");
             assert!(setting(key).is_some(), "help for unknown setting: {key}");
         }
-        assert_eq!(seen.len(), 76);
+        assert_eq!(seen.len(), 84);
     }
 
     /// An optional setting is `null` by default and a declared optional
