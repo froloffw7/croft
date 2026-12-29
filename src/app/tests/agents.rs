@@ -5050,7 +5050,7 @@ fn the_thinking_popup_hides_the_caret_shows_an_arrow_and_jumps_to_the_end() {
     let area = popup.last_area;
     assert_eq!(
         app.pointer_shape_at(area.x + 3, area.y + 2),
-        crate::pointer_shape::PointerShape::Arrow
+        PointerShape::Arrow
     );
     let note = popup.more_note_rect().expect("more lines below");
     left_click(&mut app, note.x + 2, note.y);

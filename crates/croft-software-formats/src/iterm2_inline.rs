@@ -620,7 +620,6 @@ fn known_host_probe_from_env() -> Option<HostProbe> {
         // Ghostty implements DEC mode 69 (DECLRMM); Kitty keeps full-width
         // DECSTBM only so split panes never emit unsupported DECSLRM.
         declrmm: is_ghostty,
-        pointer_shapes: false,
     })
 }
 

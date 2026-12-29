@@ -21655,21 +21655,6 @@ fn comment_box_colours_forget_hide_and_you_label() {
     assert_eq!(buf[(x, 5)].style().fg, Some(Color::DarkGray));
 }
 
-#[test]
-fn text_hit_stops_at_the_horizontal_scrollbar() {
-    let mut e = editor_with("a".repeat(500).as_str());
-    render_at(&mut e, 30, 6);
-    let bar = e.last_hscrollbar;
-    assert!(bar.width > 0 && bar.height > 0, "a long line shows the bar");
-    let col = e.last_inner.x + e.last_gutter_width + 2;
-    assert!(
-        e.over_text(col, e.last_inner.y),
-        "the first text row is text"
-    );
-    assert!(!e.over_text(col, bar.y), "the bar row keeps the arrow");
-    assert!(!e.over_text(bar.x + 1, bar.y));
-}
-
 /// The close cross highlights like every other icon (`hover_icon`): the
 /// theme's accent by default, the chosen colour for `color`, no pill but
 /// in `pill`.

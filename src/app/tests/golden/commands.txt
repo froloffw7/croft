@@ -497,44 +497,46 @@
 494 | ToggleNavigator | navigator_toggle | Navigator: Activate or Deactivate |  |  |  |
 495 | ChooseNavigatorModel | navigator_choose_model | Navigator: Choose Model |  |  |  |
 496 | ClearNavigatorNotes | navigator_clear_notes | Navigator: Clear Comments |  |  |  |
-497 | NewNavigatorConversation | navigator_new_conversation | Navigator: New Conversation |  |  |  |
-498 | ShowNavigatorThinking | navigator_show_thinking | Navigator: Show Thinking |  |  |  |
-499 | ToggleProactiveNavigator | navigator_toggle_proactive | Navigator: Toggle Proactive Comments |  |  |  |
-500 | NextComment | navigator_next_comment | Navigator: Next Comment |  | F4 | F4 |
-501 | IgnoreComment | navigator_ignore_comment | Navigator: Ignore Comment |  | Shift+F4 | Shift+F4 |
-502 | CompareActiveFileWithSaved | compare_active_file_with_saved | File: Compare Active File with Saved |  | Cmd+K Cmd+D | Ctrl+K Ctrl+D |
-503 | CompareActiveFileWithClipboard | compare_active_file_with_clipboard | File: Compare Active File with Clipboard |  | Cmd+K Cmd+C | Ctrl+K Ctrl+C |
-504 | CancelHttpRequest | http_cancel_request | HTTP: Cancel Request |  | Esc | Esc |
-505 | SourceAction | source_action | Source Action… |  | Shift+Alt+S | Shift+Alt+S |
-506 | OrganizeImports | organize_imports | Organize Imports |  | Shift+Alt+O | Shift+Alt+O |
-507 | EditorCut | cut | Cut |  | Cmd+X | Ctrl+X |
-508 | EditorCopy | copy | Copy |  | Cmd+C | Ctrl+C |
-509 | EditorPaste | paste | Paste |  | Cmd+V | Ctrl+V |
-510 | NotebookEditCell | notebook_edit_cell | Notebook: Edit Cell |  | Enter in notebook | Enter in notebook |
-511 | NotebookInsertCodeAbove | notebook_insert_code_above | Notebook: Insert Code Cell Above |  | A in notebook | A in notebook |
-512 | NotebookInsertCodeBelow | notebook_insert_code_below | Notebook: Insert Code Cell Below |  | B in notebook | B in notebook |
-513 | NotebookInsertMarkdownAbove | notebook_insert_markdown_above | Notebook: Insert Markdown Cell Above |  | Shift+A in notebook | Shift+A in notebook |
-514 | NotebookInsertMarkdownBelow | notebook_insert_markdown_below | Notebook: Insert Markdown Cell Below |  | Shift+B in notebook | Shift+B in notebook |
-515 | NotebookDeleteCell | notebook_delete_cell | Notebook: Delete Cell |  | D D in notebook | D D in notebook |
-516 | NotebookMoveCellUp | notebook_move_cell_up | Notebook: Move Cell Up |  | Shift+↑ in notebook | Shift+↑ in notebook |
-517 | NotebookMoveCellDown | notebook_move_cell_down | Notebook: Move Cell Down |  | Shift+↓ in notebook | Shift+↓ in notebook |
-518 | NotebookChangeCellToCode | notebook_change_cell_to_code | Notebook: Change Cell to Code |  | Y in notebook | Y in notebook |
-519 | NotebookChangeCellToMarkdown | notebook_change_cell_to_markdown | Notebook: Change Cell to Markdown |  | M in notebook | M in notebook |
-520 | NotebookClearCellOutputs | notebook_clear_cell_outputs | Notebook: Clear Cell Outputs |  | C in notebook | C in notebook |
-521 | NotebookClearAllOutputs | notebook_clear_all_outputs | Notebook: Clear All Outputs |  | Shift+C in notebook | Shift+C in notebook |
-522 | DebugJumpToCursor | debug_jump_to_cursor | Debug: Jump to Cursor | set next statement | Ctrl+Shift+F10 | Ctrl+Shift+F10 |
-523 | ReopenWithEncoding | reopen_with_encoding | Change File Encoding: Reopen with Encoding |  |  |  |
-524 | SaveWithEncoding | save_with_encoding | Change File Encoding: Save with Encoding |  |  |  |
-525 | ChangeLanguageMode | change_language_mode | Change Language Mode |  |  |  |
-526 | UndoLastRefactoring | undo_last_refactoring | Undo Last Refactoring |  | Cmd+K Cmd+U | Ctrl+K Ctrl+U |
-527 | ExplorerUndo | explorer_undo | Explorer: Undo File Operation |  | Cmd+Z in Explorer | Ctrl+Z in Explorer |
-528 | ExplorerRedo | explorer_redo | Explorer: Redo File Operation |  | Cmd+Shift+Z in Explorer | Ctrl+Shift+Z in Explorer |
-529 | SearchUndoReplaceAll | search_undo_replace_all | Search: Undo Replace All |  | Cmd+K Cmd+Z | Ctrl+K Ctrl+Z |
-530 | SelectPythonInterpreter | python_select_interpreter | Python: Select Interpreter |  | Cmd+K Cmd+Shift+P | Ctrl+K Ctrl+Shift+P |
-531 | DebugRunWithoutDebugging | debug_run_without_debugging | Debug: Run Without Debugging |  | Alt+F5 | Alt+F5 |
-532 | OpenFile | open_file | File: Open File… |  | Cmd+K Cmd+O | Ctrl+K Ctrl+O |
-533 | OpenFolder | open_folder | File: Open Folder… |  | Cmd+K Cmd+Shift+O | Ctrl+K Ctrl+Shift+O |
-534 | OpenRecent | open_recent | File: Open Recent… |  | Ctrl+R | Ctrl+R |
+497 | SaveNavigatorContext | navigator_save_context | Navigator: Save Context to CONTEXT.md |  |  |  |
+498 | NewNavigatorConversation | navigator_new_conversation | Navigator: New Conversation |  |  |  |
+499 | ShowNavigatorThinking | navigator_show_thinking | Navigator: Show Thinking |  |  |  |
+500 | ToggleProactiveNavigator | navigator_toggle_proactive | Navigator: Toggle Proactive Comments |  |  |  |
+501 | NextComment | navigator_next_comment | Navigator: Next Comment |  | F4 | F4 |
+502 | PreviousComment | navigator_previous_comment | Navigator: Previous Comment |  | Shift+F4 | Shift+F4 |
+503 | IgnoreComment | navigator_ignore_comment | Navigator: Hide Comment |  | Cmd+F4 | Ctrl+F4 |
+504 | CompareActiveFileWithSaved | compare_active_file_with_saved | File: Compare Active File with Saved |  | Cmd+K Cmd+D | Ctrl+K Ctrl+D |
+505 | CompareActiveFileWithClipboard | compare_active_file_with_clipboard | File: Compare Active File with Clipboard |  | Cmd+K Cmd+C | Ctrl+K Ctrl+C |
+506 | CancelHttpRequest | http_cancel_request | HTTP: Cancel Request |  | Esc | Esc |
+507 | SourceAction | source_action | Source Action… |  | Shift+Alt+S | Shift+Alt+S |
+508 | OrganizeImports | organize_imports | Organize Imports |  | Shift+Alt+O | Shift+Alt+O |
+509 | EditorCut | cut | Cut |  | Cmd+X | Ctrl+X |
+510 | EditorCopy | copy | Copy |  | Cmd+C | Ctrl+C |
+511 | EditorPaste | paste | Paste |  | Cmd+V | Ctrl+V |
+512 | NotebookEditCell | notebook_edit_cell | Notebook: Edit Cell |  | Enter in notebook | Enter in notebook |
+513 | NotebookInsertCodeAbove | notebook_insert_code_above | Notebook: Insert Code Cell Above |  | A in notebook | A in notebook |
+514 | NotebookInsertCodeBelow | notebook_insert_code_below | Notebook: Insert Code Cell Below |  | B in notebook | B in notebook |
+515 | NotebookInsertMarkdownAbove | notebook_insert_markdown_above | Notebook: Insert Markdown Cell Above |  | Shift+A in notebook | Shift+A in notebook |
+516 | NotebookInsertMarkdownBelow | notebook_insert_markdown_below | Notebook: Insert Markdown Cell Below |  | Shift+B in notebook | Shift+B in notebook |
+517 | NotebookDeleteCell | notebook_delete_cell | Notebook: Delete Cell |  | D D in notebook | D D in notebook |
+518 | NotebookMoveCellUp | notebook_move_cell_up | Notebook: Move Cell Up |  | Shift+↑ in notebook | Shift+↑ in notebook |
+519 | NotebookMoveCellDown | notebook_move_cell_down | Notebook: Move Cell Down |  | Shift+↓ in notebook | Shift+↓ in notebook |
+520 | NotebookChangeCellToCode | notebook_change_cell_to_code | Notebook: Change Cell to Code |  | Y in notebook | Y in notebook |
+521 | NotebookChangeCellToMarkdown | notebook_change_cell_to_markdown | Notebook: Change Cell to Markdown |  | M in notebook | M in notebook |
+522 | NotebookClearCellOutputs | notebook_clear_cell_outputs | Notebook: Clear Cell Outputs |  | C in notebook | C in notebook |
+523 | NotebookClearAllOutputs | notebook_clear_all_outputs | Notebook: Clear All Outputs |  | Shift+C in notebook | Shift+C in notebook |
+524 | DebugJumpToCursor | debug_jump_to_cursor | Debug: Jump to Cursor | set next statement | Ctrl+Shift+F10 | Ctrl+Shift+F10 |
+525 | ReopenWithEncoding | reopen_with_encoding | Change File Encoding: Reopen with Encoding |  |  |  |
+526 | SaveWithEncoding | save_with_encoding | Change File Encoding: Save with Encoding |  |  |  |
+527 | ChangeLanguageMode | change_language_mode | Change Language Mode |  |  |  |
+528 | UndoLastRefactoring | undo_last_refactoring | Undo Last Refactoring |  | Cmd+K Cmd+U | Ctrl+K Ctrl+U |
+529 | ExplorerUndo | explorer_undo | Explorer: Undo File Operation |  | Cmd+Z in Explorer | Ctrl+Z in Explorer |
+530 | ExplorerRedo | explorer_redo | Explorer: Redo File Operation |  | Cmd+Shift+Z in Explorer | Ctrl+Shift+Z in Explorer |
+531 | SearchUndoReplaceAll | search_undo_replace_all | Search: Undo Replace All |  | Cmd+K Cmd+Z | Ctrl+K Ctrl+Z |
+532 | SelectPythonInterpreter | python_select_interpreter | Python: Select Interpreter |  | Cmd+K Cmd+Shift+P | Ctrl+K Ctrl+Shift+P |
+533 | DebugRunWithoutDebugging | debug_run_without_debugging | Debug: Run Without Debugging |  | Alt+F5 | Alt+F5 |
+534 | OpenFile | open_file | File: Open File… |  | Cmd+K Cmd+O | Ctrl+K Ctrl+O |
+535 | OpenFolder | open_folder | File: Open Folder… |  | Cmd+K Cmd+Shift+O | Ctrl+K Ctrl+Shift+O |
+536 | OpenRecent | open_recent | File: Open Recent… |  | Ctrl+R | Ctrl+R |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar
