@@ -2,8 +2,22 @@
 //! prompts, hot exit, session save and restore, Revert, New Untitled, Save As and the
 //! launch file.
 
+use super::saved_marks::MarkWrite;
 use super::*;
 use crate::widgets::confirm_frame::{ConfirmFrame, Inset, confirm_width, draw_confirm};
+
+/// The folder set can arrive ahead of the workspace's other roots (#1115).
+/// Start the listings only once those sections are present.
+pub(super) enum SavedFolders {
+    Waiting(crate::session_state::ExplorerState),
+    Reading {
+        saved: crate::session_state::ExplorerState,
+        job: crate::jobs::Job<crate::widgets::file_tree::RestoredFolders>,
+        excludes: Vec<String>,
+    },
+    /// They could not be read. Still the layout to save, for a later launch.
+    Unread(crate::session_state::ExplorerState),
+}
 
 /// What an unsaved-changes prompt (#862) goes on to do once it is answered.
 /// Everything that would drop a dirty buffer asks first: a quit that goes
@@ -298,7 +312,9 @@ impl App {
     /// unsaved buffer, a merge editor's Result included, since the
     /// relaunch exits at once and the Result exists nowhere else.
     pub fn capture_session_state(&self) -> crate::session_state::SessionState {
-        self.capture_session_state_with(true)
+        let mut state = self.capture_session_state_with(true);
+        self.carry_marks_onto_handoff(&mut state);
+        state
     }
 
     /// `keep_merge_results` false leaves a merge editor's unsaved Result
@@ -464,23 +480,10 @@ impl App {
             active_tab = i;
         }
         crate::session_state::SessionState {
-            workspace_root: self.workspace_root().to_path_buf(),
             tabs,
             active_tab,
-            sidebar_view: sidebar_view_label(self.sidebar_view).to_string(),
-            sidebar_width: self.sidebar_width,
-            terminal_height: self.terminal_height,
-            focus_editor: self.focus == Pane::Editor,
-            // A path that is not UTF-8 cannot be a JSON key, and one such
-            // mark would fail the whole save.
-            bookmarks: self
-                .all_bookmarks()
-                .into_iter()
-                .filter(|(path, _)| path.to_str().is_some())
-                .collect(),
-            // Filled by the clean-exit save, the one a later launch may
-            // find the files changed since.
-            bookmark_text: std::collections::HashMap::new(),
+            explorer: self.folders_to_save(),
+            ..self.capture_marks()
         }
     }
 
@@ -513,9 +516,19 @@ impl App {
         // Every tab is its own editor with its own marks: hand each the saved
         // set once its file is open, trimmed to the lines the file still has.
         self.restore_bookmarks_everywhere(&state.bookmarks);
-        if state.active_tab < self.editor.tab_count() {
-            self.editor.select(state.active_tab);
+        self.restore_debug_marks(state);
+        // A missing tab before the active one shifts its index. Prefer
+        // the identity of the saved file when it is still present.
+        let active = state
+            .tabs
+            .get(state.active_tab)
+            .and_then(|tab| tab.path.as_ref())
+            .and_then(|path| self.editor.find_tab_with_path(path))
+            .unwrap_or(state.active_tab);
+        if active < self.editor.tab_count() {
+            self.editor.select(active);
         }
+        self.queue_saved_folders(&state.explorer);
         if let Some(view) = sidebar_view_from_label(&state.sidebar_view)
             // A CodeQL view saved before the extension was disabled restores
             // to the Explorer rather than to a side bar with no icon.
@@ -549,73 +562,55 @@ impl App {
         let Some(file) = self.saved_session_path() else {
             return Ok(());
         };
-        // A tab closed since the last tick still holds the only copy of
-        // its file's marks.
+        // Finish an earlier checkpoint first, so its older marks cannot
+        // overwrite the session after a quick edit and quit.
+        self.finish_marks_writer();
+        self.marks_save_due = None;
         self.settle_bookmarks();
-        let mut state = self
+        let state = self
             .capture_session_state_with(false)
             .without_unsaved_text();
-        // A clean exit throws unsaved edits away (the prompt asked first),
-        // and the next launch opens the file as it is on disk: a mark that
-        // moved with those edits goes back to its line there. Each mark on
-        // an open file also keeps what its line reads there, for a launch
-        // that finds the file changed since (see
-        // `SessionState::relocate_bookmarks_on_disk`).
-        for (path, set) in state.bookmarks.iter_mut() {
-            let Some(source) = self
-                .bookmark_source(path)
-                .filter(|s| s.path.as_deref() == Some(path.as_path()))
-            else {
-                continue;
-            };
-            let disk;
-            let lines: &[String] = if source.dirty {
-                let Ok(bytes) = std::fs::read(path) else {
-                    continue;
-                };
-                // Decoded as the tab decoded it, or a UTF-16 file matches no
-                // line of its buffer.
-                let (text, _, _) = source.encoding.decode(&bytes);
-                disk = crate::widgets::editor::split_into_lines(&text);
-                *set = crate::widgets::editor::carry_marks(set, &source.lines, &disk);
-                &disk
-            } else {
-                &source.lines
-            };
-            let text = set
-                .iter()
-                .filter_map(|&line| Some((line, lines.get(line.checked_sub(1)?)?.clone())))
-                .collect();
-            state.bookmark_text.insert(path.clone(), text);
-        }
-        state.bookmarks.retain(|_, set| !set.is_empty());
-        state
-            .bookmark_text
-            .retain(|path, _| state.bookmarks.contains_key(path));
-        state.save(&file)
+        // Quit before the saved tabs came back: they are still the ones to
+        // reopen, not the blank one shown meanwhile.
+        let unread = matches!(self.saved_session, Some((_, true)));
+        let how = if unread && self.editor.is_blank_initial() {
+            MarkWrite::Marks
+        } else {
+            MarkWrite::Session
+        };
+        self.mark_snapshot(state).save(&file, how)
     }
 
     /// Read the session the last clean exit saved on a thread of its own,
     /// once the first frame is up, for [`Self::poll_saved_session`] to
-    /// apply. `tabs` false brings back only its bookmarks (hot exit
+    /// apply. `tabs` false brings back only marks and watches (hot exit
     /// restored the tabs). A file saved for another workspace is ignored,
     /// and so is a missing one: the first launch has none. The file stays,
     /// so a crash before the next clean exit still has it.
     pub(super) fn read_saved_session(&mut self, tabs: bool) {
-        let Some(path) = self.saved_session_path() else {
+        let Some(dir) = self.session_dir.clone() else {
             return;
         };
         let root = self.workspace_root().to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
+        // Back in a workspace just left, its marks may still be on their way
+        // to the file. A later read waits for this one, and so for them too.
+        let (over, wait_over) = std::sync::mpsc::channel::<()>();
+        let written = self.marks_written.replace(wait_over);
         crate::startup_gate::spawn_after_first_frame(move || {
+            if let Some(written) = written {
+                let _ = written.recv();
+            }
+            drop(over);
+            let path = crate::session_state::saved_path(&dir, &root);
             if let Ok(mut state) = crate::session_state::SessionState::load(&path)
                 && state.is_of(&root)
             {
-                state.relocate_bookmarks_on_disk();
+                state.relocate_marks_on_disk();
                 let _ = tx.send(state);
             }
         });
-        self.saved_session = Some((rx, tabs));
+        self.saved_session = Some((rx, tabs && self.restore_editors));
     }
 
     /// Apply the saved session once it is read (see
@@ -624,28 +619,153 @@ impl App {
     /// or one the user opened first, is not covered over. Returns whether
     /// anything changed, for a redraw.
     pub(super) fn poll_saved_session(&mut self) -> bool {
+        if !matches!(self.saved_folders, None | Some(SavedFolders::Unread(_))) {
+            return self.poll_saved_folders();
+        }
         let Some((rx, tabs)) = self.saved_session.as_ref() else {
             return false;
         };
-        let state = match rx.try_recv() {
+        let mut state = match rx.try_recv() {
             Ok(state) => state,
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.saved_session = None;
-                return false;
+                self.early_clears = Default::default();
+                return self.launch_with_marks_read();
             }
         };
         let tabs = *tabs;
         self.saved_session = None;
-        if tabs && self.editor.is_blank_initial() && !state.tabs.is_empty() {
+        self.settle_marks_base(&mut state);
+        let restore = tabs && self.editor.is_blank_initial();
+        let mut early = self.take_early_marks();
+        if restore && !state.tabs.is_empty() {
             // No unsaved text, so nothing is left over to keep.
             let _ = self.apply_session_state(&state);
             self.sync_open_file_poll_mtime();
+            // The blank tab was replaced, and held none.
+            early.tabs.clear();
         } else {
+            if restore {
+                // An Explorer-only session has no tabs to reopen.
+                self.queue_saved_folders(&state.explorer);
+            }
             self.restore_bookmarks_everywhere(&state.bookmarks);
-            self.carry_saved_marks_onto_unsaved_tabs(&state.bookmarks);
+            self.restore_debug_marks(&state);
+            self.carry_saved_marks_onto_unsaved_tabs(&state.bookmarks, &state.breakpoints);
         }
+        self.add_early_marks(early);
+        self.launch_with_marks_read();
         true
+    }
+
+    fn launch_with_marks_read(&mut self) -> bool {
+        let Some(launch) = self.launch_after_marks.take() else {
+            return false;
+        };
+        launch(self);
+        true
+    }
+
+    fn queue_saved_folders(&mut self, state: &crate::session_state::ExplorerState) {
+        self.saved_folders = (!state.is_empty()).then(|| SavedFolders::Waiting(state.clone()));
+    }
+
+    /// The Explorer's open folders, or the saved ones it is about to open.
+    fn folders_to_save(&self) -> crate::session_state::ExplorerState {
+        match &self.saved_folders {
+            Some(
+                SavedFolders::Waiting(saved)
+                | SavedFolders::Reading { saved, .. }
+                | SavedFolders::Unread(saved),
+            ) if self.tree.can_restore_folders() => saved.clone(),
+            _ => self.tree.capture_folders(),
+        }
+    }
+
+    /// Put the folders a relaunch handed over in the saved session: until
+    /// they are open, the handoff file holds the only copy.
+    pub(super) fn save_pending_folders(&self) -> Result<()> {
+        // Asked first: finding the path reads the disk, before the first frame
+        // when the relaunch has no folders to open.
+        if self.saved_folders.is_none() {
+            return Ok(());
+        }
+        let Some(path) = self.saved_session_path() else {
+            return Ok(());
+        };
+        // The marks go into the same file, from other crofts too.
+        let _turn = crate::session_state::hold_for_update(&path)?;
+        let mut state = crate::session_state::SessionState::load(&path)
+            .ok()
+            .filter(|state| state.is_of(self.workspace_root()))
+            .unwrap_or_else(|| {
+                self.capture_session_state_with(false)
+                    .without_unsaved_text()
+                    .without_marks()
+            });
+        state.explorer = self.folders_to_save();
+        state.save(&path)
+    }
+
+    fn poll_saved_folders(&mut self) -> bool {
+        use crate::jobs::Poll;
+        if self.workspace_load.is_some() {
+            return false;
+        }
+        match self.saved_folders.take() {
+            Some(SavedFolders::Waiting(state)) => {
+                if self.tree.can_restore_folders() {
+                    match self.tree.prepare_folders(state.clone()) {
+                        Ok(job) => {
+                            self.saved_folders = Some(SavedFolders::Reading {
+                                saved: state,
+                                job,
+                                excludes: self.files_exclude.clone(),
+                            })
+                        }
+                        Err(error) => {
+                            crate::output::push(
+                                "Explorer",
+                                crate::output::OutputLevel::Warn,
+                                &error.to_string(),
+                            );
+                            self.saved_folders = Some(SavedFolders::Unread(state));
+                        }
+                    }
+                }
+                false
+            }
+            Some(SavedFolders::Reading {
+                saved,
+                job,
+                excludes,
+            }) => {
+                match job.poll() {
+                    Poll::Pending => {
+                        self.saved_folders = Some(SavedFolders::Reading {
+                            saved,
+                            job,
+                            excludes,
+                        });
+                    }
+                    Poll::Done(ready) if excludes == self.files_exclude => {
+                        if let Some(stamps) = self.tree.install_folders(ready) {
+                            self.fs_watch.seed_restored_folders(&self.tree, stamps);
+                            return true;
+                        }
+                    }
+                    // Read with excludes that have changed since.
+                    Poll::Done(_) => self.saved_folders = Some(SavedFolders::Waiting(saved)),
+                    Poll::Died => self.saved_folders = Some(SavedFolders::Unread(saved)),
+                }
+                false
+            }
+            unread_or_none => {
+                self.saved_folders = unread_or_none;
+                false
+            }
+        }
     }
 
     /// The saved marks sit on each file's lines on disk (a clean exit saves
@@ -654,6 +774,10 @@ impl App {
     pub(super) fn carry_saved_marks_onto_unsaved_tabs(
         &mut self,
         marks: &std::collections::HashMap<PathBuf, std::collections::BTreeSet<usize>>,
+        breakpoints: &std::collections::HashMap<
+            PathBuf,
+            Vec<crate::session_state::SavedBreakpoint>,
+        >,
     ) {
         let in_splits = self
             .editor_layout
@@ -663,16 +787,24 @@ impl App {
             let Some(path) = ed.path.clone().filter(|_| ed.dirty) else {
                 continue;
             };
-            let Some(set) = marks.get(&path) else {
+            let set = marks.get(&path);
+            let bps = breakpoints.get(&path);
+            if set.is_none() && bps.is_none() {
                 continue;
-            };
-            let Ok(bytes) = std::fs::read(&path) else {
+            }
+            let Ok(bytes) = crate::widgets::editor::read_regular_text_bytes(&path) else {
                 continue;
             };
             let (text, _, _) = ed.encoding.decode(&bytes);
             let disk = crate::widgets::editor::split_into_lines(&text);
-            let carried = crate::widgets::editor::carry_marks(set, &disk, &ed.lines);
-            ed.adopt_bookmarks(&path, Some(&carried));
+            if let Some(set) = set {
+                let carried = crate::widgets::editor::carry_marks(set, &disk, &ed.lines);
+                ed.adopt_bookmarks(&path, Some(&carried));
+            }
+            if let Some(bps) = bps {
+                let carried = crate::widgets::editor::carry_breakpoints(bps, &disk, &ed.lines);
+                ed.adopt_breakpoints(&path, &carried);
+            }
         }
     }
 
@@ -1362,7 +1494,7 @@ impl App {
         // saved in a background tab or an inactive split.
         for (path, ..) in &saved_paths {
             self.reload_config_for_path(path);
-            self.note_saved_file_for_project_check(path);
+            self.check_saved_file(path);
             self.invalidate_blame_for(path);
             self.refresh_dependencies_if_manifest(path);
         }
@@ -1499,15 +1631,7 @@ impl App {
             match self.editor.hex_save(force) {
                 Ok(SaveOutcome::Saved) => {
                     self.status = self.editor.status.clone();
-                    // Local history captures the new bytes like every
-                    // other successful save path (#191 review).
-                    if let Some(path) = self.editor.path.clone() {
-                        let seats = self.editor.provenance_to_record();
-                        let described = self.editor.bytes_for_disk();
-                        self.record_history_snapshot_of(&path, seats, described);
-                        self.invalidate_blame_for(&path);
-                        self.refresh_dependencies_if_manifest(&path);
-                    }
+                    self.after_write();
                 }
                 Ok(SaveOutcome::DiskConflict) => {
                     self.force_save_armed = true;
@@ -1543,13 +1667,7 @@ impl App {
             match self.editor.sheet_save(force && direct_save, direct_save) {
                 Ok(SaveOutcome::Saved) => {
                     self.status = self.editor.status.clone();
-                    if let Some(path) = self.editor.path.clone() {
-                        let seats = self.editor.provenance_to_record();
-                        let described = self.editor.bytes_for_disk();
-                        self.record_history_snapshot_of(&path, seats, described);
-                        self.invalidate_blame_for(&path);
-                        self.refresh_dependencies_if_manifest(&path);
-                    }
+                    self.after_write();
                 }
                 Ok(SaveOutcome::DiskConflict) => {
                     self.force_save_armed = true;
@@ -1624,6 +1742,17 @@ impl App {
                 self.open_save_as_prompt();
                 self.status = String::from(
                     "Shared file no longer exists on disk — use Save As to keep your edits",
+                );
+            } else if self
+                .editor
+                .path
+                .as_ref()
+                .is_some_and(|p| collab_file_key(&self.tree.root, p).is_none())
+            {
+                // Opened by a link from elsewhere: this tab is not the live
+                // copy, so its edits reach nobody.
+                self.status = String::from(
+                    "Shared file: only the session owner can save it (open it from the shared folder to edit it live)",
                 );
             } else {
                 self.status = String::from(
@@ -1785,7 +1914,7 @@ impl App {
                     lsp.save_doc(path.to_path_buf(), text);
                 }
                 self.reload_config_for_path(path);
-                self.note_saved_file_for_project_check(path);
+                self.check_saved_file(path);
                 self.invalidate_blame_for(path);
                 self.refresh_dependencies_if_manifest(path);
             }
@@ -1964,21 +2093,29 @@ impl App {
         self.save_with_encoding_inner(encoding_rs::UTF_8, force);
     }
 
+    /// What every save does once the active tab's file is written, whatever
+    /// view it was saved from: local history, checks, blame, dependencies.
+    fn after_write(&mut self) {
+        if let Some(path) = self.editor.path.clone() {
+            let seats = self.editor.provenance_to_record();
+            let described = self.editor.bytes_for_disk();
+            self.record_history_snapshot_of(&path, seats, described);
+            self.check_saved_file(&path);
+            self.invalidate_blame_for(&path);
+            self.refresh_dependencies_if_manifest(&path);
+        }
+    }
+
     /// Run the same post-write hooks for ordinary saves, explicit conflict
     /// overrides and changes of encoding. Each has committed the active tab.
     fn after_text_save(&mut self) {
         self.status = self.editor.status.clone();
-        if let Some(path) = self.editor.path.clone() {
+        if self.editor.path.is_some() {
             let active_buf = self.editor.tab_id;
             self.auto_format_save_queue
                 .retain(|(id, _, _)| *id != active_buf);
-            let seats = self.editor.provenance_to_record();
-            let described = self.editor.bytes_for_disk();
-            self.record_history_snapshot_of(&path, seats, described);
-            self.note_saved_file_for_project_check(&path);
-            self.invalidate_blame_for(&path);
-            self.refresh_dependencies_if_manifest(&path);
         }
+        self.after_write();
         self.lsp_notify_saved();
         self.reload_config_if_needed();
     }
@@ -2038,17 +2175,45 @@ impl App {
     /// to the session owner to write (see `save`).
     pub(super) fn owner_saves_active_file(&self) -> bool {
         self.is_collab_guest()
+            && self.collab.session.is_some()
             && self
                 .editor
                 .path
                 .as_ref()
-                .and_then(|p| collab_file_key(&self.tree.root, p))
-                .is_some_and(|file| {
-                    self.collab
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| !s.is_local_only(&file) && !s.owner_gone())
-                })
+                .is_some_and(|path| self.owner_saves(path))
+    }
+
+    /// Whether the session owner alone may write the file `path` leads to,
+    /// under any name it has: its name in the workspace, a link to it from
+    /// elsewhere, or the name another participant opened it by. True while
+    /// the link to the session is down.
+    fn owner_saves(&self, path: &Path) -> bool {
+        let root = &self.tree.root;
+        let spelled = collab_file_key(root, path);
+        let target = real_path(path);
+        let Some(session) = self.collab.session.as_ref() else {
+            return spelled.is_some() || target.starts_with(real_path(root));
+        };
+        if session.owner_gone() {
+            return false;
+        }
+        // A file no owner answered for is this guest's own to write.
+        spelled
+            .or_else(|| collab_file_key(&real_path(root), &target))
+            .is_some_and(|file| !session.is_local_only(&file))
+            || self.is_live_in_session(&target)
+    }
+
+    /// Whether a file being edited in this session is `target`, a path with
+    /// its links followed. Shared files go by the name they were opened by,
+    /// which can be a link.
+    fn is_live_in_session(&self, target: &Path) -> bool {
+        self.collab.session.as_ref().is_some_and(|session| {
+            session
+                .tracked_files()
+                .iter()
+                .any(|(file, live)| *live && real_path(&self.tree.root.join(file)) == target)
+        })
     }
 
     /// Report a failed explicit save. One that failed for want of
@@ -2222,7 +2387,7 @@ impl App {
         // The same follow-ups as every other save path.
         for (path, seats, described, text) in saved {
             self.reload_config_for_path(&path);
-            self.note_saved_file_for_project_check(&path);
+            self.check_saved_file(&path);
             self.approve_saved_edit(&path);
             if let Some(lsp) = self.lsp.manager.as_ref() {
                 lsp.save_doc(path.clone(), text);
@@ -2669,6 +2834,15 @@ impl App {
     pub(super) fn hot_exit_path(&self) -> Option<PathBuf> {
         let dir = self.hot_exit_dir.as_deref()?;
         Some(crate::hot_exit::own_path(dir, self.workspace_root()))
+    }
+
+    /// Back up what is unsaved now, however fresh, as croft ends without
+    /// asking about it. A quit that was answered has kept or dropped every edit
+    /// as told, so nothing is left to keep.
+    pub(super) fn keep_unsaved_for_next_launch(&mut self) {
+        if !self.quit && self.unsaved_stamp() != self.hot_exit_written {
+            self.write_hot_exit();
+        }
     }
 
     /// Write the hot-exit backup now (#862): every unsaved text buffer of
@@ -3183,7 +3357,7 @@ impl App {
         // The same follow-ups as every other save path.
         for (path, ..) in &saved {
             self.reload_config_for_path(path);
-            self.note_saved_file_for_project_check(path);
+            self.check_saved_file(path);
         }
         if let Some(lsp) = self.lsp.manager.as_ref() {
             for ((path, ..), text) in saved.iter().zip(saved_texts) {
@@ -3271,19 +3445,55 @@ impl App {
         });
     }
 
+    /// Whether the active tab's buffer may be written to `path`; the error
+    /// says why not. A file shared in this session
+    /// has one writer, its owner, and a file that is open elsewhere has its
+    /// own live text, which this buffer's must not be taken for.
+    fn may_save_as(&self, path: &Path) -> Result<(), String> {
+        let target = real_path(path);
+        if self.is_collab_guest() && self.owner_saves(path) {
+            return Err(String::from(
+                "Shared folder: only the session owner can save a file here",
+            ));
+        }
+        if self.editor.path.as_deref() == Some(path) {
+            return Ok(());
+        }
+        let open = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|group| group.editors.iter())
+            .filter(|e| e.tab_id != self.editor.tab_id)
+            .filter_map(|e| e.path.as_deref())
+            .any(|p| p == path || real_path(p) == target);
+        if open {
+            return Err(format!("{} is open in another tab", path.display()));
+        }
+        if self.is_live_in_session(&target) {
+            return Err(format!(
+                "{} is being edited in this session",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
     /// Write the active tab's buffer to `path` and move the tab there; the
     /// error says why not, with the tab left as it was.
     pub(super) fn save_as(&mut self, path: &Path) -> Result<(), String> {
         use crate::widgets::editor::SaveOutcome;
+        self.may_save_as(path)?;
+        let from = self.vim_buffer();
         let scope = path_scope_id(path);
         self.editor.save_cleanup = save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
         match self.editor.save_as(path) {
             Ok(SaveOutcome::Saved) => {
+                self.vim_rename_buffer(&from);
                 self.status = self.editor.status.clone();
                 let seats = self.editor.provenance_to_record();
                 let described = self.editor.bytes_for_disk();
                 self.record_history_snapshot_of(path, seats, described);
-                self.note_saved_file_for_project_check(path);
+                self.check_saved_file(path);
                 self.sync_open_file_poll_mtime();
                 if let Some(idx) = path.parent().and_then(|d| self.tree.index_of_dir(d)) {
                     self.tree.refresh_children(idx);
@@ -3302,6 +3512,15 @@ impl App {
             Err(e) => Err(format!("Save failed: {e}")),
         }
     }
+}
+
+/// The file `path` leads to, wherever a link or `..` puts it. One that does
+/// not exist yet is placed in its real folder.
+fn real_path(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .ok()
+        .or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)))
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// How long a format-on-save waits for the formatter before writing the

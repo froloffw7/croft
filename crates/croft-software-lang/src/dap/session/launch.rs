@@ -8,7 +8,8 @@ impl DapSession {
     /// Spawn the adapter, send `initialize`, and stash the breakpoints to push
     /// when the `initialized` event arrives. `adapter_*` describe how to launch
     /// the DAP adapter (e.g. the debug-venv python with `-m debugpy.adapter`);
-    /// `program`/`interpreter` describe the debuggee.
+    /// `program`/`interpreter` describe the debuggee. Its working directory
+    /// is the same workspace folder as the adapter’s (#1407).
     #[allow(clippy::too_many_arguments)]
     pub fn launch(
         adapter_program: &str,
@@ -23,7 +24,7 @@ impl DapSession {
             adapter_program,
             adapter_args,
             cwd,
-            launch_request(program, interpreter, stop_on_entry),
+            launch_request(program, interpreter, cwd, stop_on_entry),
             breakpoints,
         )
     }
@@ -40,14 +41,18 @@ impl DapSession {
         breakpoints: BTreeMap<PathBuf, Vec<SourceBreakpoint>>,
     ) -> Result<DapSession> {
         let transport = DapTransport::spawn(adapter_program, adapter_args, cwd)?;
-        transport.send(initialize_request(false))?;
+        let terminal_root = terminal_launch_root(&launch_request, cwd);
+        transport.send(initialize_request(false, terminal_root.is_some()))?;
         let attached = is_attach(&launch_request);
+        let no_debug = is_no_debug(&launch_request);
         let pytest_test = is_pytest_module_launch(&launch_request);
         transport.send(launch_request)?;
         let mut session = Self::new_with_transport(transport, breakpoints, None);
         session.attached = attached;
+        session.terminal_root = terminal_root;
         session.zero_based_completions = adapter_args.iter().any(|a| a.contains("debugpy"));
-        if pytest_test {
+        session.no_debug = no_debug;
+        if pytest_test && !no_debug {
             // #1397: pytest catches test assertions itself, so debugpy's
             // `userUnhandled` filter is what pauses at the failing assertion
             // in user code; `skip_pytest_system_exit` suppresses the trailing
@@ -70,7 +75,7 @@ impl DapSession {
         breakpoints: BTreeMap<PathBuf, Vec<SourceBreakpoint>>,
     ) -> Result<DapSession> {
         let transport = DapTransport::connect_tcp_once(host, port)?;
-        transport.send(initialize_request(false))?;
+        transport.send(initialize_request(false, false))?;
         transport.send(attach_request)?;
         let mut session = Self::new_with_transport(transport, breakpoints, None);
         session.attached = true;
@@ -118,12 +123,26 @@ impl DapSession {
             host.to_string(),
         ];
         let node_dir = crate::dap::install::node_bin_dir(node);
-        let transport =
-            DapTransport::connect_tcp_server(node, &args, cwd, host, port, node_dir.as_deref())?;
-        transport.send(initialize_request(true))?;
+        let terminal_root = terminal_launch_root(&start_request, cwd);
+        let transport = DapTransport::connect_tcp_server(
+            node,
+            &args,
+            cwd,
+            host,
+            port,
+            node_dir.as_deref(),
+            terminal_root.is_some(),
+        )?;
+        let terminal_root = terminal_root.filter(|_| may_start_programs(&transport));
+        transport.send(initialize_request(true, terminal_root.is_some()))?;
+        let attached = is_attach(&start_request);
+        let no_debug = is_no_debug(&start_request);
         transport.send(start_request)?;
         let mut session =
             Self::new_with_transport(transport, breakpoints, Some((host.to_string(), port)));
+        session.attached = attached;
+        session.terminal_root = terminal_root;
+        session.no_debug = no_debug;
         session.zero_based_completions = true;
         Ok(session)
     }
@@ -147,6 +166,7 @@ impl DapSession {
         let host = "127.0.0.1";
         let port = crate::dap::transport::free_port()?;
         let args = vec![String::from("dap"), format!("--listen={host}:{port}")];
+        let terminal_root = terminal_launch_root(&start_request, cwd);
         let transport =
             // delve runs `go build`: the Go croft found, put on its PATH
             // when croft's own does not reach it (#2807).
@@ -157,12 +177,17 @@ impl DapSession {
                 host,
                 port,
                 crate::proc::find::go_dir_off_path().as_deref(),
+                terminal_root.is_some(),
             )?;
-        transport.send(initialize_request(false))?;
+        let terminal_root = terminal_root.filter(|_| may_start_programs(&transport));
+        transport.send(initialize_request(false, terminal_root.is_some()))?;
         let attached = is_attach(&start_request);
+        let no_debug = is_no_debug(&start_request);
         transport.send(with_remote_output(start_request))?;
         let mut session = Self::new_with_transport(transport, breakpoints, None);
         session.attached = attached;
+        session.terminal_root = terminal_root;
+        session.no_debug = no_debug;
         session.build_dir = build_dir;
         Ok(session)
     }
@@ -180,8 +205,8 @@ impl DapSession {
         attach_request: Value,
         breakpoints: BTreeMap<PathBuf, Vec<SourceBreakpoint>>,
     ) -> Result<DapSession> {
-        let transport = DapTransport::connect_tcp(host, port)?;
-        transport.send(initialize_request(false))?;
+        let transport = DapTransport::connect_tcp(host, port, None)?;
+        transport.send(initialize_request(false, false))?;
         transport.send(attach_request)?;
         let mut session = Self::new_with_transport(transport, breakpoints, None);
         session.attached = true;
@@ -225,7 +250,7 @@ impl DapSession {
             goto_targets_pending: None,
             goto_state: GotoState::Idle,
             exception_filters: vec![String::from("uncaught")],
-            pending_raised: None,
+            pending_exceptions: ExceptionPrefs::default(),
             known_thread: None,
             capabilities: Value::Null,
             function_breakpoints: Vec::new(),
@@ -233,10 +258,23 @@ impl DapSession {
             data_breakpoints: Vec::new(),
             pending_data_info: std::collections::HashMap::new(),
             attached: false,
+            terminal_root: None,
+            terminal_panes: Vec::new(),
+            child_number: 0,
+            child_polled: 0,
+            child_gets_terminal: false,
+            terminal_slave: None,
+            workspace: None,
+            no_debug: false,
             skip_pytest_system_exit: false,
             pending_pytest_exception_stop: None,
             build_dir: None,
         }
+    }
+
+    /// Whether it was started in the workspace of `root`.
+    pub fn belongs_to(&self, root: &Path) -> bool {
+        self.workspace.as_deref().is_none_or(|own| own == root)
     }
 
     /// Ask the adapter to disconnect and terminate the debuggee. Sent to both the
@@ -251,9 +289,22 @@ impl DapSession {
         }
         let _ = self.transport.send(req);
         self.phase = SessionPhase::Terminated;
+        self.terminal_slave = None;
         self.exception_info_seq = None;
         self.pending_pytest_exception_stop = None;
     }
+}
+
+/// Whether the server at the other end of `transport` may have croft start a
+/// program in a terminal (#1032): only the adapter croft spawned may.
+fn may_start_programs(transport: &DapTransport) -> bool {
+    let proven = transport.proven_server.is_some();
+    if !proven {
+        crate::dap::log::log(
+            "another process may be behind the debug server's port; it gets no terminal",
+        );
+    }
+    proven
 }
 
 /// Whether `launch_request` runs the `pytest` module under debugpy (#1397).
