@@ -2653,6 +2653,8 @@ fn wheeling_a_tall_box_under_the_sticky_band_is_monotonic() {
         );
         prev = now;
     }
+}
+
 /// OSC 22: the Find bar's input rows are text fields, so over them the pointer
 /// is an I-beam; over its border, title and mode chips it is an arrow.
 #[test]
