@@ -274,6 +274,11 @@ impl FenceMachine {
     }
 }
 
+/// `«END»`, tolerating a wrapping backtick, spaces or a CR around it.
+fn is_end_line(line: &str) -> bool {
+    line.trim_matches(|c: char| c == '`' || c.is_whitespace()) == END_MARKER
+}
+
 /// How a fence marker starts, current or old.
 const MARKER_STARTS: [&str; 6] = ["«EDIT", "«NOTE", "«END", "<<<EDIT", "<<<NOTE", "<<<END"];
 
