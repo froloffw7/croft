@@ -141,6 +141,26 @@ impl FenceMachine {
                                         FenceEvent::EditEnd
                                     });
                                     self.state = FenceState::Outside;
+                                } else if looks_like_marker(&self.buf[..nl]) {
+                                    // A marker where the body should go on:
+                                    // the fence was not closed. Abort it. A
+                                    // valid header goes on to open its own
+                                    // block (the line stays for the Outside
+                                    // arm); anything else is reported and
+                                    // dropped.
+                                    let line = self.buf[..nl].trim_end_matches('\r').to_string();
+                                    if parse_header(&line).is_none()
+                                        && parse_note_header(&line).is_none()
+                                    {
+                                        events.push(FenceEvent::Malformed(line));
+                                        self.buf.drain(..=nl);
+                                    }
+                                    events.push(if is_note {
+                                        FenceEvent::NoteAbort
+                                    } else {
+                                        FenceEvent::EditAbort
+                                    });
+                                    self.state = FenceState::Outside;
                                 } else {
                                     // A complete body line: the held newline
                                     // is confirmed body, the line's own
@@ -156,13 +176,14 @@ impl FenceMachine {
                                 }
                             }
                             None => {
-                                if could_become_end(
-                                    self.buf
-                                        .trim_start_matches('`')
-                                        .trim_end_matches(|c: char| c == '`' || c.is_whitespace()),
-                                ) {
+                                if END_MARKER.starts_with(self.buf.as_str())
+                                    || looks_like_marker(&self.buf)
+                                    || MARKER_STARTS.iter().any(|m| m.starts_with(&self.buf))
+                                {
                                     // Could still become the terminator (or
-                                    // is it, pending its newline): wait.
+                                    // is it, pending its newline), or is a
+                                    // marker whose line must be judged whole:
+                                    // wait.
                                     break;
                                 }
                                 // Provably not the marker: stream it now.
@@ -221,6 +242,8 @@ impl FenceMachine {
                     let line = tail[last_start..].trim_end_matches('\r');
                     if parse_header(line).is_some() || parse_note_header(line).is_some() {
                         tail.truncate(last_start);
+                    } else if looks_like_marker(line) {
+                        events.push(FenceEvent::Malformed(line.to_string()));
                     }
                     if !tail.is_empty() {
                         events.push(FenceEvent::Commentary(tail));
@@ -251,25 +274,18 @@ impl FenceMachine {
     }
 }
 
-/// Whether streamed text so far could still turn into the terminator: a
-/// prefix of `«END»`.
-fn could_become_end(probe: &str) -> bool {
-    END_MARKER.starts_with(probe)
-}
-
 /// `«END»`, tolerating a wrapping backtick, spaces or a CR around it.
 fn is_end_line(line: &str) -> bool {
     line.trim_matches(|c: char| c == '`' || c.is_whitespace()) == END_MARKER
 }
 
+/// How a fence marker starts, current or old.
+const MARKER_STARTS: [&str; 6] = ["«EDIT", "«NOTE", "«END", "<<<EDIT", "<<<NOTE", "<<<END"];
+
 /// Whether `line` starts like a fence marker, current or old: such a line
 /// that did not parse is a protocol slip worth reporting, not prose.
 fn looks_like_marker(line: &str) -> bool {
-    ["EDIT", "NOTE", "END"].iter().any(|word| {
-        line.strip_prefix('«')
-            .or_else(|| line.strip_prefix("<<<"))
-            .is_some_and(|rest| rest.starts_with(word))
-    })
+    MARKER_STARTS.iter().any(|m| line.starts_with(m))
 }
 
 /// Parse an EDIT header into its [`FenceEvent::EditStart`]. Two forms:

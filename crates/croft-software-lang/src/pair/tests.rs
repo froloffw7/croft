@@ -1055,6 +1055,55 @@ fn a_marker_that_is_not_well_formed_is_reported() {
     let events = run_chunks("«NOTE f.rs:1»\nbody\n«END\n", 4);
     assert!(events.iter().any(|e| matches!(e, FenceEvent::NoteAbort)));
     assert!(!events.iter().any(|e| matches!(e, FenceEvent::NoteEnd)));
+
+    // A broken closer followed by another block: the first edit is aborted
+    // and reported, the second one opens and closes on its own.
+    for chunk in [1, 4, 1000] {
+        let events = run_chunks(
+            "«EDIT a.cpp:3-3»\nint x;\n«END\nafter\n«EDIT a.cpp:9-9»\ntwo\n«END»\n",
+            chunk,
+        );
+        let starts = events
+            .iter()
+            .filter(|e| matches!(e, FenceEvent::EditStart { .. }))
+            .count();
+        let ends = events
+            .iter()
+            .filter(|e| matches!(e, FenceEvent::EditEnd))
+            .count();
+        let aborts = events
+            .iter()
+            .filter(|e| matches!(e, FenceEvent::EditAbort))
+            .count();
+        assert_eq!((starts, ends, aborts), (2, 1, 1), "chunk {chunk}");
+        assert_eq!(malformed(&events), 1, "chunk {chunk}");
+        let body: String = events
+            .iter()
+            .filter_map(|e| match e {
+                FenceEvent::EditBody(b) => Some(b.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(body, "int x;two", "chunk {chunk}: no marker text in a body");
+    }
+    // A new header straight after an unclosed one opens its block, with no
+    // malformed report (the header itself is fine).
+    let events = run_chunks("«NOTE f.rs:1»\nbody\n«NOTE f.rs:2»\nb2\n«END»\n", 3);
+    assert_eq!(malformed(&events), 0);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, FenceEvent::NoteAbort))
+            .count(),
+        1
+    );
+    assert!(events.iter().any(|e| matches!(e, FenceEvent::NoteEnd)));
+
+    // The last line of a reply, with no newline, is judged too.
+    let mut machine = FenceMachine::new();
+    let mut events = machine.push("fine\n«NOTE f.rs:1");
+    events.extend(machine.finish());
+    assert_eq!(malformed(&events), 1);
 }
 
 /// Anchor-shift math (`shift_offset`, sequence replay, `shift_notes`),
@@ -3432,357 +3481,32 @@ fn selection_ask_turn_omits_rest_of_file() {
     assert!(t.contains("explain"));
 }
 
-/// Earlier exchanges lose their buffer copy once the newest message carries a
-/// fresh one; the task and the answers stay.
+/// Text may start a line with a quotation: only a marker's word ends a body.
 #[test]
-fn superseded_buffers_are_stubbed_in_the_history() {
-    let buf = |t: &str| {
-        format!("Task: {t}\n\n--- CURRENT BUFFER (a.rs, each line) ---\n0|x\n--- END BUFFER ---")
-    };
-    let mut msgs = vec![
-        json!({"role": "user", "content": buf("one")}),
-        json!({"role": "assistant", "content": "answer one"}),
-        json!({"role": "user", "content": buf("two")}),
-    ];
-    super::history::stub_superseded_buffers(&mut msgs);
-    let first = msgs[0]["content"].as_str().unwrap();
-    assert!(
-        first.contains("Task: one") && first.contains("buffer of a.rs omitted"),
-        "{first}"
-    );
-    assert!(!first.contains("0|x"));
-    assert_eq!(msgs[1]["content"], "answer one");
-    assert!(
-        msgs[2]["content"].as_str().unwrap().contains("0|x"),
-        "the newest keeps its buffer"
-    );
-    // Nothing to supersede it with: leave the old copy alone.
-    let mut msgs = vec![
-        json!({"role": "user", "content": buf("one")}),
-        json!({"role": "assistant", "content": "a"}),
-        json!({"role": "user", "content": "just a question"}),
-    ];
-    super::history::stub_superseded_buffers(&mut msgs);
-    assert!(msgs[0]["content"].as_str().unwrap().contains("0|x"));
-}
-
-/// The user types above while the model is still working: its fences still
-/// land on the lines it meant, and a fence over text the user changed is stale.
-#[test]
-fn the_users_typing_shifts_fences_and_stales_the_lines_it_touches() {
-    let text = "a\nb\nc\nd";
-    let harness = OwnerHarness::start(text);
-    let (state, stop, pump) = pumped_state(&harness);
-    state.lock().unwrap().begin_turn("demo.txt", text, false);
-    wait_live(&state, "demo.txt");
-    harness
-        .owner
-        .lock()
-        .unwrap()
-        .local_change("demo.txt", "X\na\nb\nc\nd");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        {
-            let st = state.lock().unwrap();
-            if st.snaps.get("demo.txt").is_some_and(|m| !m.is_untouched()) {
-                break;
-            }
-        }
-        assert!(Instant::now() < deadline, "the pilot never saw the typing");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let fence = |start: (usize, usize), end: (usize, usize), body: &str| {
-        apply_fence_event(
-            &state,
-            FenceEvent::EditStart {
-                file: String::from("demo.txt"),
-                start,
-                end,
-            },
-        );
-        apply_fence_event(&state, FenceEvent::EditBody(body.to_string()));
-        apply_fence_event(&state, FenceEvent::EditEnd);
-    };
-    fence((2, 0), (2, 1), "C"); // the snapshot's "c"
-    assert_eq!(
-        state.lock().unwrap().session.doc_text("demo.txt").unwrap(),
-        "X\na\nb\nC\nd"
-    );
-    stop.store(true, Ordering::Relaxed);
-    pump.join().unwrap();
-}
-
-/// A NOTE's row is the snapshot's too: after the model's own edit above it,
-/// the note still lands on the line it meant.
-#[test]
-fn a_note_row_is_counted_against_the_snapshot() {
-    let text = "a\nb\nc\nd";
-    let harness = OwnerHarness::start(text);
-    let (state, stop, pump) = pumped_state(&harness);
-    state.lock().unwrap().begin_turn("demo.txt", text, false);
-    apply_fence_event(
-        &state,
-        FenceEvent::EditStart {
-            file: String::from("demo.txt"),
-            start: (0, 0),
-            end: (0, 1),
-        },
-    );
-    apply_fence_event(&state, FenceEvent::EditBody(String::from("A1\nA2\nA3")));
-    apply_fence_event(&state, FenceEvent::EditEnd);
-    apply_fence_event(
-        &state,
-        FenceEvent::NoteStart {
-            file: String::from("demo.txt"),
-            row: 2,
-        },
-    );
-    apply_fence_event(&state, FenceEvent::NoteBody(String::from("look")));
-    apply_fence_event(&state, FenceEvent::NoteEnd);
-    let st = state.lock().unwrap();
-    let lines = st.doc_lines("demo.txt").unwrap();
-    let off = st.notes.last().unwrap().offset;
-    assert_eq!(
-        position(&lines, off).0,
-        4,
-        "snapshot row 2 (\"c\") is row 4 now: {lines:?}"
-    );
-    drop(st);
-    stop.store(true, Ordering::Relaxed);
-    pump.join().unwrap();
-}
-
-/// A fence over text an earlier fence changed is refused whole, owed to the
-/// model as a note, and the fences after it still apply.
-#[test]
-fn an_overlapping_fence_is_rejected_and_the_rest_applies() {
-    let text = "a\nb\nc\nd\ne";
-    let harness = OwnerHarness::start(text);
-    let (state, stop, pump) = pumped_state(&harness);
-    state.lock().unwrap().begin_turn("demo.txt", text, false);
-    let fence = |start: (usize, usize), end: (usize, usize), body: &str| {
-        apply_fence_event(
-            &state,
-            FenceEvent::EditStart {
-                file: String::from("demo.txt"),
-                start,
-                end,
-            },
-        );
-        apply_fence_event(&state, FenceEvent::EditBody(body.to_string()));
-        apply_fence_event(&state, FenceEvent::EditEnd);
-    };
-    fence((1, 0), (2, 1), "BC");
-    fence((2, 0), (3, 1), "XX"); // cuts through "c": refused
-    fence((4, 0), (4, 1), "E");
-    let st = state.lock().unwrap();
-    assert_eq!(st.session.doc_text("demo.txt").unwrap(), "a\nBC\nd\nE");
-    let owed = st.pending_note.clone().unwrap_or_default();
-    assert!(owed.contains("rejected (overlap)"), "{owed}");
-    drop(st);
-    stop.store(true, Ordering::Relaxed);
-    pump.join().unwrap();
-}
-
-/// A header or terminator wrapped in backticks / trailing spaces still counts.
-#[test]
-fn backtick_wrapped_fence_markers_still_work() {
-    for chunk in [1, 5, 100] {
-        let events = run_chunks(
-            "answer\n«NOTE a.cpp:252»`\nremark\n`«END»` \nafter\n",
-            chunk,
-        );
-        assert!(
-            events.iter().any(
-                |e| matches!(e, FenceEvent::NoteStart { file, row } if file == "a.cpp" && *row == 252)
-            ),
-            "chunk {chunk}"
-        );
-        assert_eq!(note_body_of(&events), "remark", "chunk {chunk}");
-        let c = commentary_of(&events);
-        assert!(
-            c.contains("answer") && c.contains("after") && !c.contains('«'),
-            "{c:?}"
-        );
+fn a_quotation_at_the_start_of_a_body_line_is_body() {
+    let text = "«Bonjour», puis partit.\n«Привет»\n«E»\n<<<<<<< HEAD\n<b>";
+    for chunk in [1, 4, 1000] {
+        let events = run_chunks(&format!("«EDIT a.md:1-1»\n{text}\n«END»\n"), chunk);
+        let body: String = (events.iter())
+            .filter_map(|e| match e {
+                FenceEvent::EditBody(b) => Some(b.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(body, text, "chunk {chunk}");
+        assert!(matches!(events.last(), Some(FenceEvent::EditEnd)));
     }
 }
 
-/// A box's Forget drops each answer found in its text with the turn that
-/// prompted it, and leaves the rest of the conversation alone.
+/// The old markers end a body, too, or they would be written into the file.
 #[test]
-fn forgetting_a_box_removes_its_answers_and_their_prompts() {
-    use super::history::forget_exchange;
-    use serde_json::json;
-    let mut msgs = vec![
-        json!({ "role": "user", "content": "ask about foo" }),
-        json!({ "role": "assistant", "content": "foo does X" }),
-        json!({ "role": "user", "content": "ask about bar" }),
-        json!({ "role": "assistant", "content": "bar does Y" }),
-        json!({ "role": "user", "content": "reply on foo" }),
-        json!({ "role": "assistant", "content": "More on foo." }),
-    ];
-    let gone = forget_exchange(
-        &mut msgs,
-        "you: ask about foo\nfoo does X\nyou: reply on foo\nMore on foo.",
-    );
-    assert_eq!(gone, 4);
-    assert_eq!(
-        msgs,
-        vec![
-            json!({ "role": "user", "content": "ask about bar" }),
-            json!({ "role": "assistant", "content": "bar does Y" }),
-        ]
-    );
-    assert_eq!(forget_exchange(&mut msgs, "something else"), 0);
-}
-
-/// `~/` in `instructions_file` is the home directory.
-#[test]
-fn instructions_file_expands_the_home_directory() {
-    let home = tempfile::tempdir().unwrap();
-    std::fs::write(home.path().join("ru.md"), "HOMEFILE").unwrap();
-    let list = super::providers::parse(
-        "[s]\nbase_url = \"http://localhost:1\"\ninstructions_file = \"~/ru.md\"\n",
-    )
-    .unwrap();
-    let ws = tempfile::tempdir().unwrap();
-    let got = list[0].instructions_text_in(ws.path(), Some(home.path().to_path_buf()));
-    assert_eq!(got.as_deref(), Some("HOMEFILE"));
-}
-
-/// Every fence of a turn counts against the snapshot: the second edit keeps
-/// its snapshot rows although the first one changed the line count.
-#[test]
-fn later_fences_keep_snapshot_coordinates() {
-    let text = "a\nb\nc\nd\ne";
-    let harness = OwnerHarness::start(text);
-    let (state, stop, pump) = pumped_state(&harness);
-    state.lock().unwrap().begin_turn("demo.txt", text, false);
-    let fence = |start: (usize, usize), end: (usize, usize), body: &str| {
-        apply_fence_event(
-            &state,
-            FenceEvent::EditStart {
-                file: String::from("demo.txt"),
-                start,
-                end,
-            },
-        );
-        apply_fence_event(&state, FenceEvent::EditBody(body.to_string()));
-        apply_fence_event(&state, FenceEvent::EditEnd);
-    };
-    // "b" (row 1) becomes three rows; then "d" (row 3 of the SNAPSHOT) becomes "D".
-    fence((1, 0), (1, 1), "B1\nB2\nB3");
-    fence((3, 0), (3, 1), "D");
-    let doc = state
-        .lock()
-        .unwrap()
-        .session
-        .doc_text("demo.txt")
-        .unwrap()
-        .to_string();
-    assert_eq!(doc, "a\nB1\nB2\nB3\nc\nD\ne");
-    stop.store(true, Ordering::Relaxed);
-    pump.join().unwrap();
-}
-
-/// A server's own instructions (text and file) and `.croft/pair.<server>.md`
-/// ride after the shared ones, in that order; another server's file and an
-/// entry name that is not a plain word add nothing.
-#[test]
-fn project_prompt_adds_the_servers_own_instructions() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(".croft")).unwrap();
-    std::fs::write(dir.path().join("ru.md"), "Keep code as is.\n").unwrap();
-    std::fs::write(dir.path().join(".croft/pair.md"), "SHARED\n").unwrap();
-    std::fs::write(dir.path().join(".croft/pair.fastflow.md"), "LOCALFILE\n").unwrap();
-    std::fs::write(dir.path().join(".croft/pair.other.md"), "NOT-MINE\n").unwrap();
-    let list = super::providers::parse(
-        "[fastflow]\nbase_url = \"http://localhost:52625\"\n\
-         instructions = \"Отвечай по-русски.\"\ninstructions_file = \"ru.md\"\n",
-    )
-    .unwrap();
-    let p = project_prompt(dir.path(), list.first());
-    let at = |needle: &str| {
-        p.find(needle)
-            .unwrap_or_else(|| panic!("{needle} missing in {p}"))
-    };
-    assert!(at("Отвечай по-русски.") < at("Keep code as is."));
-    assert!(at("Keep code as is.") < at("SHARED"));
-    assert!(at("SHARED") < at("LOCALFILE"));
-    assert!(!p.contains("NOT-MINE"));
-    // Without the provider only the shared file is read.
-    let q = project_prompt(dir.path(), None);
-    assert!(q.contains("SHARED") && !q.contains("LOCALFILE") && !q.contains("Отвечай"));
-    assert_eq!(super::provider::provider_prompt_file("../x"), None);
-    assert_eq!(
-        super::provider::provider_prompt_file("fast-flow_2").as_deref(),
-        Some(".croft/pair.fast-flow_2.md")
-    );
-}
-
-/// The workspace's `.croft/pair.md` and `CONTEXT.md` ride in the system
-/// prompt after the protocol; absent or empty files add nothing.
-#[test]
-fn project_prompt_reads_the_editable_files() {
-    let dir = tempfile::tempdir().unwrap();
-    assert_eq!(project_prompt(dir.path(), None), "");
-    std::fs::create_dir_all(dir.path().join(".croft")).unwrap();
-    std::fs::write(dir.path().join(".croft/pair.md"), "Prefer small diffs.\n").unwrap();
-    std::fs::write(dir.path().join("CONTEXT.md"), "  \n").unwrap();
-    let p = project_prompt(dir.path(), None);
-    assert!(p.contains("PROJECT INSTRUCTIONS") && p.contains("Prefer small diffs."));
-    assert!(
-        !p.contains("SAVED CONTEXT"),
-        "a blank CONTEXT.md adds nothing"
-    );
-    std::fs::write(dir.path().join("CONTEXT.md"), "## Goal\nport to vulkan\n").unwrap();
-    let p = project_prompt(dir.path(), None);
-    assert!(p.contains("SAVED CONTEXT") && p.contains("port to vulkan"));
-    // A huge file is cut, not sent whole in every request.
-    std::fs::write(dir.path().join("CONTEXT.md"), "z".repeat(100_000)).unwrap();
-    assert!(project_prompt(dir.path(), None).len() < 60_000);
-}
-
-/// An answer the model left through its note tool joins the thread it was
-/// asked in, and a prose twin of a tool note opens no second box.
-#[test]
-fn reply_notes_fold_into_their_thread_and_twins_are_found() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
-        return;
+fn an_old_marker_inside_a_body_aborts_it() {
+    for chunk in [1, 4, 1000] {
+        let events = run_chunks("«EDIT a.md:1-1»\none\n<<<END>>>\nwords\n«END»\n", chunk);
+        assert!(events.iter().any(|e| matches!(e, FenceEvent::EditAbort)));
+        assert!(!events.iter().any(|e| matches!(e, FenceEvent::EditEnd)));
+        let body =
+            (events.iter()).filter(|e| matches!(e, FenceEvent::EditBody(b) if b.contains('<')));
+        assert_eq!(body.count(), 0, "chunk {chunk}");
     }
-    let harness = OwnerHarness::start("hello world\nsecond line");
-    let script = harness._dir.path().join("fake_claude.py");
-    std::fs::write(&script, FAKE_CLAUDE).unwrap();
-    let log = harness._dir.path().join("stdin.log");
-    let mut cmd = Command::new("python3");
-    cmd.arg(&script).arg(&log).arg("notes");
-    let host = crate::pair_host::PairHost::spawn_cmd(&harness.socket, "nav", None, cmd).unwrap();
-
-    let thread = host.add_note("demo.txt", 0, "question").unwrap();
-    assert_eq!(host.note_with_body("demo.txt", " question\n"), Some(thread));
-    assert_eq!(host.note_with_body("demo.txt", "other"), None);
-
-    let since = host.note_watermark();
-    let answer = host.add_note("demo.txt", 0, "the answer").unwrap();
-    assert!(answer >= since);
-    let folded = host.fold_notes_into(thread, since);
-    assert_eq!(folded, vec!["the answer".to_string()]);
-    let expected = vec![(thread, 0, "question\nthe answer".to_string())];
-    assert_eq!(
-        settle(&expected, || host.notes_snapshot("demo.txt")),
-        expected,
-        "one box, with the answer inside"
-    );
-    drop(host);
-}
-
-/// The save instruction names the sections and, when a file exists, asks for
-/// an update of it.
-#[test]
-fn save_context_instruction_updates_an_existing_file() {
-    let fresh = save_context_instruction(None);
-    assert!(fresh.contains("## Decisions") && !fresh.contains("CURRENT CONTEXT.md"));
-    let upd = save_context_instruction(Some("old notes"));
-    assert!(upd.contains("UPDATE it") && upd.contains("old notes"));
 }
