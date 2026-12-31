@@ -76,6 +76,7 @@ mod viewers;
 mod vim_marks;
 mod vim_ops;
 mod vim_repeat;
+mod wanted_viewers;
 mod welcome;
 mod welcome_screen;
 mod workbench;
@@ -1714,8 +1715,6 @@ pub struct App {
     /// Where the mouse pointer last was, for re-deciding its shape after a
     /// redraw that moved things under it with no mouse event (`Ctrl+J`).
     pointer_pos: Option<(u16, u16)>,
-    /// Where the mouse pointer last was, for re-deciding its shape after a
-    /// redraw that moved things under it with no mouse event (`Ctrl+J`).
     /// The tab a tab-strip mouse binding was clicked on (#1427), set only
     /// for that dispatch and taken by `run_command` as it starts, so only
     /// the directly bound command sees it: a command it runs in turn (an
@@ -2302,6 +2301,8 @@ pub struct App {
     /// The unsaved cells of an extension's tables that croft last ended with,
     /// until those are open again.
     unopened_tables: Vec<ext_tables::UnopenedTables>,
+    /// The extensions offered for a file only they can show. Each is once.
+    offered_viewers: std::collections::BTreeSet<&'static str>,
     /// Channel to the background search worker. Each keystroke or toggle
     /// flip pushes a `(query, opts)` request here; the worker debounces
     /// and runs `search_workspace` off the UI thread.
@@ -2563,6 +2564,9 @@ pub struct App {
     /// An unsaved-changes prompt (#862) waiting on S / D / Esc, holding what
     /// it goes on to do. While `Some`, the modal eats every key and click.
     pending_unsaved: Option<UnsavedExit>,
+    /// An exit that goes ahead once extensions have saved the tables they show
+    /// (#3095). Work goes on meanwhile.
+    exit_after_saves: Option<save_restore::ExitAfterSaves>,
     /// A save that would lose characters or bytes to the file's encoding
     /// (#1053), waiting on S / Esc. While `Some`, the modal eats every key
     /// and click, so a second Cmd+S can no longer write it.
@@ -4559,6 +4563,7 @@ impl App {
             ),
             table_asks: Vec::new(),
             unopened_tables: Vec::new(),
+            offered_viewers: Default::default(),
             search_query_tx,
             search_refresh: search_refresh::SearchRefresh::default(),
             search_results_rx,
@@ -4649,6 +4654,7 @@ impl App {
             scm_after_format_save: None,
             pending_revert_hunk: None,
             pending_unsaved: None,
+            exit_after_saves: None,
             pending_lossy_save: None,
             remote_handoff_ok: None,
             hot_exit_dir: data_dir.as_deref().map(|dir| dir.join("hot-exit")),
@@ -6319,7 +6325,7 @@ pub fn run(
             if !held {
                 // Kept: it holds the only copy of cells not put back.
                 app.status = format!(
-                    "Some unsaved xlsx cells could not be restored; the session is kept at {}",
+                    "Some unsaved cells could not be restored; the session is kept at {}",
                     session_path.display()
                 );
             }
@@ -6506,12 +6512,9 @@ pub fn run(
         use std::io::Write;
         let mut out = stdout();
         out.write_all(&set_title_seq("")).ok();
-        // Hand the pointer back as the arrow it was before croft.
+        // Give the pointer back: an arrow set here would stay over the shell.
         if app.pointer_shapes {
-            out.write_all(
-                &crate::pointer_shape::PointerShape::Arrow.set_sequence(app.pointer_shape_names),
-            )
-            .ok();
+            out.write_all(crate::pointer_shape::RESET_SEQUENCE).ok();
         }
         // Revert the host terminal's default colors (OSC 110/111, plus the
         // iTerm2 sRGB override where present) so the user's shell after
