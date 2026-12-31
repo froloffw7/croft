@@ -416,7 +416,7 @@ mod tests {
             assert!(seen.insert(key), "duplicate help key: {key}");
             assert!(setting(key).is_some(), "help for unknown setting: {key}");
         }
-        assert_eq!(seen.len(), 85);
+        assert_eq!(seen.len(), 84);
     }
 
     /// An optional setting is `null` by default and a declared optional
