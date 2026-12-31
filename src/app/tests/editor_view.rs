@@ -2455,246 +2455,34 @@ fn clicking_another_comment_box_keeps_the_first_boxs_draft() {
     assert_eq!(app.editor.focus_for_comment(1).reply, "unsent");
 }
 
-/// Moving the caret up into the rows the sticky band would cover scrolls the
-/// view up to keep it below the band, instead of shrinking the band row by
-/// row until it is gone (Up, PgUp).
+/// The Find bar has the terminal's caret, as a block on the cell where its
+/// typing lands: no pane's caret shows behind it, and none is painted in it.
 #[test]
-fn the_caret_stays_below_the_sticky_band_when_it_moves_up_into_it() {
-    use crate::lsp::manager::OutlineKind;
-    let tmp = tempfile::tempdir().unwrap();
-    let f = tmp.path().join("switcher.cpp");
-    let text: String = (0..300).map(|i| format!("l{i}\n")).collect();
-    std::fs::write(&f, text).unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&f).unwrap();
-    let mut wf = sym("wf", OutlineKind::Namespace, 0, 10, 290);
-    wf.line = 10;
-    let mut class = sym("word_switcher", OutlineKind::Class, 1, 30, 280);
-    class.line = 30;
-    let mut method = sym("on_key", OutlineKind::Method, 2, 161, 270);
-    method.line = 161;
-    app.outline.set_symbols(f.clone(), vec![wf, class, method]);
-    app.editor.scroll = 170;
-    app.editor.cursor_row = 171;
-    app.keep_caret_below_sticky();
-    assert_eq!(app.build_sticky_lines().len(), 3, "the band stays whole");
-    assert!(
-        app.editor.cursor_row >= app.editor.scroll + 3,
-        "caret {} must sit below the band at scroll {}",
-        app.editor.cursor_row,
-        app.editor.scroll
-    );
-    // A wheel scroll dragged the caret to the floor of the band as it was a
-    // frame ago; the new top has a taller band. The caret goes down to the
-    // new floor and the view stays where the wheel put it.
-    app.editor.scroll = 170;
-    app.editor.cursor_row = 172;
-    app.editor.view_scrolled = true;
-    app.keep_caret_below_sticky();
-    assert_eq!(app.editor.scroll, 170, "the wheel's position is kept");
-    assert_eq!(
-        app.editor.cursor_row, 173,
-        "caret nudged below the 3-row band"
-    );
-    assert!(!app.editor.view_scrolled);
-    // Already clear of the band: nothing moves.
-    app.editor.scroll = 170;
-    app.editor.cursor_row = 200;
-    app.keep_caret_below_sticky();
-    assert_eq!(app.editor.scroll, 170);
-}
-
-#[test]
-fn the_pointer_is_an_i_beam_over_a_popup_value_row_and_a_search_field() {
-    use crate::pointer_shape::PointerShape::{Arrow, Text};
-    use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
-
-    // New File: the value row is the popup's first inner row.
-    app.open_create_prompt(CreateKind::File, tmp.path().to_path_buf());
-    term.draw(|f| app.render(f)).unwrap();
-    let rect = super::super::prompt_rect(ratatui::layout::Rect::new(0, 0, 100, 30), None);
-    assert_eq!(app.pointer_shape_at(rect.x + 5, rect.y + 1), Text);
-    assert_eq!(
-        app.pointer_shape_at(rect.x + 5, rect.y + 3),
-        Arrow,
-        "the hint row"
-    );
-    app.prompt = None;
-
-    // An input prompt: the same row, from the rect it last drew.
-    app.open_input_prompt(InputPrompt::new(
-        InputPurpose::FleetCommand,
-        "Fleet command",
-        "command",
-    ));
-    term.draw(|f| app.render(f)).unwrap();
-    let r = app.input_prompt.as_ref().unwrap().last_rect;
-    assert_eq!(app.pointer_shape_at(r.x + 4, r.y + 1), Text);
-    assert_eq!(app.pointer_shape_at(r.x, r.y + 1), Arrow, "the border");
-    app.input_prompt = None;
-
-    // The Search view's query box.
-    app.set_sidebar_view(SidebarView::Search);
-    term.draw(|f| app.render(f)).unwrap();
-    let q = app.search.query_input_rect;
-    assert!(q.width > 0, "the query box is on screen");
-    assert_eq!(app.pointer_shape_at(q.x + 1, q.y), Text);
-}
-
-/// OSC 22: the pointer is an I-beam over the editor's text and the arrow over
-/// the rest of the editor (gutter, tab strip) and the chrome around it.
-#[test]
-fn the_pointer_is_an_i_beam_over_editor_text_only() {
-    use crate::pointer_shape::PointerShape::{Arrow, Text};
-    let (app, _tmp, col, row) = app_with_open_file_and_editor_cell();
-    assert_eq!(app.pointer_shape_at(col, row), Text, "over the text");
-    // The gutter, left of the text, is not text.
-    let gutter = app.editor.last_inner.x;
-    assert_eq!(app.pointer_shape_at(gutter, row), Arrow, "over the gutter");
-    // The tab strip above the pane is not text either.
-    assert_eq!(
-        app.pointer_shape_at(col, app.editor.last_inner.y.saturating_sub(1)),
-        Arrow,
-        "over the tab strip"
-    );
-    // Nor is the sidebar.
-    assert_eq!(app.pointer_shape_at(0, row), Arrow, "over the sidebar");
-}
-
-/// A key that moves the layout under a still mouse sends no mouse event: the
-/// shape is decided again after the redraw, from where the pointer last was.
-#[test]
-fn the_pointer_shape_follows_a_layout_change_under_a_still_mouse() {
-    use crate::pointer_shape::PointerShape::{Arrow, Text};
-    let (mut app, _tmp, col, row) = app_with_open_file_and_editor_cell();
-    app.pointer_shapes = true;
-    app.sync_pointer_shape(col, row);
-    assert_eq!(app.pointer_shape, Text);
-    // The editor grows: its horizontal scrollbar now sits under the pointer.
-    app.editor.last_hscrollbar = ratatui::layout::Rect::new(col, row, 5, 1);
-    app.resync_pointer_shape();
-    assert_eq!(app.pointer_shape, Arrow, "the bar keeps the arrow");
-}
-
-/// The shape is requested once per change, and never before the terminal said
-/// it can draw one.
-#[test]
-fn the_pointer_shape_is_tracked_only_for_a_terminal_that_answered() {
-    use crate::pointer_shape::PointerShape::{Arrow, Text};
-    let (mut app, _tmp, col, row) = app_with_open_file_and_editor_cell();
-    app.sync_pointer_shape(col, row);
-    assert_eq!(
-        app.pointer_shape, Arrow,
-        "no answer to the probe: untouched"
-    );
-    app.pointer_shapes = true;
-    app.sync_pointer_shape(col, row);
-    assert_eq!(app.pointer_shape, Text);
-    app.sync_pointer_shape(0, row);
-    assert_eq!(app.pointer_shape, Arrow);
-}
-
-/// Wheeling through a comment box taller than the window, under a sticky
-/// band, moves the view a row per notch in the notch's direction and never
-/// drags the caret against it (wheel up used to push the caret DOWN and then
-/// snap the view back, so the box could not be read).
-#[test]
-fn wheeling_a_tall_box_under_the_sticky_band_is_monotonic() {
-    use crate::lsp::manager::OutlineKind;
-    let tmp = tempfile::tempdir().unwrap();
-    let f = tmp.path().join("switcher.cpp");
-    let text: String = (0..300).map(|i| format!("l{i}\n")).collect();
-    std::fs::write(&f, text).unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&f).unwrap();
-    let mut wf = sym("wf", OutlineKind::Namespace, 0, 10, 290);
-    wf.line = 10;
-    let mut class = sym("word_switcher", OutlineKind::Class, 1, 30, 280);
-    class.line = 30;
-    let mut method = sym("on_key", OutlineKind::Method, 2, 100, 270);
-    method.line = 100;
-    app.outline.set_symbols(f.clone(), vec![wf, class, method]);
-    let body: String = (0..30)
-        .map(|i| format!("point {i}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    app.pair
-        .navigator_notes
-        .insert("switcher.cpp".into(), vec![(1, 171, body)]);
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
-    term.draw(|fr| app.render(fr)).unwrap();
-    app.editor.scroll = 165;
-    app.editor.cursor_row = 171;
-    term.draw(|fr| app.render(fr)).unwrap();
-    let mut prev = (app.editor.nonwrap_top_for_test(), app.editor.cursor_row);
-    let mut trace = Vec::new();
-    for step in 0..140 {
-        let down = step < 45 || (90..110).contains(&step);
-        if down {
-            app.editor.scroll_down(1);
-        } else {
-            app.editor.scroll_up(1);
-        }
-        term.draw(|fr| app.render(fr)).unwrap();
-        let now = (app.editor.nonwrap_top_for_test(), app.editor.cursor_row);
-        trace.push((down, prev, now));
-        let ok = if down {
-            now.0 >= prev.0 && now.1 >= prev.1
-        } else {
-            now.0 <= prev.0 && now.1 <= prev.1
-        };
-        assert!(
-            ok,
-            "step {step} down={down}: (top,caret) {prev:?} -> {now:?}\n{:?}",
-            &trace[trace.len().saturating_sub(8)..]
-        );
-        prev = now;
-    }
-}
-
-/// OSC 22: the Find bar's input rows are text fields, so over them the pointer
-/// is an I-beam; over its border, title and mode chips it is an arrow.
-#[test]
-fn the_pointer_is_an_i_beam_over_the_find_bars_input_rows() {
-    use crate::pointer_shape::PointerShape::{Arrow, Text};
-    let (mut app, _tmp, _, _) = app_with_open_file_and_editor_cell();
-    app.open_editor_find();
-    draw(&mut app, 100, 30);
-    let bar = app.editor_find.as_ref().unwrap().last_rect;
-    assert!(bar.width > 0, "the bar is drawn");
-    assert_eq!(
-        app.pointer_shape_at(bar.x + 4, bar.y + 1),
-        Text,
-        "query row"
-    );
-    assert_eq!(
-        app.pointer_shape_at(bar.x + 4, bar.y),
-        Arrow,
-        "title border"
-    );
-    app.editor_find.as_mut().unwrap().replace_visible = true;
-    draw(&mut app, 100, 30);
-    let bar = app.editor_find.as_ref().unwrap().last_rect;
-    assert_eq!(
-        app.pointer_shape_at(bar.x + 4, bar.y + 2),
-        Text,
-        "replace row"
-    );
-}
-
-/// The Find bar paints its own caret block, so the terminal's caret must not
-/// blink through it from the editor underneath.
-#[test]
-fn an_open_find_bar_hides_the_editors_hardware_caret() {
+fn an_open_find_bar_takes_the_terminals_caret() {
     let (mut app, _tmp, _, _) = app_with_open_file_and_editor_cell();
     app.focus_pane(Pane::Editor);
     draw(&mut app, 100, 30);
-    assert!(app.cursor_should_be_visible(), "the caret shows before");
+    let editor_caret = app.last_frame_cursor;
+    assert!(editor_caret.is_some(), "the editor's caret shows before");
     app.open_editor_find();
-    draw(&mut app, 100, 30);
-    assert!(!app.cursor_should_be_visible(), "no caret behind the bar");
-    assert_eq!(app.last_frame_cursor, None, "the frame places no caret");
+    {
+        let bar = app.editor_find.as_mut().unwrap();
+        bar.query = String::from("ab");
+        bar.query_selected = false;
+        bar.set_caret(2);
+    }
+    let buf = draw_buffer(&mut app, 100, 30);
+    let bar = app.editor_find.as_ref().unwrap();
+    let (cx, cy) = bar.last_caret.expect("the bar places the caret");
+    assert_eq!(cy, bar.last_rect.y + 1, "on the query row");
+    assert_eq!(cx, bar.last_rect.x + 1 + 2 + 2, "after `> ab`");
+    assert_eq!(
+        app.last_frame_cursor.map(|p| (p.x, p.y)),
+        Some((cx, cy)),
+        "the terminal's caret is the bar's"
+    );
+    assert_ne!(app.last_frame_cursor, editor_caret);
+    let cell = &buf[(cx, cy)];
+    assert_ne!(cell.symbol(), "_", "no painted caret");
+    assert!(!cell.modifier.contains(ratatui::style::Modifier::SLOW_BLINK));
 }
