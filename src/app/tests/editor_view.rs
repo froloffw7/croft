@@ -2684,3 +2684,17 @@ fn the_pointer_is_an_i_beam_over_the_find_bars_input_rows() {
         "replace row"
     );
 }
+
+/// The Find bar paints its own caret block, so the terminal's caret must not
+/// blink through it from the editor underneath.
+#[test]
+fn an_open_find_bar_hides_the_editors_hardware_caret() {
+    let (mut app, _tmp, _, _) = app_with_open_file_and_editor_cell();
+    app.focus_pane(Pane::Editor);
+    draw(&mut app, 100, 30);
+    assert!(app.cursor_should_be_visible(), "the caret shows before");
+    app.open_editor_find();
+    draw(&mut app, 100, 30);
+    assert!(!app.cursor_should_be_visible(), "no caret behind the bar");
+    assert_eq!(app.last_frame_cursor, None, "the frame places no caret");
+}
