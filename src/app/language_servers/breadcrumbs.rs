@@ -406,7 +406,7 @@ impl App {
 
     /// Refresh `self.editor.breadcrumbs` and `self.editor.sticky_lines` only
     /// when their inputs (active tab, path, owning root, view mode, outline
-    /// revision, caret/scroll) changed, avoiding per-frame path/symbol
+    /// revision, caret/scroll, folds) changed, avoiding per-frame path/symbol
     /// allocations and O(symbols) scans (#2062).
     pub(in crate::app) fn sync_breadcrumbs_and_sticky(&mut self) {
         let tab_id = self.editor.tab_id;
@@ -455,6 +455,7 @@ impl App {
             self.editor.breadcrumbs = self.build_breadcrumbs();
         }
         let scroll = self.editor.scroll as u32;
+        let folds = self.editor.wrap_fold_sig();
         let st_fresh = {
             let path = self.editor.path.as_deref();
             self.sticky_cache.as_ref().is_some_and(|k| {
@@ -463,6 +464,7 @@ impl App {
                     && k.non_text == non_text
                     && k.outline_rev == outline_rev
                     && k.scroll == scroll
+                    && k.folds == folds
             })
         };
         if !st_fresh {
@@ -472,6 +474,7 @@ impl App {
                 non_text,
                 outline_rev,
                 scroll,
+                folds,
             });
             self.editor.sticky_lines = self.build_sticky_lines();
         }
@@ -496,6 +499,7 @@ pub(in crate::app) struct StickyCacheKey {
     non_text: bool,
     outline_rev: Option<u64>,
     scroll: u32,
+    folds: u64,
 }
 
 /// The breadcrumb scope chain for the caret at (`line`, `col`): the indices
