@@ -335,13 +335,27 @@ impl App {
         // One row per header line: `namespace a::b {` comes from a server as
         // two nested symbols (`a` holding `b`) that name the same line, which
         // would pin it twice.
-        let mut lines: Vec<u32> = breadcrumb_symbol_chain(symbols, top, 0)
-            .into_iter()
-            .map(|i| symbols[i].line)
-            .filter(|&l| l < top)
-            .collect();
-        lines.dedup();
-        lines.truncate(STICKY_SCROLL_MAX);
+        //
+        // The band covers the top rows of the view, so a header sitting on
+        // one of them is hidden too and has to be pinned itself: measure the
+        // chain from the first row the band leaves visible, until the band
+        // and that row agree.
+        let mut lines: Vec<u32> = Vec::new();
+        for _ in 0..=STICKY_SCROLL_MAX {
+            let first = top + lines.len() as u32;
+            let mut next: Vec<u32> = breadcrumb_symbol_chain(symbols, first, 0)
+                .into_iter()
+                .map(|i| symbols[i].line)
+                .filter(|&l| l < first)
+                .collect();
+            next.dedup();
+            next.truncate(STICKY_SCROLL_MAX);
+            let settled = next.len() == lines.len();
+            lines = next;
+            if settled {
+                break;
+            }
+        }
         lines
     }
 
