@@ -350,6 +350,12 @@ impl App {
                 .collect();
             next.dedup();
             next.truncate(STICKY_SCROLL_MAX);
+            // Measured lower, a chain can lose scopes that end under the band.
+            // They are still in view, so keep them instead of flipping between
+            // the two bands.
+            if next.len() < lines.len() {
+                break;
+            }
             let settled = next.len() == lines.len();
             lines = next;
             if settled {
