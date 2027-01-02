@@ -1,6 +1,6 @@
 [package]
 name = "croft-software-formats"
-version = "0.2.355"
+version = "0.2.359"
 edition = "2024"
 description = "Document, spreadsheet, archive, media, SVG, inline-image, and utility format engines for croft-software"
 license = "MIT"
@@ -67,4 +67,8 @@ test = true
 
 [[example]]
 name = "spreadsheet_tables"
+test = true
+
+[[example]]
+name = "build_monitor"
 test = true

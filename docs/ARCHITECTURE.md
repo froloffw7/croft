@@ -29,7 +29,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
 │   ├── launcher_install.rs `croft install-launcher`: the macOS Croft.app that opens croft in a new Ghostty window
 │   ├── links.rs          `croft open-link` and `croft install-link-handler`: following a link into a session, and handling the links
 │   ├── pair_provider.rs  `croft pair`'s provider flags: `--base-url` alone means ollama, which defaults to its local port
-│   ├── plot.rs           `croft plot`: a chart of stdin, as an inline image or as text, in the theme's colours
+│   ├── plot.rs           `croft plot` draws inline, text and interactive charts or exports a PNG from stdin
 │   ├── run.rs            running what was parsed: each subcommand handed to its code, or the workspace opened
 │   ├── terminal_setup.rs `croft setup-terminal`, `setup-iterm2` and `setup-ghostty`: setting up macOS terminals and Linux Ghostty for croft
 │   ├── tests.rs          the command line's own tests
@@ -194,6 +194,16 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     ├── wanted_viewers.rs files only an extension's program can show, such as SQLite databases (#3095): asks it as such a file is opened, the tab showing the bytes until it answers, and offers the extension once to someone who does not have it
     ├── welcome.rs       welcome-screen state: the "IN THIS RELEASE" highlights, read synchronously from `release_notes::release_notes()` (no thread, no network)
     ├── welcome_screen.rs the welcome page (logo picture and its bake, wordmark, Start list, release-note card, Loch layout) and the guided tour
+    ├── web_preview.rs   PORTS and browser views on the session host. Each scratch tab owns its navigation state, input, geometry and optional renderer. The active views follow complete socket snapshots and keep their identity across editor group moves.
+    ├── web_preview/
+    │   ├── documents.rs   binds a trusted document to its source tab, builds its contents off the UI thread and drops stale results
+    │   ├── documents/     sheet charts, JSON explorer, image comparisons, notebook outputs, local assets, Markdown, diagram controls, email, OpenAPI and user-installed browser libraries
+    │   ├── dialogs.rs   page prompts and enabled menu choices, answered once by request id
+    │   ├── doctor.rs    check terminal support in the app and verify HTML and chart pixels in a one-shot TGK session
+    │   ├── storybook.rs  fetch a bounded loopback story index and build component URLs from a chosen story ID
+    │   ├── tools.rs     per-tab, bounded console history and explicit PNG snapshots
+    │   ├── inspector.js DOM picker and Resource Timing panel run inside the page on F12
+    │   └── transport.rs on-demand tg serve processes, bounded JSON lines, PNG validation, frame credit and independent shutdown
     ├── workbench.rs     screen layout and Customize Layout, the activity bar and its badges, the Manage menu, side-bar auto-hide, splitter drags and screencast mode
     ├── workspace_load.rs preparing root changes, new folders and restores on a bounded worker, keeping the current workspace live until the newest listing arrives or Escape cancels it (#3121)
     └── tests/           whole-app tests, one file per area; `mod.rs` holds the helpers more than one file uses. `golden.rs` draws whole screens the way the main loop does and compares every cell, colour and the caret with the snapshots in `golden/` (`CROFT_BLESS=1` rewrites them; its module doc lists what it pins and masks)
@@ -820,6 +830,8 @@ Branch, dirty and ahead-behind status, plus the full set of working-tree operati
 
 **Multi-root.** There is one `GitWorker` per workspace root (`App::git` primary plus `git_extra`), each discovering its own toplevel. The SCM surfaces — status-line branch, panel, COMMITS graph, and `scm_root` for panel ops — follow the ACTIVE repo, meaning the root owning the focused file, with the primary as fallback. Non-active workers drain status-only and have their change lists re-requested on switch. HEAD-oid invalidation for gutter baselines is per repo, gutter/blame/timeline pair each file with its owning root, and the Explorer's ignored set is unioned across every root's cwd-scoped query. Code: the app's `GitWorker` handle in `app/git_worker.rs`; the loop it talks to is in `git/worker.rs`.
 
+**Comparing raster images.** `src/app/web_preview/documents/compare.rs` captures the target path and version pair when the command runs. A Source Control row compares HEAD with the index or the index with disk. An editor compares HEAD with disk. A dedicated worker reads both versions on open and F5. `git/contents.rs` uses a private `cat-file --batch` process with optional locks and lazy fetching disabled. It checks blob size before allocation and bypasses checkout filters. A file read rejects symlinks and non-regular files. `compare/pixels.rs` decodes bounded rasters and compares RGBA at the original resolution. The browser receives three generated PNGs with the same origin and scale. Each white mask pixel covers at least one changed source pixel.
+
 **Git used outside croft (#2577).** A commit, checkout, staging, fetch or push run in another terminal changes only files in git's own folder, which the file watcher skips (its write storms are what #898 fixed). So each `GitWorker` keeps a `GitStateWatch`: on the watcher's poll it stamps (modification time and length) `HEAD`, its reflog, the `index`, `FETCH_HEAD` and `packed-refs` in the git dir, plus the `refs/heads` and `refs/tags` folders (a ref made, deleted or moved is renamed into its folder), the branch's ref and its upstream's (`GitStatus.upstream`) in the common dir. A stamp that moved re-reads the status and, for the active repo, refetches COMMITS, whose ref labels a same-commit checkout, a fetch or a new tag changes without moving HEAD. The git and common dirs are worked out from the filesystem the way git does (`.git` or the `gitdir:` file it names, then `commondir`), so a linked worktree or submodule is watched too and the poll never starts a process. croft's own reads run with `GIT_OPTIONAL_LOCKS=0` and write none of these files, so a refresh never sets off the next. Code: `git/state_watch.rs`; `refresh_if_git_moved` in `app/git_worker.rs`, called from `poll_filesystem_changes` through `refresh_git_status_if_git_moved` in `app/scm.rs`.
 
 **Toplevel versus workspace root.** The status poll discovers the repository toplevel (`repo_toplevel`, `rev-parse --show-toplevel` — the same probe that answers repo membership) and carries it on `GitStatus.repo_root`. Porcelain and numstat paths and `HEAD:<rel>` pathspecs resolve against the TOPLEVEL however `-C` is set, so every porcelain-derived join, Source Control mutation and HEAD read goes through `App::scm_root` (the toplevel, or the workspace root outside a repo). That way a workspace rooted in a repo subdirectory stages, discards and diffs correctly. Paths croft itself computed relative to the workspace — merge-complete staging, blame, file history — keep their workspace pairing, and the Explorer's ignored-set query deliberately stays at the workspace root, because `ls-files` is cwd-scoped and that is exactly the subtree the Explorer needs. Code: `repo_toplevel` in `git.rs`, `GitStatus` and the ignored-set query in `git/status.rs`, porcelain and numstat parsing in `git/changes.rs`, HEAD reads in `git/contents.rs`.
@@ -1177,6 +1189,8 @@ Rendered Markdown preview (`Cmd/Ctrl+Shift+V`): a pulldown-cmark event stream tu
 
 **Link navigation (#931).** Tab and Shift+Tab move through the rendered destinations in `MdLinks`. The preview reveals the focused link using its span and wrapped row, even within a long paragraph. Enter follows it through the same path and scheme checks as a click. Focus belongs to the rendered link list so rebuilding a preview drops stale targets.
 
+**Heading links in interactive previews.** `src/app/web_preview/documents/markdown.rs` shares `heading_slug` with the text preview. The document worker collects heading labels and reserves explicit heading IDs, footnote targets and HTML anchors before assigning names. A second pass supplies the IDs to the HTML writer. Unless the document supplies a base address, a local `about:srcdoc` base keeps fragment navigation in TGK’s current document. The browser handles scrolling and history.
+
 **A preview to the side follows its source (#1605).** Split panes hold separate buffers, so a preview in one pane whose file is the active tab of another pane is built from that tab's text, not its own buffer, by `App::sync_markdown_side_previews` each tick (Markdown: Open Preview to the Side, `Cmd+K V`, sets the pair up). `follows` records the source edit it shows, so a still source costs nothing, and the preview's own buffer stays clean. A same-path reload (the FS-sync sweep after that source is saved, an external rewrite, a revert) keeps the preview and rebuilds it from the new text instead of dropping the tab back to source.
 
 **What it renders.** Headings (H1/H2 accent bold), emphasis and strikethrough, inline code, links (underlined accent), nested, ordered and task lists, blockquote bars, GitHub alerts (`> [!NOTE]`, a title row with an icon and the bar in the alert's colour, #1386), aligned tables with a header rule, horizontal rules, and fenced code blocks highlighted by the same tree-sitter registry the editor uses (`lang_for_fence` maps info strings).
@@ -1531,6 +1545,8 @@ Support for `.http` and `.rest` request files. The REST-Client format is parsed 
 
 **The response is an ordinary tab.** The result renders as a response document the editor opens like any other tab: `.jsonc` with the status and headers as `//` comments and the body pretty-printed, or `.xml`, `.txt`, or the image bytes themselves.
 
+**Explore a response.** `src/app/web_preview/documents/data.rs` uses the same editor binding and worker as other document previews. JSONC stripping removes the commented request line and headers from the existing response. The worker walks borrowed JSON tokens in source order, preserves number text and builds a bounded list of typed values with parent indices. `data.js` builds text nodes and calculates JSON Pointers on demand. Tables use the union of field names across all rows. An invalid edit replaces the previous data with a diagnostic. Only an explicitly trusted `.json` file can be routed to the existing OpenAPI renderer. JSONC and JSON Lines always stay in the data viewer.
+
 **Secrets never leave substitution.** History and the response document carry the RAW request line with variables unresolved, and a `{{name}}` with no value refuses to send rather than leak the hole to a server.
 
 ### import_vscode.rs
@@ -1654,6 +1670,8 @@ Loopback-port detection behind the PORTS panel. A stateful output-stream scraper
 **Probes own no tty.** Every `ps`/`lsof`/`ss` the poll spawns goes through `probe`, which `setsid`s the child. The kernel prints a hung-NFS notice ("nfs server X: not responding") on the controlling tty of the process waiting on the mount, and a probe that inherited croft's tty put that text on top of the UI every few seconds. `lsof` also runs with `-b -w`, which skips the `stat` of every mounted file system that stalls on an unreachable server.
 
 ### ports.rs
+
+An explicit preview opens one local HTTP or HTTPS address. While that tab exists the socket worker uses listener PIDs to compare the shell, working directory and command across restarts. A complete scan must identify a single matching replacement before the tab can change ports. A printed URL alone cannot redirect the tab.
 
 The panel group's PORTS tab: a registry of detected loopback ports (port, address, process, origin) fed by `port_detect.rs`, with an orange `⇄ host` marker for a forwarded remote port. It is a pure widget handling selection and click hit-testing; the App runs the open, forward, copy and stop actions.
 
@@ -1951,6 +1969,12 @@ The in-process OUTPUT bus behind the panel group's OUTPUT tab. It holds named ch
 **Inside a croft pane.** A pane is croft's emulator, not the host's, so it sets `TERM_PROGRAM=croft` and `TERM_PROGRAM_VERSION`, and drops host-only variables such as `KITTY_WINDOW_ID`, `GHOSTTY_RESOURCES_DIR` and `LC_TERMINAL` (#1453). The pane captures OSC 1337 and draws it through the outer terminal, so `TERM_PROGRAM=croft` means iTerm2 images, but only when the pane's `CROFT_INLINE_IMAGES` is `1`, which croft sets when the outer terminal draws images at all. Otherwise the chart is text, never blank rows.
 
 **Long series are bucketed to the pixel/dot width.** That keeps 10k rows linear.
+
+**Interactive charts.** `crates/croft-software-formats/src/plot/interactive.rs` translates datasets into ECharts options for the grid and `src/cli/plot/options.rs`. The grid picker in `src/app/web_preview/documents/grid.rs` binds a choice to the source tab, worksheet, page, revision and column. The editor copies a bounded snapshot of the loaded cells. A render job classifies numeric columns and preserves gaps for null cells. The preview tracks the sheet revision and page offset alongside the editor's edit sequence. A failed render replaces stale numbers with a diagnostic. No file or database is reopened.
+
+**PNG chart export.** `src/cli/plot/png.rs` sends one bounded ECharts option to `tg chart` over stdin. The child's stdout is a private pipe. Croft checks the exit status, decodes the PNG within the requested size and verifies its dimensions before publishing a new owner-only file or writing to redirected stdout. This path bypasses the editor socket. Generated charts omit the toolbox and zoom slider. A static heatmap uses the same number formatting as axis ticks.
+
+**Streaming plots.** `live.rs` sends them over the existing view socket after the host accepts a plot request. The renderer receives only chart data. A reader coalesces updates off the UI thread and closes with the tab. The first window opens a chart, subsequent windows merge without resetting zoom, and a full redraw bounds TGK's replay history. Outside Croft, `tg chart` reads the initial option from an owner-only staging file and live updates from a pipe.
 
 ### prefs.rs
 

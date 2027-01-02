@@ -176,6 +176,7 @@ pub(super) struct PairState {
     /// one comment box at the turn's origin when the turn ends (boxes are
     /// the navigator's single voice — there is no OUTPUT channel for it).
     pub(super) commentary_buf: String,
+    pub(super) visuals: super::web_preview::Visualizations,
     /// The reasoning of the navigator's last turn (replaced each turn).
     pub(super) thinking: String,
     /// Where the current turn was invoked: (collab file key, 0-based row).
@@ -267,6 +268,7 @@ impl PairState {
             last_check: None,
             navigator_notes: std::collections::HashMap::new(),
             commentary_buf: String::new(),
+            visuals: Default::default(),
             thinking: String::new(),
             turn_origin: None,
             reply_note: None,
@@ -1445,6 +1447,7 @@ impl App {
         self.collab.carets.retain(|s, _| !sites.contains(s));
         drop(host);
         self.pair.navigator_notes.clear();
+        self.clear_navigator_visuals();
         self.pair.commentary_buf.clear();
         self.pair.turn_origin = None;
         self.pair.thinking.clear();
@@ -2130,6 +2133,8 @@ impl App {
                             }
                         }
                     }
+                    let visual =
+                        !cancelled && failed.is_none() && self.pair.visuals.receive(&prose);
                     self.status = if cancelled {
                         format!("{name}: turn cancelled")
                     } else if let Some(err) = failed {
@@ -2142,6 +2147,11 @@ impl App {
                             None => self.show_error_card(&title, &err),
                         }
                         format!("{name}: turn failed: {short}")
+                    } else if visual {
+                        let chord = crate::command_registry::platform_hint(
+                            crate::command_registry::Command::NavigatorVisualize.keybinding_hint(),
+                        );
+                        format!("{name} · visualization ready · {chord} to review")
                     } else if notes > 0 {
                         format!(
                             "{name} finished: {} · F4 to review",
@@ -2166,6 +2176,7 @@ impl App {
                 .unwrap_or_default();
             self.collab.carets.retain(|s, _| !sites.contains(s));
             self.pair.navigator_notes.clear();
+            self.clear_navigator_visuals();
             self.pair.commentary_buf.clear();
             self.pair.turn_origin = None;
             self.pair.thinking.clear();
@@ -2450,6 +2461,7 @@ impl App {
             host.clear_notes();
         }
         self.pair.navigator_notes.clear();
+        self.clear_navigator_visuals();
         self.editor.comment_boxes.clear();
         self.editor.comment_focus = None;
         self.status = String::from("Navigator comments cleared");
@@ -4567,7 +4579,7 @@ impl App {
             self.status = String::from("No agent has changed a file");
             return;
         }
-        self.list_picker = Some(ListPicker::new(
+        self.replace_list_picker(ListPicker::new(
             ListPurpose::AgentLaneFile,
             String::from("Review a file an agent changed"),
             rows,

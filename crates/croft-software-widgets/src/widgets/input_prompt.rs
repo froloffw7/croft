@@ -36,6 +36,39 @@ pub enum CodeqlDbSource {
 /// step needs (e.g. the base ref a new branch forks from).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputPurpose {
+    /// A new PNG chosen by the user for a single browser tab.
+    BrowserSnapshot {
+        tab_id: u64,
+    },
+    /// A prompt, confirmation or alert from the named page request.
+    WebDialog {
+        id: u64,
+    },
+    /// Approval covers this source revision, never a different tab or cell.
+    TrustPreview {
+        tab_id: u64,
+        revision: u64,
+        path: std::path::PathBuf,
+        cell: Option<usize>,
+    },
+    /// Explicit scope and a read-only instruction for the active Navigator.
+    NavigatorVisualization {
+        language: &'static str,
+        tab_id: u64,
+        revision: u64,
+        excerpt: std::sync::Arc<str>,
+    },
+    /// Allow one panel of this precise extension installation to run.
+    ExtensionWebview {
+        key: String,
+        approval: String,
+    },
+    /// The loopback Storybook whose component index the user wants.
+    Storybook,
+    /// An explicit user navigation. None creates a separate browser tab.
+    BrowserAddress {
+        tab_id: Option<u64>,
+    },
     /// Write the file a node of an extension's tree holds (#3095) to a folder,
     /// the typed value, as `name`.
     ExtractNode {
@@ -116,6 +149,9 @@ pub enum InputPurpose {
     },
     /// CodeQL: Run Queries in Published Pack (#578): the pack reference.
     CodeqlRunPublishedPack,
+    /// CodeQL: Run Variant Analysis with Published Pack (#578): the pack
+    /// reference.
+    CodeqlRunVariantPack,
     /// A GitHub Code Search query whose repositories go into the variant
     /// analysis list called `list` (#578).
     CodeqlVariantCodeSearch {
@@ -637,7 +673,10 @@ impl InputPrompt {
         }
         // The kernel receives an exact line, including leading and trailing
         // spaces and an empty response.
-        if matches!(self.purpose, InputPurpose::NotebookInput { .. }) {
+        if matches!(
+            self.purpose,
+            InputPurpose::NotebookInput { .. } | InputPurpose::WebDialog { .. }
+        ) {
             return Some(self.value.clone());
         }
         let v = self.value.trim();

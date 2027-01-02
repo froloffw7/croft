@@ -3,6 +3,40 @@
 
 use super::*;
 
+/// Non-interactive preview tools for developers and agents.
+#[derive(Subcommand, Debug)]
+pub enum PreviewAction {
+    /// Check local TGK rendering with two built-in samples, without a server.
+    Doctor {
+        /// Print one machine-readable result even if a sample fails.
+        #[arg(long)]
+        json: bool,
+        /// Maximum seconds to wait for each sample.
+        #[arg(long,default_value_t=5,value_parser=clap::value_parser!(u16).range(1..=30))]
+        timeout: u16,
+    },
+    /// Inspect a trusted local app through TGK. Emits a JSON report.
+    Check {
+        /// HTTP or HTTPS loopback page. Its scripts can make network requests.
+        url: String,
+        /// JSON array of actions, or - for stdin. Omit for read-only inspection.
+        #[arg(long, value_name = "FILE")]
+        steps: Option<PathBuf>,
+        /// Create a private PNG of the page, including on failed assertions.
+        #[arg(long, value_name = "PNG")]
+        screenshot: Option<PathBuf>,
+        /// Total seconds allowed for loading the page and completing the steps.
+        #[arg(long,default_value_t=15,value_parser=clap::value_parser!(u16).range(1..=120))]
+        timeout: u16,
+        /// TGK viewport width in character cells.
+        #[arg(long,default_value_t=80,value_parser=clap::value_parser!(u16).range(20..=200))]
+        cols: u16,
+        /// TGK viewport height in character cells.
+        #[arg(long,default_value_t=24,value_parser=clap::value_parser!(u16).range(8..=90))]
+        rows: u16,
+    },
+}
+
 /// `croft hook ...`.
 #[derive(Subcommand, Debug)]
 pub enum HookAction {
@@ -171,28 +205,13 @@ pub enum CliCommand {
     /// iTerm2 / Kitty terminals and a braille or block chart anywhere else.
     /// Headers are detected; `--x` names the label column, `--y` the series
     /// (repeatable).
-    Plot {
-        /// Chart shape: line, bar, spark (one row), or hist (histogram of
-        /// the first series).
-        #[arg(long = "type", default_value = "line")]
-        kind: String,
-        /// Column (name or 0-based index) that labels the points.
-        #[arg(long)]
-        x: Option<String>,
-        /// Column(s) to plot; default: every numeric column.
-        #[arg(long)]
-        y: Vec<String>,
-        #[arg(long)]
-        title: Option<String>,
-        /// Width in terminal columns.
-        #[arg(long, default_value_t = 60)]
-        width: u16,
-        /// Height in terminal rows.
-        #[arg(long, default_value_t = 15)]
-        height: u16,
-        /// Always print the text chart, even where an image would render.
-        #[arg(long, default_value_t = false)]
-        text: bool,
+    /// Use `--interactive` for zoom, hover and streaming or `--output` to
+    /// save a PNG with TGK.
+    Plot(PlotArgs),
+    /// Inspect and test a local web page with TGK.
+    Preview {
+        #[command(subcommand)]
+        action: PreviewAction,
     },
     // Issue #694.
     /// Internal: hold one terminal pane's shell in a process of its own, so
