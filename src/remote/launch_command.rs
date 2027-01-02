@@ -3,27 +3,7 @@
 
 use super::*;
 
-/// A value unique to THIS client process, for the session-host client
-/// identity (#229). Call once per process and carry the result; calling it
-/// twice yields different values by design.
-///
-/// pid alone is not enough — pids are recycled, and two croft clients on
-/// different machines attaching to one remote session can share one. Mixing
-/// in the start time and the address of a local allocation distinguishes
-/// those without needing a uuid dependency.
-pub(crate) fn client_process_nonce() -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::process::id().hash(&mut hasher);
-    if let Ok(since_epoch) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        since_epoch.as_nanos().hash(&mut hasher);
-    }
-    // ASLR plus allocator state: distinct between concurrent processes that
-    // started in the same nanosecond and share a recycled pid.
-    let here = Box::new(0u8);
-    (Box::as_ref(&here) as *const u8 as usize).hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
-}
+pub(crate) use crate::session::client_process_nonce;
 
 pub fn remote_croft_command(path: Option<&str>, env: &[(String, String)], solo: bool) -> String {
     remote_croft_command_for_terminal(
@@ -34,9 +14,27 @@ pub fn remote_croft_command(path: Option<&str>, env: &[(String, String)], solo: 
             .ok()
             .as_deref(),
         crate::iterm2_inline::detect_osk_auto(),
-        env,
+        &with_underline_colors(
+            env,
+            crate::color_depth::underline_colors_supported(|name| std::env::var(name).ok()),
+        ),
         solo,
     )
+}
+
+/// `env` led by whether this terminal reads underline colours (#2661). The
+/// remote croft draws into this same terminal but cannot see the variables
+/// that name it, so it is told; an entry in `env` still wins, coming later.
+pub(super) fn with_underline_colors(
+    env: &[(String, String)],
+    supported: bool,
+) -> Vec<(String, String)> {
+    let mut out = vec![(
+        String::from(crate::color_depth::UNDERLINE_COLORS_ENV),
+        String::from(if supported { "1" } else { "0" }),
+    )];
+    out.extend_from_slice(env);
+    out
 }
 
 pub(super) fn remote_croft_command_for_terminal(
@@ -128,7 +126,10 @@ pub(super) fn remote_croft_command_for_terminal(
     // Hosts with neither exec croft directly, no persistence.
     // `CROFT_SESSION_PERSISTENT=1` is exported only on the persistent
     // branches so the remote croft can tell whether its session survives a
-    // transport drop and surface that on its status line.
+    // transport drop and surface that on its status line. Under dtach a
+    // later attach may come from a terminal that cannot read underline
+    // colours and nothing can remove them on its way (the session host's
+    // clients do, #2661), so that branch never draws them.
     let socket = dtach_socket_path(path);
     let mux_socket = mux_socket_path(path);
     let workspace_flag = match path.filter(|p| !p.is_empty()) {
@@ -136,7 +137,7 @@ pub(super) fn remote_croft_command_for_terminal(
         None => String::new(),
     };
     format!(
-        "{prefix}if croft session-host --probe >/dev/null 2>&1; then mkdir -p \"$(dirname \"{mux_socket}\")\"; export CROFT_SESSION_PERSISTENT=1; exec croft session-host --socket \"{mux_socket}\"{workspace_flag} -- {croft_invocation}; elif command -v dtach >/dev/null 2>&1; then mkdir -p \"$(dirname \"{socket}\")\"; export CROFT_SESSION_PERSISTENT=1; exec dtach -A \"{socket}\" -E -z -r winch {croft_invocation}; else exec {croft_invocation}; fi"
+        "{prefix}if croft session-host --probe >/dev/null 2>&1; then mkdir -p \"$(dirname \"{mux_socket}\")\"; export CROFT_SESSION_PERSISTENT=1; exec croft session-host --socket \"{mux_socket}\"{workspace_flag} -- {croft_invocation}; elif command -v dtach >/dev/null 2>&1; then mkdir -p \"$(dirname \"{socket}\")\"; export CROFT_SESSION_PERSISTENT=1 CROFT_UNDERLINE_COLORS=0; exec dtach -A \"{socket}\" -E -z -r winch {croft_invocation}; else exec {croft_invocation}; fi"
     )
 }
 

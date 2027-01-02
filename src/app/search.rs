@@ -2,11 +2,15 @@
 //! diffs and logs), Quick Open, and Switch Header/Source.
 
 use super::*;
+use crate::widgets::confirm_frame::{ConfirmFrame, Inset, confirm_width, draw_confirm};
+use crate::widgets::picker_query::QueryField;
+use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 
 /// A Search Editor tab's label (#615): not a file on disk, so it names the
 /// query rather than a path the save path could clobber.
 pub(super) fn search_editor_label(query: &str) -> PathBuf {
-    let q: String = query.chars().take(40).collect();
+    let single = query.replace("\r\n", "\n").replace(['\n', '\r'], "↵");
+    let q: String = single.chars().take(40).collect();
     PathBuf::from(if q.is_empty() {
         String::from("Search Editor")
     } else {
@@ -28,9 +32,26 @@ pub(super) fn is_search_editor_tab(path: Option<&Path>) -> bool {
 /// notice names (#2618).
 pub(super) const FILE_INDEX_THREAD: &str = "file-index";
 
+/// New files Quick Open's index is yet to hold (#3304). A rebuild of a large
+/// workspace takes many seconds, so they are looked up one by one meanwhile.
+#[derive(Default)]
+pub(super) struct NewFiles {
+    /// The files no lookup has taken yet.
+    waiting: std::collections::HashSet<PathBuf>,
+    /// The files made since the running rebuild began, which it may have
+    /// walked past already.
+    since_rebuild: std::collections::HashSet<PathBuf>,
+    /// The running lookup, which hands back the index it was given with the
+    /// files in it, and that index, for when the lookup dies.
+    lookup: Option<(crate::jobs::Job<FileIndex>, FileIndex)>,
+}
+
+type FileIndex = std::sync::Arc<Vec<crate::file_index::FileEntry>>;
+
 /// A query as the status line quotes it, shortened.
 pub(super) fn header_query_for_status(query: &str) -> String {
-    let q: String = query.chars().take(40).collect();
+    let single = query.replace("\r\n", "\n").replace(['\n', '\r'], "↵");
+    let q: String = single.chars().take(40).collect();
     format!("\u{201c}{q}\u{201d}")
 }
 
@@ -41,11 +62,20 @@ impl App {
     /// and its own results turned up as hits under its `Search: …` label
     /// (#2074 review).
     pub(super) fn unsaved_buffers_for_search(&self) -> Vec<(PathBuf, String)> {
-        self.editor
-            .iter_tabs()
-            .filter(|t| t.dirty && !t.scratch)
-            .filter_map(|t| t.path.clone().map(|p| (p, t.lines.join("\n"))))
+        self.unsaved_file_tabs()
+            .map(|(path, tab)| (path.clone(), tab.lines.join("\n")))
             .collect()
+    }
+
+    /// Each file with unsaved edits once, in whichever split it is open.
+    pub(super) fn unsaved_file_tabs(&self) -> impl Iterator<Item = (&PathBuf, &Editor)> {
+        let mut seen = std::collections::HashSet::new();
+        self.editor_layout
+            .all_groups(&self.editor)
+            .flat_map(EditorTabs::iter_tabs)
+            .filter(|t| t.dirty && !t.scratch)
+            .filter_map(|t| t.path.as_ref().map(|p| (p, t)))
+            .filter(move |(path, _)| seen.insert(*path))
     }
 
     /// Push the current search query string and toggle state onto the
@@ -57,11 +87,8 @@ impl App {
     pub(super) fn submit_search_query(&mut self) {
         // A new run: whatever an earlier one still sends is dropped, the same
         // query's included (#2608).
-        self.search.run += 1;
-        self.search.progress = SearchProgress::Running;
-        self.search.hits.clear();
-        self.search.selected = 0;
-        self.search.scroll = 0;
+        self.search.begin_run();
+        self.restart_search_refresh();
         // Snapshot unsaved editor buffers so the worker searches their live
         // content (and skips the stale disk copy). This is what makes an
         // unsaved edit — e.g. a Rename Symbol — findable before save, matching
@@ -81,7 +108,7 @@ impl App {
             query: self.search.query.clone(),
             opts: self.search.opts,
         });
-        let term = if crate::widgets::search::as_typed(&self.search.query).is_empty() {
+        let term = if crate::search::as_typed(&self.search.query).is_empty() {
             None
         } else {
             Some(self.search.query.clone())
@@ -95,7 +122,7 @@ impl App {
     /// and `Crashed` say how far the run got. Returns true iff the panel
     /// changed, so the main loop knows to redraw.
     pub fn drain_search_results(&mut self) -> bool {
-        use crate::widgets::search::SearchEvent;
+        use crate::search::SearchEvent;
         let mut applied = false;
         // Every batch waiting is merged in one pass (#1340).
         let mut arrived = Vec::new();
@@ -107,6 +134,10 @@ impl App {
                 }
                 SearchEvent::Done(run) if run == self.search.run => {
                     self.search.progress = SearchProgress::Finished;
+                    applied = true;
+                }
+                SearchEvent::Truncated(run) if run == self.search.run => {
+                    self.search.progress = SearchProgress::Truncated;
                     applied = true;
                 }
                 SearchEvent::Cancelled(run) if run == self.search.run => {
@@ -122,6 +153,12 @@ impl App {
             }
         }
         self.search.add_hits(arrived);
+        // Rows that waited while the user aimed go to their places once they
+        // are done (#3282): the pointer left, or the scan they steered by
+        // the keyboard ended.
+        if !self.search.aiming() {
+            applied |= self.search.settle_hits();
+        }
         applied
     }
 
@@ -148,6 +185,34 @@ impl App {
         }
     }
 
+    /// A workspace switch's part for Search: the worker and the panel's
+    /// display root move to `root`, so the next search covers it and its
+    /// subfolders, not the root the worker was started with. The old root's
+    /// hits go, so nothing stale lingers in the panel.
+    pub(super) fn rebind_search(&mut self, root: &Path) {
+        let _ = self
+            .search_query_tx
+            .send(SearchRequest::SetRoot(root.to_path_buf()));
+        self.search_roots_changed();
+        self.search.root = root.to_path_buf();
+        self.search.roots = vec![root.to_path_buf()];
+        self.search.hits.clear();
+        self.search.selected = 0;
+        self.search.scroll = 0;
+        self.search.last_replace_all = None;
+    }
+
+    /// A workspace switch's part for Quick Open's file index: a walk still
+    /// in flight for the old root is let go, so its result is discarded
+    /// when it tries to send, and a fresh walk of the new root starts. The
+    /// index keeps the old entries until then, so a Cmd+P press during the
+    /// rebuild shows stale but immediate results instead of freezing.
+    pub(super) fn restart_file_index(&mut self) {
+        self.file_finder_index_job = None;
+        self.file_finder_index_dirty = false;
+        self.kick_file_finder_index_rebuild();
+    }
+
     /// The workspace's folders changed under the panel: anything a run
     /// still sends is for the old folders and is dropped, even from a run
     /// already counted as stopped, whose events may still be on the way
@@ -162,72 +227,87 @@ impl App {
         self.search.progress = SearchProgress::Cancelled;
     }
 
+    /// Format a short path list for Replace All notices (`a.py, b.py and 2 more`).
+    pub(super) fn format_replace_all_paths(&self, paths: &[PathBuf]) -> String {
+        let names: Vec<String> = paths.iter().take(2).map(|p| self.status_path(p)).collect();
+        let more = paths.len().saturating_sub(names.len());
+        if more > 0 {
+            format!("{} and {more} more", names.join(", "))
+        } else {
+            names.join(", ")
+        }
+    }
+
+    /// Notice naming the dirty open files a pending Replace All will skip (#1052).
+    pub(super) fn replace_all_skip_notice(&self, skipped: usize) -> String {
+        if !self.pending_replace_all_outside.is_empty() {
+            let outside = self.format_replace_all_paths(&self.pending_replace_all_outside);
+            let mut notice = format!("Skipping {outside} outside the workspace.");
+            if !self.pending_replace_all_skipped.is_empty() {
+                let dirty = self.format_replace_all_paths(&self.pending_replace_all_skipped);
+                notice.push_str(&format!(" Skipping {dirty} with unsaved changes."));
+            }
+            return notice;
+        }
+        match self.pending_replace_all_skipped.as_slice() {
+            [] => format!("{skipped} open file(s) with unsaved changes will be skipped."),
+            [one] => format!(
+                "{} has unsaved changes and will be skipped.",
+                self.status_path(one)
+            ),
+            many => format!(
+                "{skipped} open files with unsaved changes will be skipped: {}.",
+                self.format_replace_all_paths(many)
+            ),
+        }
+    }
+
     /// The Replace All confirmation modal (#123): counts up front, commits
     /// on Enter/Y, cancels on Esc/N — the discard-all popup's shape.
     pub(super) fn render_replace_all_confirm(&self, frame: &mut ratatui::Frame) {
         let Some((occurrences, files, skipped)) = self.pending_replace_all else {
             return;
         };
-        let area = frame.area();
-        let width = area.width.saturating_sub(8).clamp(50, 96).min(area.width);
+        let width = confirm_width(frame.area());
         let prompt = format!(
             "Replace {occurrences} occurrence(s) across {files} file(s) with \"{}\"?",
             self.search.replace
         );
-        // The prompt interpolates arbitrary user text: derive the height
-        // from its wrapped row count so the Enter/Esc hint can never fall
-        // below the border (#124 review).
+        let skip_line = (skipped > 0).then(|| self.replace_all_skip_notice(skipped));
+        // The prompt and skipped-file notice interpolate arbitrary user text:
+        // derive the height from their wrapped row counts so the Enter/Esc
+        // hint can never fall below the border (#124 review, #1052).
         let inner_w = width.saturating_sub(2);
         let prompt_rows = wrap_cells_variable_width(&prompt, inner_w, inner_w).len() as u16;
-        let skipped_rows = u16::from(skipped > 0);
-        let height: u16 = 6 + prompt_rows + skipped_rows;
-        let rect = Rect {
-            x: (area.width.saturating_sub(width)) / 2 + area.x,
-            y: (area.height.saturating_sub(height)) / 2 + area.y,
-            width,
-            height,
+        let skipped_rows = skip_line.as_deref().map_or(0, |line| {
+            wrap_cells_variable_width(line, inner_w, inner_w).len() as u16
+        });
+        let frame_spec = ConfirmFrame {
+            title: " REPLACE ALL? ",
+            accent: self.theme.ui(Color::Rgb(0xe7, 0xa7, 0x3c)),
+            title_fg: Color::Black,
+            height: 6 + prompt_rows + skipped_rows,
+            inset: Inset::Tight,
         };
-        let rect = rect.intersection(area);
-        let warn = self.theme.ui(Color::Rgb(0xe7, 0xa7, 0x3c));
-        let block = ratatui::widgets::Block::default()
-            .borders(ratatui::widgets::Borders::ALL)
-            .border_style(Style::default().fg(warn))
-            .style(Style::default().bg(self.theme.ui(Color::Rgb(0x1e, 0x1e, 0x1e))))
-            .title(ratatui::text::Span::styled(
-                " REPLACE ALL? ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(warn)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        frame.render_widget(ratatui::widgets::Clear, rect);
-        let inner = block.inner(rect);
-        frame.render_widget(block, rect);
-        let mut lines = vec![
-            Line::from(prompt),
-            Line::from(""),
-            Line::from("Files are rewritten on disk."),
-        ];
-        if skipped > 0 {
-            lines.push(Line::from(format!(
-                "{skipped} open file(s) with unsaved changes will be skipped."
+        draw_confirm(frame, self.theme, frame_spec, |frame, inner| {
+            let mut lines = vec![
+                Line::from(prompt),
+                Line::from(""),
+                Line::from("Files are rewritten on disk."),
+            ];
+            if let Some(skip_line) = skip_line {
+                lines.push(Line::from(skip_line));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Enter / Y replaces \u{00b7} Esc cancels",
+                Style::default().fg(self.theme.ui(Color::Rgb(0x9a, 0xa4, 0xb8))),
             )));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Enter / Y replaces \u{00b7} Esc cancels",
-            Style::default().fg(self.theme.ui(Color::Rgb(0x9a, 0xa4, 0xb8))),
-        )));
-        frame.render_widget(
-            Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
-            inner,
-        );
-        crate::widgets::approval_popup::paint_warning_card(
-            frame.buffer_mut(),
-            rect,
-            self.theme,
-            warn,
-        );
+            frame.render_widget(
+                Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
+                inner,
+            );
+        });
     }
 
     pub(super) fn handle_search_key(&mut self, key: KeyEvent) {
@@ -301,6 +381,13 @@ impl App {
                     self.refresh_search_if_filtering();
                 }
             }
+            KeyCode::Enter
+                if key.modifiers == KeyModifiers::CONTROL
+                    && self.search.field == SearchField::Query =>
+            {
+                self.search.insert_query_break();
+                self.refresh_search_if_filtering();
+            }
             KeyCode::Enter => {
                 // On the Replace field, Enter runs Replace All across the
                 // current results; elsewhere it opens the selected hit.
@@ -354,12 +441,7 @@ impl App {
     pub(super) fn toggle_search_opt(&mut self, toggle: crate::widgets::search::SearchToggle) {
         use crate::widgets::search::SearchToggle;
         let on = self.search.toggle_opt(toggle);
-        let name = match toggle {
-            SearchToggle::CaseSensitive => "Match Case",
-            SearchToggle::WholeWord => "Match Whole Word",
-            SearchToggle::UseRegex => "Use Regular Expression",
-            SearchToggle::PreserveCase => "Preserve Case",
-        };
+        let name = toggle.name();
         self.status = format!("Search: {name} {}", if on { "on" } else { "off" });
         // Preserve Case shapes replacements only: the hits stay as they are.
         if toggle != SearchToggle::PreserveCase {
@@ -398,12 +480,20 @@ impl App {
             self.status = String::from("Replace All is owner-only in a shared session");
             return;
         }
-        if crate::widgets::search::as_typed(&self.search.query).is_empty() {
+        if crate::search::as_typed(&self.search.query).is_empty() {
             self.status = String::from("Replace All: enter a search term first");
             return;
         }
         match self.search.progress {
             SearchProgress::Finished => {}
+            // Results stopped at the multi-line hit cap: replacing only the
+            // partial list would silently rewrite a subset of matching files.
+            SearchProgress::Truncated => {
+                self.status = String::from(
+                    "Replace All: too many matches — narrow the search before replacing",
+                );
+                return;
+            }
             // Hits stream in batches; replacing before Done would silently
             // miss files found after confirmation (#124 review).
             SearchProgress::Running => {
@@ -432,66 +522,283 @@ impl App {
         // excluded from the count too: the confirmed action skips them, and
         // counting them made the modal overpromise.
         let dirty = self.dirty_open_paths();
-        let (occurrences, files) = self.search.count_replacements(&dirty);
-        let skipped = self
-            .search
-            .hits
-            .iter()
-            .map(|h| &h.path)
-            .filter(|p| dirty.contains(*p))
-            .collect::<std::collections::HashSet<_>>()
-            .len();
+        let preview = self.search.preview_replacements(&dirty);
+        let occurrences = preview.replaced;
+        let files = preview.rewritten.len();
+        let skipped = preview.skipped.len() + preview.outside.len();
+        if occurrences == 0 && !preview.outside.is_empty() && preview.skipped.is_empty() {
+            self.status = format!(
+                "Replace All skipped {} outside the workspace",
+                self.format_replace_all_paths(&preview.outside)
+            );
+            return;
+        }
+        if occurrences == 0 && skipped == 0 && !preview.failed.is_empty() {
+            self.status = format!(
+                "Replace All: could not process {}",
+                self.format_replace_all_paths(&preview.failed)
+            );
+            return;
+        }
         if occurrences == 0 && skipped == 0 {
             self.status = String::from("Replace All: nothing to replace");
             return;
         }
         self.pending_replace_all = Some((occurrences, files, skipped));
+        self.pending_replace_all_skipped = preview.skipped;
+        self.pending_replace_all_outside = preview.outside;
     }
 
     /// Every path open with unsaved edits, across the active group and all
     /// inactive split leaves.
     pub(super) fn dirty_open_paths(&self) -> std::collections::HashSet<PathBuf> {
-        self.editor
-            .editors
-            .iter()
-            .chain(
-                self.editor_layout
-                    .inactive_leaf_tabs()
-                    .into_iter()
-                    .flat_map(|tabs| tabs.editors.iter()),
-            )
+        self.editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
             .filter(|e| e.dirty)
             .filter_map(|e| e.path.clone())
             .collect()
     }
 
-    /// The confirmed Replace All: writes every hit file EXCEPT ones open
-    /// with unsaved edits — a disk write under a dirty buffer forces that
+    /// Reload clean open tabs whose paths were rewritten in-app (Replace All
+    /// or Undo Replace All), rebaseline the file watcher so the delayed FS
+    /// event does not overwrite the summary, and refresh TIMELINE when the
+    /// active file was touched (#1052, #983).
+    fn reload_paths_after_replace_all(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let rewritten_set: std::collections::HashSet<&Path> =
+            paths.iter().map(PathBuf::as_path).collect();
+        let guest = self.is_collab_guest();
+        let root = self.tree.root.clone();
+        let skip = |p: &Path| guest && collab_file_key(&root, p).is_some();
+        let mut reloaded = self
+            .editor
+            .reload_paths_after_internal_write(&rewritten_set, &skip);
+        for group in self.editor_layout.inactive_groups_mut() {
+            reloaded.extend(group.reload_paths_after_internal_write(&rewritten_set, &skip));
+        }
+        if !reloaded.is_empty() {
+            if let Some(active) = self.editor.path.as_ref()
+                && reloaded.contains(active)
+                && let Some(lens) = self.editor.coverage.as_mut()
+            {
+                lens.stale = true;
+            }
+            self.refresh_git_status_debounced();
+            // Rebaseline only the files Replace All actually reloaded so an
+            // unrelated open tab's pending external change is never hidden
+            // on polling fallback (#1052).
+            self.fs_watch.sync_reloaded_file_mtimes(&reloaded);
+        }
+        if self.timeline_fetched.as_deref().is_some_and(|p| {
+            rewritten_set.contains(p)
+                || p.canonicalize()
+                    .is_ok_and(|c| rewritten_set.contains(c.as_path()))
+        }) {
+            self.timeline_fetched = None;
+            self.timeline_target = None;
+        }
+    }
+
+    /// The confirmed Replace All: snapshots every matched file's pre-replace
+    /// bytes into local history (#983), then writes every hit file EXCEPT ones
+    /// open with unsaved edits — a disk write under a dirty buffer forces that
     /// tab into conflict divergence, so those are skipped and named.
     pub(super) fn confirm_pending_replace_all(&mut self) {
         self.pending_replace_all = None;
+        self.pending_replace_all_skipped.clear();
+        self.pending_replace_all_outside.clear();
+        if self.is_collab_guest() {
+            self.status = "Replace All is owner-only in a shared session".into();
+            return;
+        }
         let dirty = self.dirty_open_paths();
-        let (n, skipped, failed) = self.search.replace_all_skipping(&dirty);
-        let list = |paths: &[PathBuf]| {
-            let names: Vec<String> = paths.iter().take(2).map(|p| self.status_path(p)).collect();
-            let more = paths.len().saturating_sub(names.len());
-            if more > 0 {
-                format!("{} and {more} more", names.join(", "))
-            } else {
-                names.join(", ")
-            }
-        };
-        let mut status = format!("Replace All: replaced {n} occurrence(s)");
-        if !skipped.is_empty() {
+        let history_root = self.history_root.clone();
+        let millis = now_millis();
+        let report = self
+            .search
+            .replace_all_skipping_with_snapshot(&dirty, |path, before| {
+                // Without the texts typed: they may be in no file, and would
+                // stay behind in the history folder.
+                crate::history::record_kept_labeled_in(
+                    &history_root,
+                    path,
+                    before,
+                    millis,
+                    "Before Replace All",
+                )
+                .ok()
+            });
+        if !report.undo_files.is_empty() {
+            self.search.last_replace_all = Some(crate::widgets::search::LastReplaceAll {
+                files: report.undo_files,
+            });
+        }
+        // Reload open clean tabs that Replace All just rewrote as an in-app
+        // change (keeping the pre-replace buffer on the tab's undo stack) and
+        // refresh the watcher baseline so the delayed FS event does not
+        // overwrite the Replace All summary (#1052, #983).
+        self.reload_paths_after_replace_all(&report.rewritten);
+        let mut status = format!("Replace All: replaced {} occurrence(s)", report.replaced);
+        if !report.skipped.is_empty() {
             status.push_str(&format!(
                 "; skipped {} (unsaved changes — save first)",
-                list(&skipped)
+                self.format_replace_all_paths(&report.skipped)
+            ));
+        }
+        if !report.outside.is_empty() {
+            status.push_str(&format!(
+                ", skipped {} outside the workspace",
+                self.format_replace_all_paths(&report.outside)
+            ));
+        }
+        if !report.no_snapshot.is_empty() {
+            status.push_str(&format!(
+                ", skipped {} (could not save local history)",
+                self.format_replace_all_paths(&report.no_snapshot)
+            ));
+        }
+        if !report.failed.is_empty() {
+            status.push_str(&format!(
+                "; could not rewrite {} (changed, unreadable or unwritable)",
+                self.format_replace_all_paths(&report.failed)
+            ));
+        }
+        for (path, why) in report.refused {
+            status.push_str(&format!(
+                "; left {} ({why}), open it to replace there",
+                self.format_replace_all_paths(&[path])
+            ));
+        }
+        if !report.stranded.is_empty() {
+            status.push_str(&format!(
+                "; another version is in {}",
+                self.format_replace_all_paths(&report.stranded)
+            ));
+        }
+        self.status = status;
+        self.submit_search_query();
+    }
+
+    /// One-shot Undo Replace All (#983): restore the pre-replace snapshot of
+    /// every file rewritten by the most recent Search Replace All that still
+    /// holds the replaced bytes on disk and has no unsaved edits open.
+    pub(super) fn undo_last_replace_all(&mut self) {
+        if self.is_collab_guest() {
+            self.status = "Undo Replace All is owner-only in a shared session".into();
+            return;
+        }
+        let Some(last) = self.search.last_replace_all.take() else {
+            self.status = String::from("Undo Replace All: nothing to undo");
+            return;
+        };
+        let dirty_raw = self.dirty_open_paths();
+        let dirty: std::collections::HashSet<_> = dirty_raw
+            .iter()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .collect();
+        #[cfg(unix)]
+        let dirty_inodes: std::collections::HashSet<_> = dirty_raw
+            .iter()
+            .filter_map(|p| crate::widgets::search::file_inode(p))
+            .collect();
+        let roots: Vec<_> = self
+            .search
+            .roots
+            .iter()
+            .filter_map(|root| root.canonicalize().ok())
+            .collect();
+        let mut restored: Vec<PathBuf> = Vec::new();
+        let mut skipped_dirty: Vec<PathBuf> = Vec::new();
+        let mut skipped_changed: Vec<PathBuf> = Vec::new();
+        let mut skipped_busy: Vec<PathBuf> = Vec::new();
+        let mut refused: Vec<(PathBuf, &str)> = Vec::new();
+        let mut stranded: Vec<PathBuf> = Vec::new();
+        let mut retry = Vec::new();
+        let mut failed: Vec<PathBuf> = Vec::new();
+        for entry in last.files {
+            #[cfg(unix)]
+            let inode_dirty = crate::widgets::search::file_inode(&entry.path)
+                .is_some_and(|id| dirty_inodes.contains(&id));
+            #[cfg(not(unix))]
+            let inode_dirty = false;
+            if dirty.contains(&entry.path) || inode_dirty {
+                skipped_dirty.push(entry.path);
+                continue;
+            }
+            if !roots.iter().any(|r| entry.path.starts_with(r)) {
+                skipped_changed.push(entry.path);
+                continue;
+            }
+            let Some(before_bytes) = entry.original_bytes(&self.history_root) else {
+                failed.push(entry.path);
+                continue;
+            };
+            use crate::widgets::search::Restore;
+            match entry.restore_if_unchanged(&before_bytes, &self.history_root) {
+                Ok(Restore::Restored { stranded: left }) => {
+                    restored.push(entry.path);
+                    stranded.extend(left);
+                }
+                Ok(Restore::Changed) => skipped_changed.push(entry.path),
+                Ok(Restore::Stranded(left)) => {
+                    skipped_changed.push(entry.path);
+                    stranded.push(left);
+                }
+                Ok(Restore::Refused(why)) => refused.push((entry.path, why)),
+                Ok(Restore::Busy) => {
+                    skipped_busy.push(entry.path.clone());
+                    retry.push(entry);
+                }
+                // The file is as it was, so the same undo can be tried again.
+                Err(_) => {
+                    failed.push(entry.path.clone());
+                    retry.push(entry);
+                }
+            }
+        }
+        if !retry.is_empty() {
+            self.search.last_replace_all =
+                Some(crate::widgets::search::LastReplaceAll { files: retry });
+        }
+        self.reload_paths_after_replace_all(&restored);
+        let mut status = format!("Undo Replace All: restored {} file(s)", restored.len());
+        if !skipped_dirty.is_empty() {
+            status.push_str(&format!(
+                "; skipped {} (unsaved changes)",
+                self.format_replace_all_paths(&skipped_dirty)
+            ));
+        }
+        if !skipped_changed.is_empty() {
+            status.push_str(&format!(
+                "; skipped {} (modified or moved since Replace All)",
+                self.format_replace_all_paths(&skipped_changed)
+            ));
+        }
+        if !skipped_busy.is_empty() {
+            status.push_str(&format!(
+                "; skipped {} (busy/locked by another process)",
+                self.format_replace_all_paths(&skipped_busy)
+            ));
+        }
+        for (path, why) in refused {
+            status.push_str(&format!(
+                "; left {} ({why}), its old text is in its Timeline",
+                self.format_replace_all_paths(&[path])
+            ));
+        }
+        if !stranded.is_empty() {
+            status.push_str(&format!(
+                "; another version is in {}",
+                self.format_replace_all_paths(&stranded)
             ));
         }
         if !failed.is_empty() {
             status.push_str(&format!(
-                "; could not rewrite {} (not UTF-8, or unwritable)",
-                list(&failed)
+                "; could not restore {}",
+                self.format_replace_all_paths(&failed)
             ));
         }
         self.status = status;
@@ -500,10 +807,12 @@ impl App {
 
     pub(super) fn cancel_pending_replace_all(&mut self) {
         self.pending_replace_all = None;
+        self.pending_replace_all_skipped.clear();
+        self.pending_replace_all_outside.clear();
         self.status = String::from("Replace All cancelled");
     }
 
-    pub(super) fn open_search_hit(&mut self, hit: &crate::widgets::search::SearchHit) {
+    pub(super) fn open_search_hit(&mut self, hit: &crate::search::SearchHit) {
         match self.editor.open_preview(&hit.path) {
             Ok(()) => {
                 self.sync_open_file_poll_mtime();
@@ -516,7 +825,7 @@ impl App {
                 // horizontally and the user lands on the match instead of the
                 // line's leftmost cell - which on a 200k-char line means
                 // never seeing the match without manual scrolling.
-                let needle = crate::widgets::search::as_typed(&self.search.query);
+                let needle = crate::search::as_typed(&self.search.query);
                 let opts = self.search.opts;
                 let line = self.editor.lines.get(row).cloned().unwrap_or_default();
                 // Locate the first match on the line: its start column and
@@ -527,11 +836,17 @@ impl App {
                 // "current match" highlight.
                 let first_match = if needle.is_empty() {
                     None
+                } else if let Some(span) = &hit.multiline {
+                    let len = hit.line_text[span.preview.clone()]
+                        .lines()
+                        .next()
+                        .map_or(0, |s| s.chars().count());
+                    let col = span.column.min(line.chars().count());
+                    Some((col, len.min(line.chars().count() - col)))
                 } else {
                     let mut col = 0usize;
                     let mut found = None;
-                    for (chunk, is_match) in
-                        crate::widgets::search::split_for_highlight(&line, needle, opts)
+                    for (chunk, is_match) in crate::search::split_for_highlight(&line, needle, opts)
                     {
                         if is_match {
                             found = Some((col, chunk.chars().count()));
@@ -633,10 +948,6 @@ impl App {
         true
     }
 
-    pub fn consume_file_finder_image_clear(&mut self) -> bool {
-        self.overlays.file_finder_clear.consume()
-    }
-
     /// Take the background build's index into `file_finder_index`
     /// without blocking. Called from `open_file_finder` and from the
     /// main loop tick. Accepts REPLACEMENT results too: when the FS
@@ -651,18 +962,105 @@ impl App {
     /// replacing stays, and the queued rebuild still starts, rather than
     /// waiting for the next file change.
     pub(super) fn poll_file_finder_index(&mut self) {
+        self.poll_file_finder_rebuild();
+        if let Some((job, given)) = self.file_finder_new.lookup.as_ref() {
+            let index = match job.poll() {
+                crate::jobs::Poll::Pending => return,
+                crate::jobs::Poll::Done(index) => index,
+                crate::jobs::Poll::Died => given.clone(),
+            };
+            self.file_finder_new.lookup = None;
+            self.set_file_finder_index(index);
+            self.look_up_new_files();
+        }
+    }
+
+    fn set_file_finder_index(&mut self, index: FileIndex) {
+        let known = self.file_finder_index.replace(index.clone());
+        // A save of a file it lists changes nothing.
+        if self.file_finder.is_none() || known.is_some_and(|k| std::sync::Arc::ptr_eq(&k, &index)) {
+            return;
+        }
+        let visible = self.without_project_excludes(index);
+        if let Some(finder) = self.file_finder.as_mut() {
+            finder.replace_entries(visible);
+        }
+    }
+
+    /// Have Quick Open list `files` ahead of the rebuild they start (#3304).
+    pub(super) fn add_new_files_to_finder_index<'a>(
+        &mut self,
+        files: impl Iterator<Item = &'a PathBuf>,
+    ) {
+        let roots = &self.roots;
+        let files: Vec<PathBuf> = files
+            .filter(|file| {
+                roots
+                    .owning_root(file)
+                    .is_some_and(|root| !crate::file_index::is_noise_path_under_root(file, root))
+            })
+            .cloned()
+            .collect();
+        let new = &mut self.file_finder_new;
+        if self.file_finder_index_job.is_some() {
+            new.since_rebuild.extend(files.iter().cloned());
+        }
+        // Before the first index lands there is none to add them to.
+        if self.file_finder_index.is_some() {
+            new.waiting.extend(files);
+            self.look_up_new_files();
+        }
+    }
+
+    /// Look up the waiting files, unless a lookup is running: it starts the
+    /// next one when it ends.
+    fn look_up_new_files(&mut self) {
+        let Some(index) = self.file_finder_index.clone() else {
+            return;
+        };
+        if self.file_finder_new.lookup.is_none() {
+            self.look_up_new_files_for(index);
+        }
+    }
+
+    fn look_up_new_files_for(&mut self, index: FileIndex) {
+        let files = std::mem::take(&mut self.file_finder_new.waiting);
+        if files.is_empty() {
+            return self.set_file_finder_index(index);
+        }
+        let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
+        let given = index.clone();
+        let job = crate::jobs::Job::spawn(FILE_INDEX_THREAD, crate::jobs::Start::Now, move || {
+            match crate::file_index::index_with_files(&index, &roots, files) {
+                Some(more) => std::sync::Arc::new(more),
+                None => index,
+            }
+        });
+        match job {
+            Ok(job) => self.file_finder_new.lookup = Some((job, given)),
+            // The rebuild finds them.
+            Err(_) => self.set_file_finder_index(given),
+        }
+    }
+
+    fn poll_file_finder_rebuild(&mut self) {
         let Some(job) = self.file_finder_index_job.as_ref() else {
             return;
         };
         match job.poll() {
             crate::jobs::Poll::Pending => return,
             crate::jobs::Poll::Done(entries) => {
-                let arc = std::sync::Arc::new(entries);
-                self.file_finder_index = Some(arc.clone());
-                let visible = self.without_project_excludes(arc);
-                if let Some(finder) = self.file_finder.as_mut() {
-                    finder.replace_entries(visible);
+                let index = std::sync::Arc::new(entries);
+                // Files made while it walked go in before it is shown, or
+                // they would go missing until the next rebuild. A running
+                // lookup is for the index this one replaces.
+                let new = &mut self.file_finder_new;
+                new.lookup = None;
+                new.waiting = std::mem::take(&mut new.since_rebuild);
+                if self.file_finder_index.is_none() {
+                    self.file_finder_index = Some(index.clone());
                 }
+                self.look_up_new_files_for(index);
             }
             crate::jobs::Poll::Died => {}
         }
@@ -686,9 +1084,10 @@ impl App {
             return;
         }
         self.file_finder_index_dirty = false;
+        self.file_finder_new.since_rebuild.clear();
         let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
         let job = crate::jobs::Job::spawn(FILE_INDEX_THREAD, crate::jobs::Start::Now, move || {
-            crate::widgets::file_finder::build_multi_file_index(&roots)
+            crate::file_index::build_multi_file_index(&roots)
         });
         match job {
             Ok(job) => self.file_finder_index_job = Some(job),
@@ -735,7 +1134,7 @@ impl App {
         // anywhere-in-the-workspace fallback is not answered from nothing.
         if found.is_none() && self.file_finder_index.is_none() {
             let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
-            let entries = crate::widgets::file_finder::build_multi_file_index(&roots);
+            let entries = crate::file_index::build_multi_file_index(&roots);
             self.file_finder_index = Some(std::sync::Arc::new(entries));
             self.file_finder_index_job = None;
             found = crate::header_source::counterpart(&path, &root, &index_paths(self), &is_file);
@@ -758,6 +1157,7 @@ impl App {
     }
 
     pub(super) fn open_file_finder(&mut self) {
+        self.dismiss_context_menu();
         if self.file_finder.is_some() {
             return;
         }
@@ -769,7 +1169,7 @@ impl App {
         // Cmd+P is pressed within the first few hundred ms of launch.
         if self.file_finder_index.is_none() {
             let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
-            let entries = crate::widgets::file_finder::build_multi_file_index(&roots);
+            let entries = crate::file_index::build_multi_file_index(&roots);
             self.file_finder_index = Some(std::sync::Arc::new(entries));
             self.file_finder_index_job = None;
         }
@@ -779,16 +1179,130 @@ impl App {
             .unwrap_or_else(|| std::sync::Arc::new(Vec::new()));
         let entries = self.without_project_excludes(entries);
         let count = entries.len();
-        let mut finder = crate::widgets::file_finder::FileFinder::new(entries);
+        let mut finder = crate::widgets::file_finder::FileFinder::with_base_dir(
+            entries,
+            self.workspace_root().to_path_buf(),
+        );
         finder.set_open_lines(self.open_text_line_counts());
         self.file_finder = Some(finder);
-        self.overlays.file_finder_clear.request();
+        self.overlays.popup_clear.request();
         self.status = format!("Go to File: {count} files indexed — Esc to close");
+    }
+
+    /// Apply the latest directory listing and an Enter queued by that query.
+    pub(super) fn poll_file_finder_paths(&mut self) -> bool {
+        let Some(finder) = self.file_finder.as_mut() else {
+            self.path_loader.forget();
+            return false;
+        };
+        let (changed, open) = finder.poll_paths(&mut self.path_loader);
+        if open {
+            self.open_file_finder_selection();
+        }
+        changed
+    }
+
+    /// **File: Open File…** (#1498): open any file on disk with filesystem
+    /// path completion, starting from the active workspace root.
+    pub(super) fn open_file_picker(&mut self) {
+        self.close_file_finder();
+        let mut finder = crate::widgets::file_finder::FileFinder::for_path_mode(
+            crate::widgets::file_finder::FileFinderMode::OpenFile,
+            self.workspace_root().to_path_buf(),
+        );
+        finder.set_open_lines(self.open_text_line_counts());
+        self.file_finder = Some(finder);
+        self.overlays.popup_clear.request();
+        self.status = String::from(
+            "Open File: type /, ~/, ./ or a path — Tab completes, Enter opens, Esc closes",
+        );
+    }
+
+    /// **File: Open Folder…** (#1498): switch the workspace root to any
+    /// directory on disk with filesystem path completion.
+    pub(super) fn open_folder_picker(&mut self) {
+        self.close_file_finder();
+        let finder = crate::widgets::file_finder::FileFinder::for_path_mode(
+            crate::widgets::file_finder::FileFinderMode::OpenFolder,
+            self.workspace_root().to_path_buf(),
+        );
+        self.file_finder = Some(finder);
+        self.overlays.popup_clear.request();
+        self.status = String::from(
+            "Open Folder: type /, ~/, ./ or a path — Tab drills in, Enter opens, Esc closes",
+        );
+    }
+
+    /// Tests write only when they supply their own isolated directory.
+    fn recent_disk_enabled(&self) -> bool {
+        !cfg!(test) || self.config_dir != crate::paths::config_dir()
+    }
+
+    pub(super) fn record_recent_folder(&mut self, path: &Path) {
+        self.recent.record_folder(path);
+        self.persist_recent(path, true);
+    }
+
+    pub(super) fn record_recent_file(&mut self, path: &Path) {
+        self.recent.record_file(path);
+        self.persist_recent(path, false);
+    }
+
+    /// The store decides whether anything changes, not this window's list:
+    /// another window may have moved on, or an earlier write failed.
+    fn persist_recent(&mut self, path: &Path, folder: bool) {
+        if self.recent_disk_enabled()
+            && let Err(error) =
+                self.recent_saver
+                    .record(self.config_dir.join("recent.json"), path, folder)
+        {
+            crate::output::push("Open Recent", crate::output::OutputLevel::Warn, &error);
+        }
+    }
+
+    pub(super) fn poll_recent_saver(&mut self) {
+        if let Err(error) = self.recent_saver.poll() {
+            crate::output::push("Open Recent", crate::output::OutputLevel::Warn, &error);
+        }
+    }
+
+    /// **File: Open Recent…** (#1498): pick a recently opened workspace folder
+    /// or file from `<config_dir>/recent.json`.
+    pub(super) fn open_recent_picker(&mut self) {
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        let mut list = if self.recent_disk_enabled() {
+            crate::recent::RecentList::load(&self.config_dir.join("recent.json"))
+        } else {
+            crate::recent::RecentList::default()
+        };
+        self.recent_saver.add_unsaved(&mut list);
+        list.merge_older(self.recent.clone());
+        // Listing history must not probe every remembered mount.
+        let mut rows = Vec::new();
+        let mut targets = Vec::new();
+        for (is_folder, kind, paths) in
+            [(true, "Folder", list.folders), (false, "File", list.files)]
+        {
+            for path in paths
+                .into_iter()
+                .filter(|path| path.is_absolute())
+                .take(crate::recent::MAX_RECENT)
+            {
+                let id = targets.len().to_string();
+                let label = format!("{kind}  {}", crate::recent::display_path(&path));
+                targets.push((is_folder, path));
+                rows.push(ListRow { id, label });
+            }
+        }
+        self.pending_recent = targets;
+        let picker = ListPicker::new(ListPurpose::OpenRecent, "Open Recent", rows);
+        self.open_list_picker(picker, "No recent folders or files");
     }
 
     pub(super) fn close_file_finder(&mut self) {
         if self.file_finder.take().is_some() {
-            self.overlays.file_finder_clear.request();
+            self.path_loader.forget();
+            self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
             self.overlays.welcome.mark_dirty();
             self.overlays.hero.mark_dirty();
@@ -810,11 +1324,7 @@ impl App {
             if let Some(text) = self.clipboard_text()
                 && let Some(finder) = self.file_finder.as_mut()
             {
-                for c in text.chars() {
-                    if !c.is_control() {
-                        finder.push_char(c);
-                    }
-                }
+                finder.push_str(&text.chars().filter(|c| !c.is_control()).collect::<String>());
             }
             self.follow_quick_open_prefix();
             return;
@@ -827,6 +1337,9 @@ impl App {
                 self.close_file_finder();
             }
             (KeyCode::Enter, _) => self.open_file_finder_selection(),
+            (KeyCode::Tab, _) => {
+                finder.complete_selected();
+            }
             (KeyCode::Up, _) => finder.select_prev(),
             (KeyCode::Down, _) => finder.select_next(),
             (KeyCode::PageUp, _) => {
@@ -839,16 +1352,9 @@ impl App {
                     finder.select_next();
                 }
             }
-            (KeyCode::Left, _) => finder.move_cursor_left(),
-            (KeyCode::Right, _) => finder.move_cursor_right(),
-            (KeyCode::Home, _) => finder.move_cursor_home(),
-            (KeyCode::End, _) => finder.move_cursor_end(),
-            (KeyCode::Backspace, _) => finder.pop_char(),
-            (KeyCode::Delete, _) => finder.delete_char(),
-            (KeyCode::Char(c), m) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) => {
-                finder.push_char(c);
+            _ => {
+                finder.edit_key(key);
             }
-            _ => {}
         }
         self.follow_quick_open_prefix();
     }
@@ -860,7 +1366,10 @@ impl App {
     /// Go to Symbol's own `:N` mode. Anything else stays a file search,
     /// `name:12` included.
     pub(super) fn follow_quick_open_prefix(&mut self) {
-        let Some(query) = self.file_finder.as_ref().map(|f| f.query.clone()) else {
+        let Some(query) = self.file_finder.as_ref().and_then(|f| {
+            (f.mode == crate::widgets::file_finder::FileFinderMode::QuickOpen)
+                .then(|| f.query.clone())
+        }) else {
             return;
         };
         let mut chars = query.chars();
@@ -894,12 +1403,27 @@ impl App {
     /// Open the highlighted result and dismiss the finder: Enter's action,
     /// shared with a mouse click on a result row.
     pub(super) fn open_file_finder_selection(&mut self) {
-        let Some(finder) = self.file_finder.as_ref() else {
+        use crate::widgets::file_finder::{FileFinderMode, PathAction};
+        let Some(finder) = self.file_finder.as_mut() else {
             return;
         };
+        if finder.defer_path_action(PathAction::Open) {
+            return;
+        }
+        let mode = finder.mode;
         let path = finder.selected_entry().map(|e| e.path.clone());
         let hint = finder.line_hint();
         if let Some(path) = path {
+            if mode == FileFinderMode::OpenFolder {
+                self.close_file_finder();
+                self.load_workspace(super::workspace_load::Request::Folder(path), true, None);
+                return;
+            }
+            if finder.selected_directory() {
+                finder.complete_selected();
+                return;
+            }
+            let preview = mode == FileFinderMode::QuickOpen && self.quick_open_preview;
             self.close_file_finder();
             // `alpha:236-239` (#472): land on the line, centred, and select
             // the range so it reads as highlighted; `alpha:236` lands with
@@ -908,9 +1432,24 @@ impl App {
                 Some(hint) => {
                     let row = hint.line.saturating_sub(1);
                     let col = hint.col.map_or(0, |c| c.saturating_sub(1));
-                    self.open_at(&path, row, col)
+                    if preview {
+                        self.open_at(&path, row, col)
+                    } else {
+                        self.hover.popup = None;
+                        self.hover.diagnostic = None;
+                        self.editor.open_pinned(&path).map(|()| {
+                            self.sync_open_file_poll_mtime();
+                            self.place_caret_at(row, col);
+                        })
+                    }
                 }
-                None => self.editor.open_preview(&path),
+                None => {
+                    if preview {
+                        self.editor.open_preview(&path)
+                    } else {
+                        self.editor.open_pinned(&path)
+                    }
+                }
             };
             match opened {
                 Ok(()) => {
@@ -967,21 +1506,28 @@ impl App {
                     // file (or one that saturated in the parser) was clamped
                     // above, and the clamped truth is the useful signal.
                     let last_line = self.editor.lines.len().max(1);
-                    self.status = match hint {
-                        Some(hint) => match hint.end {
-                            Some(end) => format!(
-                                "Opened {}:{}-{}",
-                                self.status_path(&path),
-                                hint.line.min(last_line),
-                                end.min(last_line)
-                            ),
-                            None => format!(
-                                "Opened {}:{}",
-                                self.status_path(&path),
-                                hint.line.min(last_line)
-                            ),
-                        },
-                        None => format!("Opened {}", self.status_path(&path)),
+                    self.status = if let Some(status) =
+                        self.editor.fallback_open_status(self.status_path(&path))
+                    {
+                        // Explain a viewer refusal even with a line hint (#2711, #1003).
+                        status
+                    } else {
+                        match hint {
+                            Some(hint) => match hint.end {
+                                Some(end) => format!(
+                                    "Opened {}:{}-{}",
+                                    self.status_path(&path),
+                                    hint.line.min(last_line),
+                                    end.min(last_line)
+                                ),
+                                None => format!(
+                                    "Opened {}:{}",
+                                    self.status_path(&path),
+                                    hint.line.min(last_line)
+                                ),
+                            },
+                            None => format!("Opened {}", self.status_path(&path)),
+                        }
                     };
                 }
                 Err(e) => {
@@ -995,31 +1541,10 @@ impl App {
         let Some(finder) = self.file_finder.as_mut() else {
             return;
         };
-        let inside = rect_contains(finder.last_rect, m.column, m.row);
-        match m.kind {
-            MouseEventKind::ScrollDown => {
-                for _ in 0..3 {
-                    finder.select_next();
-                }
-            }
-            MouseEventKind::ScrollUp => {
-                for _ in 0..3 {
-                    finder.select_prev();
-                }
-            }
-            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Down(MouseButton::Right)
-                if !inside =>
-            {
-                self.close_file_finder();
-            }
-            // Click a row to open it, the way VS Code's quick-pick behaves.
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(idx) = finder.row_index_at(m.row) {
-                    finder.selected = idx;
-                    self.open_file_finder_selection();
-                }
-            }
-            _ => {}
+        match answer_mouse(finder, m) {
+            PickerMouse::Close => self.close_file_finder(),
+            PickerMouse::Accept => self.open_file_finder_selection(),
+            PickerMouse::Stay => {}
         }
     }
 
@@ -1054,7 +1579,7 @@ impl App {
             self.reselect_editor_find();
             return;
         }
-        let opts = self.search.opts;
+        let opts = self.editor_find_opts;
         if self.editor.diff.is_some() {
             let initial = self
                 .editor
@@ -1080,7 +1605,7 @@ impl App {
         state.query_selected = !initial.is_empty();
         if !initial.is_empty() {
             state.set_match_count(
-                crate::widgets::editor_find::count_matches(&self.editor.lines, &initial, opts),
+                crate::find::count_matches(&self.editor.lines, &initial, opts),
                 false,
             );
             self.editor
@@ -1139,7 +1664,8 @@ impl App {
                     tab.find_range = None;
                 }
             }
-            self.editor.set_search_highlight(None, self.search.opts);
+            self.editor
+                .set_search_highlight(None, self.editor_find_opts);
             if let Some(diff) = self.editor.diff.as_mut() {
                 diff.find.needle = None;
                 diff.find.active = None;
@@ -1158,7 +1684,7 @@ impl App {
         let half = inner.width / 2;
         let text_cols = match self.editor.diff.as_ref() {
             Some(diff) => {
-                let r_gutter = (diff.right_lines.len() + 1).to_string().len() as u16 + 1;
+                let r_gutter = diff.right_gutter_width();
                 inner
                     .width
                     .saturating_sub(half + 1)
@@ -1260,7 +1786,7 @@ impl App {
         state.query = new_query;
         let opts = state.opts;
         state.set_match_count(
-            crate::widgets::editor_find::count_matches_in(scope, &state.query, opts, window),
+            crate::find::count_matches_in(scope, &state.query, opts, window),
             false,
         );
         if state.query.is_empty() {
@@ -1453,7 +1979,7 @@ impl App {
         }
     }
 
-    pub(super) fn jump_editor_to_match(&mut self, m: crate::widgets::editor_find::MatchPos) {
+    pub(super) fn jump_editor_to_match(&mut self, m: crate::find::MatchPos) {
         self.editor.cursor_row = m.row;
         self.editor.cursor_col = m.col_chars;
         self.editor.active_search_match = Some((m.row, m.col_chars, m.len_chars));
@@ -1474,18 +2000,18 @@ impl App {
         &self,
         forward: bool,
         needle: &str,
-        opts: crate::widgets::search::SearchOpts,
+        opts: crate::search::SearchOpts,
         row: usize,
         col: usize,
         skip_current: bool,
-    ) -> Option<crate::widgets::editor_find::MatchPos> {
+    ) -> Option<crate::find::MatchPos> {
         let range = self.editor_find_range();
         let (scope, first, window) = editor_find_lines(&self.editor, range);
         let (row, col) = editor_find_scope_pos(scope, first, window, (row, col))?;
         let step = if forward {
-            crate::widgets::editor_find::find_next_match_in
+            crate::find::find_next_match_in
         } else {
-            crate::widgets::editor_find::find_prev_match_in
+            crate::find::find_prev_match_in
         };
         let mut m = step(scope, needle, opts, window, row, col, skip_current)?;
         m.row += first;
@@ -1504,20 +2030,13 @@ impl App {
         };
         let opts = state.opts;
         state.match_index = at.filter(|_| !outside).and_then(|(row, col)| {
-            crate::widgets::editor_find::match_index_at_in(
-                scope,
-                &state.query,
-                opts,
-                window,
-                row,
-                col,
-            )
+            crate::find::match_index_at_in(scope, &state.query, opts, window, row, col)
         });
     }
 
     /// The range Find in Selection limits the open find bar to: the active
     /// tab's own (#1577), so another tab never searches by its coordinates.
-    pub(super) fn editor_find_range(&self) -> Option<crate::widgets::editor_find::FindRange> {
+    pub(super) fn editor_find_range(&self) -> Option<crate::find::FindRange> {
         self.editor_find.as_ref()?;
         self.editor.find_range
     }
@@ -1566,8 +2085,34 @@ impl App {
         self.editor_find_recount();
     }
 
+    /// Flip one of the editor find bar's mode toggles (`Aa`, `ab`, `.*`, `AB`),
+    /// from a chip click or `Alt+C` / `Alt+W` / `Alt+R` / `Alt+P`, and re-run
+    /// the active surface's match search under it (#947).
+    pub(super) fn toggle_editor_find_opt(&mut self, toggle: crate::widgets::search::SearchToggle) {
+        use crate::widgets::search::SearchToggle;
+        let Some(state) = self.editor_find.as_mut() else {
+            return;
+        };
+        let on = toggle.flip(&mut state.opts);
+        self.editor_find_opts = state.opts;
+        let name = toggle.name();
+        self.status = format!("Find: {name} {}", if on { "on" } else { "off" });
+        // Preserve Case shapes replacements only: the matches stay as they are.
+        if toggle == SearchToggle::PreserveCase {
+            return;
+        }
+        if self.editor.diff.is_some() {
+            self.diff_find_apply(0);
+        } else if self.editor.log.is_some() {
+            let query = state.query.clone();
+            self.log_find_set_query(query);
+        } else {
+            self.editor_find_recount();
+        }
+    }
+
     /// Recount the find bar's matches and re-place the active one, after
-    /// its scope changed under an unchanged query.
+    /// its scope or mode toggles changed under an unchanged query.
     pub(super) fn editor_find_recount(&mut self) {
         let range = self.editor_find_range();
         let (scope, _, window) = editor_find_lines(&self.editor, range);
@@ -1576,13 +2121,16 @@ impl App {
         };
         let (needle, opts) = (state.query.clone(), state.opts);
         state.set_match_count(
-            crate::widgets::editor_find::count_matches_in(scope, &needle, opts, window),
+            crate::find::count_matches_in(scope, &needle, opts, window),
             false,
         );
         self.editor.active_search_match = None;
         if needle.is_empty() {
+            state.match_index = None;
+            self.editor.set_search_highlight(None, opts);
             return;
         }
+        self.editor.set_search_highlight(Some(needle.clone()), opts);
         let (row, col) = (self.editor.cursor_row, self.editor.cursor_col);
         if let Some(m) = self.editor_find_step(true, &needle, opts, row, col, false) {
             self.jump_editor_to_match(m);
@@ -1689,6 +2237,13 @@ impl App {
         // Ahead of the selected query below, which `Alt+L` must not clear.
         if key.modifiers == KeyModifiers::ALT && matches!(key.code, KeyCode::Char('l' | 'L')) {
             self.toggle_editor_find_in_selection();
+            return;
+        }
+        // VS Code's Alt+C / Alt+W / Alt+R / Alt+P toggle Match Case, Whole
+        // Word, Regex, and Preserve Case from either row without clearing a
+        // selected query (#947).
+        if let Some(toggle) = search_toggle_for_key(key) {
+            self.toggle_editor_find_opt(toggle);
             return;
         }
         // A selected query (#1278) is replaced by what is typed or pasted
@@ -1856,14 +2411,9 @@ impl App {
         let Some(line) = self.editor.lines.get(row) else {
             return;
         };
-        let Some(text) = crate::widgets::editor_find::expand_replacement(
-            line,
-            col,
-            len,
-            &needle,
-            &replacement,
-            opts,
-        ) else {
+        let Some(text) =
+            crate::find::expand_replacement(line, col, len, &needle, &replacement, opts)
+        else {
             // Stale match position (buffer changed underneath): resync
             // instead of splicing blindly.
             self.editor_find_jump_next();
@@ -1876,7 +2426,7 @@ impl App {
             && let Some((start, end)) = self.editor.find_range.as_mut()
         {
             // As `replace_find_match` put it in: a `\r` is a line break too.
-            let text = crate::widgets::editor::normalize_newlines(&text);
+            let text = crate::text_edit::normalize_newlines(&text);
             let breaks = text.matches('\n').count();
             if row == end.0 {
                 let after = end.1.saturating_sub(col + len);
@@ -1897,17 +2447,19 @@ impl App {
         let (scope, _, window) = editor_find_lines(&self.editor, range);
         if let Some(s) = self.editor_find.as_mut() {
             s.set_match_count(
-                crate::widgets::editor_find::count_matches_in(scope, &needle, opts, window),
+                crate::find::count_matches_in(scope, &needle, opts, window),
                 false,
             );
         }
+        // After a match of zero width the same place can match again (the new
+        // end of the line for `$`): on to the next, or it would never end.
         if let Some(m) = self.editor_find_step(
             true,
             &needle,
             opts,
             self.editor.cursor_row,
             self.editor.cursor_col,
-            false,
+            len == 0,
         ) {
             self.jump_editor_to_match(m);
         }
@@ -1932,13 +2484,9 @@ impl App {
         let range = self.editor_find_range();
         let (scope, first, window) = editor_find_lines(&self.editor, range);
         let scope_end = first + scope.len();
-        let Some((replaced, n)) = crate::widgets::editor_find::replace_all_in_lines_in(
-            scope,
-            &needle,
-            &replacement,
-            opts,
-            window,
-        ) else {
+        let Some((replaced, n)) =
+            crate::find::replace_all_in_lines_in(scope, &needle, &replacement, opts, window)
+        else {
             return;
         };
         if n == 0 {
@@ -1977,7 +2525,7 @@ impl App {
             // matches, and a hard zero would read "No results" over a body
             // still painted full of highlights.
             s.set_match_count(
-                crate::widgets::editor_find::count_matches_in(scope, &needle, opts, window),
+                crate::find::count_matches_in(scope, &needle, opts, window),
                 false,
             );
             s.match_index = None;
@@ -2013,6 +2561,7 @@ impl App {
             include: self.search.include.clone(),
             exclude: self.search.exclude.clone(),
         };
+        self.search.settle_hits();
         let text = crate::search_editor::render(&header, &self.search.hits, &self.tree.root);
         let label = search_editor_label(&header.query);
         match self.editor.open_text_buffer(&label, &text) {
@@ -2048,12 +2597,12 @@ impl App {
         let query = header.query.clone();
         let header_query = query.clone();
         let opts = header.opts;
-        let filter = crate::widgets::search::PathFilter::new(&header.include, &header.exclude);
+        let filter = crate::search::PathFilter::new(&header.include, &header.exclude);
         std::thread::spawn(move || {
             let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let sink = hits.clone();
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            crate::widgets::search::search_workspace_streaming_filtered(
+            let truncated = crate::search::search_workspace_streaming_filtered(
                 &root,
                 &query,
                 opts,
@@ -2067,7 +2616,7 @@ impl App {
                 },
             );
             let all = hits.lock().map(|h| h.clone()).unwrap_or_default();
-            let _ = tx.send(all);
+            let _ = tx.send((all, truncated));
         });
         self.search_editor_job = Some((label, header, rx));
         self.status = format!(
@@ -2081,7 +2630,7 @@ impl App {
         let Some((_, _, rx)) = self.search_editor_job.as_ref() else {
             return false;
         };
-        let Ok(hits) = rx.try_recv() else {
+        let Ok((hits, truncated)) = rx.try_recv() else {
             return false;
         };
         let (label, header, _) = self.search_editor_job.take().expect("checked");
@@ -2098,7 +2647,11 @@ impl App {
             landed = true;
         });
         if landed {
-            self.status = format!("Search Editor: {} result(s)", hits.len());
+            self.status = if truncated {
+                format!("Search Editor: {}+ result(s) (limit reached)", hits.len())
+            } else {
+                format!("Search Editor: {} result(s)", hits.len())
+            };
         }
         landed
     }
@@ -2131,7 +2684,7 @@ impl App {
         } else {
             "Search: project exclusions off, searching every folder"
         });
-        if !crate::widgets::search::as_typed(&self.search.query).is_empty() {
+        if !crate::search::as_typed(&self.search.query).is_empty() {
             self.submit_search_query();
         }
     }
@@ -2140,12 +2693,12 @@ impl App {
     /// (#1345): VS Code's file search honours both exclude settings.
     pub(super) fn without_project_excludes(
         &self,
-        entries: std::sync::Arc<Vec<crate::widgets::file_finder::FileEntry>>,
-    ) -> std::sync::Arc<Vec<crate::widgets::file_finder::FileEntry>> {
+        entries: std::sync::Arc<Vec<crate::file_index::FileEntry>>,
+    ) -> std::sync::Arc<Vec<crate::file_index::FileEntry>> {
         if self.search.project_exclude.is_empty() {
             return entries;
         }
-        let filter = crate::widgets::search::PathFilter::excluding(&self.search.project_exclude);
+        let filter = crate::search::PathFilter::excluding(&self.search.project_exclude);
         let kept = entries
             .iter()
             .filter(|e| {
@@ -2169,14 +2722,10 @@ impl App {
 /// tab's symbol (#369) or the whole buffer.
 pub(super) fn editor_find_lines(
     editor: &crate::widgets::editor::Editor,
-    range: Option<crate::widgets::editor_find::FindRange>,
-) -> (
-    &[String],
-    usize,
-    Option<crate::widgets::editor_find::FindRange>,
-) {
+    range: Option<crate::find::FindRange>,
+) -> (&[String], usize, Option<crate::find::FindRange>) {
     if let Some(range) = range {
-        let ((r0, c0), (r1, c1)) = crate::widgets::editor_find::clamp_range(&editor.lines, range);
+        let ((r0, c0), (r1, c1)) = crate::find::clamp_range(&editor.lines, range);
         let lines = editor.lines.get(r0..=r1).unwrap_or(&[]);
         return (lines, r0, Some(((0, c0), (r1 - r0, c1))));
     }
@@ -2191,7 +2740,7 @@ pub(super) fn editor_find_lines(
 pub(super) fn editor_find_scope_pos(
     scope: &[String],
     first: usize,
-    window: Option<crate::widgets::editor_find::FindRange>,
+    window: Option<crate::find::FindRange>,
     (row, col): (usize, usize),
 ) -> Option<(usize, usize)> {
     let last = scope.len().checked_sub(1)?;

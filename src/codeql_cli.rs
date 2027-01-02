@@ -115,12 +115,7 @@ pub fn resolve(
             source: Source::Settings,
         };
     }
-    let on_path = path_env
-        .map(|p| std::env::split_paths(p).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|dir| dir.join(exe_name()))
-        .find(|p| p.is_file());
+    let on_path = crate::proc::find::on_path_in(exe_name(), path_env);
     if let Some(program) = on_path {
         return Resolved {
             program,
@@ -219,15 +214,18 @@ pub fn install_from_zip(zip: &Path, root: &Path, version: &str) -> Result<PathBu
 
 /// Fetch the newest release's version from [`RELEASES_LATEST_URL`].
 fn fetch_latest() -> Result<String, String> {
-    let resp = crate::net::builder(RELEASES_LATEST_URL)
+    let mut resp = crate::net::builder(RELEASES_LATEST_URL)
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .get(RELEASES_LATEST_URL)
-        .set("Accept", "application/vnd.github+json")
-        .set("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| e.to_string())?;
-    let body = resp.into_string().map_err(|e| e.to_string())?;
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
     crate::update_check::latest_from_release_json(&body)
         .ok_or_else(|| String::from("GitHub's answer named no release version"))
 }
@@ -242,10 +240,10 @@ fn download(url: &str, dest: &Path, progress: &mut dyn FnMut(u64)) -> Result<(),
         .timeout_read(std::time::Duration::from_secs(60))
         .build()
         .get(url)
-        .set("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| e.to_string())?;
-    let mut reader = resp.into_reader();
+    let mut reader = resp.into_body().into_reader();
     let mut out = std::fs::File::create(dest).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 1 << 16];
     let mut total = 0u64;
@@ -302,11 +300,17 @@ pub fn download_and_install(
     asset: &str,
     send: &dyn Fn(JobUpdate),
 ) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    // One croft installs a version at a time: another waits here, then finds
+    // it installed. Without the lock the two would write the same files, so
+    // nothing is installed then.
+    let lock_path = root.join(format!("{version}.lock"));
+    let lock = std::fs::File::create(&lock_path).and_then(|f| f.lock().map(|()| f));
+    let _lock = lock.map_err(|e| format!("could not lock {}: {e}", lock_path.display()))?;
     let program = managed_program(root, version);
     if program.is_file() {
         return Ok(program);
     }
-    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let zip = root.join(format!("{version}.download.zip"));
     let url = download_url(version, asset);
     let mut last_mb = u64::MAX;
@@ -354,9 +358,34 @@ pub fn write_test_archive(zip: &Path, launcher: &str) {
 mod tests {
     use super::*;
 
+    /// An empty program at `path` that can run.
     fn touch(path: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, "").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// #2808: a `codeql` on PATH that cannot run is passed over for the
+    /// next one, as a shell passes it over.
+    #[test]
+    fn a_codeql_on_path_that_cannot_run_is_passed_over() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let (first, second) = (tmp.path().join("a"), tmp.path().join("b"));
+        touch(&first.join(exe_name()));
+        std::fs::set_permissions(
+            first.join(exe_name()),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        touch(&second.join(exe_name()));
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        let r = resolve(None, None, Some(&path), &tmp.path().join("cache"));
+        assert_eq!(
+            (r.program, r.source),
+            (second.join(exe_name()), Source::Path)
+        );
     }
 
     #[test]
@@ -470,5 +499,43 @@ mod tests {
         assert!(install_from_zip(&bad, &root, "2.21.0").is_err());
         assert!(!root.join("2.21.0").exists());
         assert!(!root.join("2.21.0.partial").exists());
+    }
+
+    /// Two crofts that install one version at once: one downloads it, the
+    /// other waits and uses that.
+    #[cfg(unix)]
+    #[test]
+    fn a_version_two_ask_for_at_once_is_downloaded_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tmp = tempfile::tempdir().unwrap();
+        let zip = tmp.path().join("release.zip");
+        write_test_archive(&zip, "#!/bin/sh\n");
+        let root = tmp.path().join("cli");
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&downloads);
+        let net = Net {
+            latest: Arc::new(|| Err(String::from("offline"))),
+            download: Arc::new(move |_, dest, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::fs::copy(&zip, dest).map_err(|e| e.to_string())?;
+                Ok(())
+            }),
+        };
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    let program = download_and_install(&net, &root, "2.20.0", "a.zip", &|_| {});
+                    assert_eq!(program, Ok(managed_program(&root, "2.20.0")));
+                });
+            }
+        });
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+
+        // Without the lock nothing is downloaded.
+        std::fs::create_dir_all(root.join("2.21.0.lock")).unwrap();
+        let why = download_and_install(&net, &root, "2.21.0", "a.zip", &|_| {}).unwrap_err();
+        assert!(why.starts_with("could not lock "), "{why}");
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
     }
 }

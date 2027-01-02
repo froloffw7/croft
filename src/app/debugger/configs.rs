@@ -9,7 +9,7 @@ impl App {
     /// Starts with the adapter.
     pub fn open_add_debug_config(&mut self) {
         use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
-        self.debug_config_draft = None;
+        self.debug.config_draft = None;
         let rows = crate::dap::configs::DRAFT_TYPES
             .iter()
             .map(|(id, label)| ListRow {
@@ -36,7 +36,7 @@ impl App {
         retry: Option<&str>,
     ) {
         use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
-        let Some(draft) = self.debug_config_draft.as_ref() else {
+        let Some(draft) = self.debug.config_draft.as_ref() else {
             return;
         };
         let Some(field) = field else {
@@ -59,7 +59,7 @@ impl App {
         field: crate::dap::configs::DraftField,
         value: &str,
     ) {
-        let Some(draft) = self.debug_config_draft.as_mut() else {
+        let Some(draft) = self.debug.config_draft.as_mut() else {
             return;
         };
         match draft.set(field, value) {
@@ -77,14 +77,15 @@ impl App {
     /// Write the finished draft to `.croft/launch.json` and pick up the file
     /// again, so the new configuration is in the picker and F5 at once.
     pub(in crate::app) fn finish_debug_config_draft(&mut self) {
-        let Some(draft) = self.debug_config_draft.take() else {
+        let Some(draft) = self.debug.config_draft.take() else {
             return;
         };
         let root = self.active_workspace_root();
         match crate::dap::configs::add_to_croft_launch_json(&root, &draft) {
             Ok(_) => {
-                self.debug_configs = crate::dap::configs::discover_configs(&root);
+                self.debug.configs = crate::dap::configs::discover_configs(&root);
                 self.selected_debug_config = Some(draft.name.clone());
+                self.debug.selected_origin = Some((root, ".croft/launch.json"));
                 self.selected_debug_compound = None;
                 self.run_debug.selected_config = Some(draft.name.clone());
                 self.status = format!(
@@ -96,13 +97,48 @@ impl App {
         }
     }
 
-    /// Debug: Select and Start Debugging — the launch.json configurations
-    /// plus the synthesized zero-config entry.
+    /// Read folder launches in active-folder-first order and the explicitly
+    /// opened workspace's launch block. All callers use the same catalog so
+    /// the picker, badge and repeat launches see the same entries.
+    pub(super) fn debug_entries(
+        &self,
+    ) -> (
+        Vec<crate::dap::configs::DebugConfig>,
+        Vec<crate::dap::configs::Compound>,
+    ) {
+        let active = self.active_workspace_root_path();
+        let roots = std::iter::once(active).chain(self.roots.iter().filter(|path| *path != active));
+        let workspace = self.workspace_definition();
+        let launch = workspace
+            .as_ref()
+            .and_then(|w| w.launch.as_ref())
+            .map(|launch| (self.workspace_root(), launch));
+        crate::dap::configs::launch_entries(roots, launch)
+    }
+
+    /// List folder and workspace launches alongside the active file.
     pub fn open_debug_config_picker(&mut self) {
         use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
-        let root = self.active_workspace_root();
-        self.debug_configs = crate::dap::configs::discover_configs(&root);
-        self.debug_compounds = crate::dap::configs::discover_compounds(&root);
+        (self.debug.configs, self.debug.compounds) = self.debug_entries();
+        let folders = self.workspace_folders();
+        let source_label = |source: &str, root: Option<&Path>| {
+            if source == crate::dap::configs::WORKSPACE_LAUNCH {
+                return self
+                    .workspace_file
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| source.to_string());
+            }
+            if self.roots.is_multi()
+                && let Some((name, _)) = folders
+                    .iter()
+                    .find(|(_, folder)| Some(folder.as_path()) == root)
+            {
+                return format!("{name}/{source}");
+            }
+            source.to_string()
+        };
         let mut rows = vec![ListRow {
             id: String::from("active"),
             label: String::from("Debug active file — no configuration"),
@@ -118,36 +154,30 @@ impl App {
         // launch a different configuration than the row says as soon as any
         // entry declares a `presentation`.
         let entries: Vec<(ListRow, Option<crate::dap::configs::Presentation>)> = self
-            .debug_configs
+            .debug
+            .configs
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                (
-                    ListRow {
-                        id: i.to_string(),
-                        label: format!("{} — {} · {}", c.name, c.type_name, c.source),
-                    },
-                    c.presentation.clone(),
-                )
+                let source = source_label(c.source, c.root.as_deref());
+                let row = ListRow {
+                    id: i.to_string(),
+                    label: format!("{} — {} · {source}", c.name, c.type_name),
+                };
+                (row, c.presentation.clone())
             })
-            // Compounds are listed so a workspace's own launch.json is
-            // reflected honestly. Selecting one LAUNCHES it when it names a
-            // single configuration and carries no key croft cannot honour;
-            // otherwise it reports what is missing (#310) rather than
-            // launching a subset, which would debug something other than what
-            // was asked for.
-            .chain(self.debug_compounds.iter().enumerate().map(|(i, c)| {
-                (
-                    ListRow {
-                        id: format!("compound:{i}"),
-                        label: format!(
-                            "{} — compound of {}",
-                            c.name,
-                            c.configurations.join(", ")
-                        ),
-                    },
-                    c.presentation.clone(),
-                )
+            .chain(self.debug.compounds.iter().enumerate().map(|(i, c)| {
+                let members = c.configurations.join(", ");
+                let mut label = format!("{} — compound of {members}", c.name);
+                if self.roots.is_multi() || self.workspace_file.is_some() {
+                    label.push_str(" · ");
+                    label.push_str(&source_label(c.source, c.root.as_deref()));
+                }
+                let row = ListRow {
+                    id: format!("compound:{i}"),
+                    label,
+                };
+                (row, c.presentation.clone())
             }))
             .collect();
         rows.extend(

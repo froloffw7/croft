@@ -131,6 +131,7 @@ impl App {
             .count();
         if same_name == 0 {
             let history_path = Self::codeql_history_path();
+            let _held = crate::codeql_query::History::hold(&history_path);
             let mut history = crate::codeql_query::History::load(&history_path);
             if history.adopt_legacy(&old, path)
                 && let Err(e) = history.save(&history_path)
@@ -206,11 +207,11 @@ impl App {
         index: usize,
         job: crate::codeql_query::DbJob,
     ) {
-        if let Some((_, running, _, _)) = self.codeql_upgrade.as_ref() {
+        if let Some((_, running, _, _)) = self.codeql_jobs.upgrade.as_ref() {
             self.status = format!("A CodeQL database {} is already running", running.noun());
             return;
         }
-        if self.codeql_run.is_some() {
+        if self.codeql_jobs.run_pending() {
             self.status = format!(
                 "Wait for the CodeQL query run to finish before {}",
                 job.gerund()
@@ -221,20 +222,20 @@ impl App {
         let Some(db) = store.databases.get(index).cloned() else {
             return;
         };
-        let program = self.codeql_program.clone();
+        let program = self.codeql_jobs.program.clone();
         let path = db.path.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(Self::codeql_command(&program, &job.args(&path)));
         });
         self.status = job.running(&db.name);
-        self.codeql_upgrade = Some((rx, job, db.name, db.path));
+        self.codeql_jobs.upgrade = Some((rx, job, db.name, db.path));
     }
 
     /// Collect a finished database upgrade or cache cleanup (#578) onto the
     /// status line.
     pub fn drain_codeql_upgrade(&mut self) -> bool {
-        let Some((rx, _, _, _)) = self.codeql_upgrade.as_ref() else {
+        let Some((rx, _, _, _)) = self.codeql_jobs.upgrade.as_ref() else {
             return false;
         };
         let outcome = match rx.try_recv() {
@@ -244,7 +245,7 @@ impl App {
                 Err(String::from("the job stopped unexpectedly"))
             }
         };
-        let Some((_, job, name, _)) = self.codeql_upgrade.take() else {
+        let Some((_, job, name, _)) = self.codeql_jobs.upgrade.take() else {
             return false;
         };
         self.status = job.finished(&name, outcome);
@@ -252,18 +253,19 @@ impl App {
     }
 
     /// The databases "Delete Unused Databases" removes: copies in croft's
-    /// cache that no query history entry ran on, never the current one or
-    /// one being upgraded. A database the user pointed at elsewhere is
+    /// cache that no query history entry ran on, never the current one, one
+    /// being upgraded or one that a waiting query is for. A database the user pointed at elsewhere is
     /// theirs and never listed.
     pub(in crate::app) fn unused_codeql_databases(&self) -> Vec<PathBuf> {
         let store = crate::codeql_db::DatabaseStore::load(&Self::codeql_db_store_path());
         let history = crate::codeql_query::History::load(&Self::codeql_history_path());
-        let upgrading = self.codeql_upgrade.as_ref().map(|(_, _, _, p)| p);
+        let upgrading = self.codeql_jobs.upgrade.as_ref().map(|(_, _, _, p)| p);
         store
             .databases
             .iter()
             .enumerate()
             .filter(|&(i, d)| store.current != Some(i) && Some(&d.path) != upgrading)
+            .filter(|(_, d)| !self.codeql_jobs.waits_for(&d.path))
             .filter(|(_, d)| Self::codeql_cached_copy(&d.path).is_some())
             .filter(|(_, d)| {
                 let mut names = vec![d.name.as_str()];
@@ -362,11 +364,11 @@ impl App {
             .retain(|path, _| store.databases.iter().any(|db| &db.path == path));
         for db in &store.databases {
             if self.codeql.db_sizes.contains_key(&db.path)
-                || !self.codeql_size_pending.insert(db.path.clone())
+                || !self.codeql_jobs.size_pending.insert(db.path.clone())
             {
                 continue;
             }
-            let tx = self.codeql_size_tx.clone();
+            let tx = self.codeql_jobs.size_tx.clone();
             let path = db.path.clone();
             std::thread::spawn(move || {
                 let size = crate::codeql_db::folder_size(&path);

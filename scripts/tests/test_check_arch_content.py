@@ -15,7 +15,10 @@ the last of each and reports the wrong path - or nothing at all.
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -108,6 +111,69 @@ class Gutting(unittest.TestCase):
         after = doc(["src/", "└── a/                   does a thing, one file per area"])
         self.assertEqual(gate.compare(before, after), ([], []))
 
+    def test_a_row_whose_file_git_saw_renamed_is_not_dropped(self):
+        """`src/a/walk.rs` moved to `src/b/walk.rs`: git sees the rename, so
+        the row under the new folder is the same module's. Without the
+        rename the old row is reported as dropped."""
+        before = doc(["src/", "├── a/                   the a parts", "│   └── walk.rs          walks the tree", "└── b/                   the b parts"])
+        after = doc(["src/", "├── a/                   the a parts", "└── b/                   the b parts", "    └── walk.rs          walks the tree"])
+        self.assertEqual(gate.compare(before, after)[1], ["src/a/walk.rs"])
+        self.assertEqual(gate.compare(before, after, {"src/a/walk.rs": "src/b/walk.rs"}), ([], []))
+
+    def test_a_renamed_row_gutted_under_its_new_path_counts_its_new_section(self):
+        """`src/a/walk.rs` moved to `src/b/walk.rs` beside another
+        `walk.rs`, so the bare name stands for neither: a section headed by
+        the new path is the moved row's home, and with no section the shrink
+        is still reported."""
+        before = doc([
+            "src/",
+            "├── a/                   the a parts",
+            "│   └── walk.rs          " + self.LONG,
+            "├── b/                   the b parts",
+            "└── c/                   the c parts",
+            "    └── walk.rs          walks c",
+        ])
+        after = [
+            "src/",
+            "├── a/                   the a parts",
+            "├── b/                   the b parts",
+            "│   └── walk.rs          short",
+            "└── c/                   the c parts",
+            "    └── walk.rs          walks c",
+        ]
+        renamed = {"src/a/walk.rs": "src/b/walk.rs"}
+        shrunk, dropped = gate.compare(before, doc(after), renamed)
+        self.assertEqual(([n for n, _, _ in shrunk], dropped), (["src/a/walk.rs"], []))
+        self.assertEqual(gate.compare(before, doc(after, ["src/b/walk.rs"]), renamed), ([], []))
+        self.assertEqual(len(gate.compare(before, doc(after, ["walk.rs"]), renamed)[0]), 1)
+
+    def test_a_renamed_row_cannot_borrow_a_section_through_a_name_the_new_tree_shares(self):
+        """`src/a/walk.rs` became `src/b/parse.rs` beside an existing
+        `src/c/parse.rs`. Only the new tree has two `parse.rs`, and that is
+        enough: the bare name stands for neither, so `### src/c/parse.rs`
+        is not the moved row's section, while `### src/b/parse.rs` is."""
+        before = doc([
+            "src/",
+            "├── a/                   the a parts",
+            "│   └── walk.rs          " + self.LONG,
+            "├── b/                   the b parts",
+            "└── c/                   the c parts",
+            "    └── parse.rs         parses c",
+        ])
+        after = [
+            "src/",
+            "├── a/                   the a parts",
+            "├── b/                   the b parts",
+            "│   └── parse.rs         short",
+            "└── c/                   the c parts",
+            "    └── parse.rs         parses c",
+        ]
+        renamed = {"src/a/walk.rs": "src/b/parse.rs"}
+        shrunk, dropped = gate.compare(before, doc(after, ["src/c/parse.rs"]), renamed)
+        self.assertEqual(([n for n, _, _ in shrunk], dropped), (["src/a/walk.rs"], []))
+        self.assertEqual(gate.compare(before, doc(after, ["src/b/parse.rs"]), renamed), ([], []))
+        self.assertEqual(len(gate.compare(before, doc(after, ["parse.rs"]), renamed)[0]), 1)
+
     def test_a_file_row_gutted_on_its_way_into_a_directory_is_reported(self):
         before = doc(["src/", "└── a.rs                 " + self.LONG])
         after = doc(["src/", "└── a/                   short"])
@@ -128,6 +194,26 @@ class Threshold(unittest.TestCase):
 
     def test_just_under_the_threshold_is_not(self):
         self.assertEqual(self.shrink_by(gate.SHRINK_THRESHOLD - 1), [])
+
+
+class Deletion(unittest.TestCase):
+    """A module that is gone may take its row with it."""
+
+    def test_only_a_file_gone_since_the_base_counts_as_deleted(self):
+        here = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            try:
+                for name in ("gone.rs", "kept.rs"):
+                    open(name, "w").close()
+                git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+                for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "base"]):
+                    subprocess.run(git + args, check=True)
+                os.remove("gone.rs")
+                names = ("gone.rs", "kept.rs", "never.rs")
+                self.assertEqual([gate.deleted(n, "HEAD") for n in names], [True, False, False])
+            finally:
+                os.chdir(here)
 
 
 if __name__ == "__main__":

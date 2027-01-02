@@ -2,6 +2,16 @@
 //! tools, viewers) and Show Memory Usage.
 
 use super::*;
+use crate::widgets::picker_query::QueryField;
+use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
+
+/// An extension on its way from the signed index.
+pub(super) struct ExtensionAdd {
+    pub(super) id: String,
+    /// Whether it replaces the one that is installed.
+    pub(super) update: bool,
+    pub(super) job: crate::jobs::Job<Result<(), String>>,
+}
 
 impl App {
     /// Pull the one-shot remote-extension-index refresh if it has finished.
@@ -68,6 +78,12 @@ impl App {
         let installed = crate::mcp::catalog::installed_ids(&self.extensions_dir());
         let changed = installed != self.installed_extensions;
         self.installed_extensions = installed;
+        self.ext_updates = self.extension_updates();
+        // One that got here some other way, as from a bundle, failed no more.
+        self.ext_failures.retain(|id, _| {
+            !self.installed_extensions.contains(id) || self.ext_updates.contains_key(id)
+        });
+        self.show_extension_states();
         if self.installed_extensions.contains("codeql") != had_codeql {
             self.codeql_availability_changed();
         }
@@ -80,12 +96,14 @@ impl App {
     /// set as they are now (#1842): one added, removed or toggled serves its
     /// files, or stops serving them, without a relaunch.
     pub(super) fn reload_lsp_extensions(&mut self) {
-        if self.lsp.is_none() {
+        let user_with_dirs =
+            crate::ext_manifest::read_extension_sources_with_dirs(&self.extensions_dir());
+        self.reload_grammars(&user_with_dirs);
+        if self.lsp.manager.is_none() {
             return;
         }
-        let sources = crate::lsp::manifest::read_extension_sources(&self.extensions_dir());
-        let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
-        let gone = match self.lsp.as_mut() {
+        let sources: Vec<&str> = user_with_dirs.iter().map(|(_, s)| s.as_str()).collect();
+        let gone = match self.lsp.manager.as_mut() {
             Some(lsp) => lsp.reload_extensions(&sources, &self.disabled_extensions),
             None => return,
         };
@@ -95,13 +113,62 @@ impl App {
         // The worker withdraws what a server it stops reported only on the
         // documents it held open; what it reported on files never opened
         // would stay in PROBLEMS with nothing left to clear it.
-        for by_source in self.lsp_diagnostics.values_mut() {
+        for by_source in self.lsp.diagnostics.values_mut() {
             by_source
                 .retain(|key, _| !gone.contains(&crate::lsp::manager::diagnostics_source(key)));
         }
-        self.lsp_diagnostics
+        self.lsp
+            .diagnostics
             .retain(|_, by_source| !by_source.is_empty());
         self.rebuild_problems();
+    }
+
+    /// Take the syntax grammars of the enabled extensions as they are now
+    /// (#1632). An open file follows one that appeared, changed or went away,
+    /// unless its language was picked by hand.
+    fn reload_grammars(&mut self, sources: &[(PathBuf, String)]) {
+        use crate::widgets::editor::Editor;
+        let detected = |tab: &Editor| {
+            let first_line = tab.lines.first().map(String::as_str);
+            crate::highlight::lang_for_path_and_first_line(tab.path.as_ref()?, first_line)
+        };
+        let following: std::collections::HashSet<u64> = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|group| group.editors.iter())
+            .filter(|tab| tab.path.is_some() && !tab.has_non_text_view())
+            .filter(|tab| !tab.language_picked_by_hand() && tab.language() == detected(tab))
+            .map(|tab| tab.tab_id)
+            .collect();
+        crate::highlight::reload_enabled_grammars(sources, &self.disabled_extensions);
+        self.sync_coloring_programs();
+        let shown = self.editor.language();
+        for tab in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|group| group.editors.iter_mut())
+        {
+            let now = match following.contains(&tab.tab_id) {
+                true => detected(tab),
+                false => tab.language(),
+            };
+            // The rules behind an extension's language may have changed too.
+            let stale = matches!(now, Some(crate::highlight::LangKind::Custom(_)));
+            if now == tab.language() {
+                if stale {
+                    tab.restart_highlighting();
+                }
+                continue;
+            }
+            match tab.language_picked_by_hand() {
+                true => tab.pick_language(now),
+                false => tab.set_language(now),
+            }
+        }
+        if self.editor.language() != shown {
+            self.forget_outline();
+            self.outline.clear();
+        }
     }
 
     /// Extensions: Compare with VS Code (#352). Lists what VS Code has
@@ -151,8 +218,18 @@ impl App {
             // Backspace, which edits the filter). Reaches the app on both iTerm2
             // and Ghostty as a plain key, so no chord forwarder is needed.
             KeyCode::Delete => self.uninstall_selected_extension(),
+            KeyCode::Left => self.extensions.move_filter_caret(|t, c| {
+                crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))
+            }),
+            KeyCode::Right => self.extensions.move_filter_caret(|t, c| {
+                crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
+            }),
+            KeyCode::Home => self.extensions.move_filter_caret(|_, _| 0),
+            KeyCode::End => self
+                .extensions
+                .move_filter_caret(|t, _| crate::widgets::line_edit::char_len(t)),
             KeyCode::Backspace if !self.extensions.filter_is_empty() => {
-                self.extensions.pop_filter_char()
+                self.extensions.backspace_filter(key_walks_by_word(key))
             }
             KeyCode::Char(c) if !has_mod => self.extensions.push_filter_char(c),
             // Esc clears an active filter first; a second Esc leaves the view.
@@ -191,33 +268,7 @@ impl App {
                 .selected_install_target()
                 .map(str::to_string)
                 .unwrap_or(id);
-            match crate::mcp::catalog::install_in(&self.extensions_dir(), &id) {
-                Ok(_) => {
-                    // Adding is asking for it: a disabled state left from
-                    // when it was built in (CodeQL, #1842) must not hide it.
-                    let saved = if self.disabled_extensions.remove(&id) {
-                        crate::prefs::save_disabled_extensions_in(
-                            &self.config_dir,
-                            &self.disabled_extensions,
-                        )
-                    } else {
-                        Ok(())
-                    };
-                    self.refresh_extensions();
-                    self.status = if id == "codeql" {
-                        String::from(
-                            "Added 'codeql' — open it from the QL icon in the activity bar",
-                        )
-                    } else {
-                        format!(
-                            "Added '{id}' — invoke it from the Command Palette (its server installs on first use)"
-                        )
-                    };
-                    // After the confirmation, so a failed save is what shows.
-                    self.report_unsaved_setting(saved);
-                }
-                Err(e) => self.status = format!("Could not add '{id}': {e}"),
-            }
+            self.add_extension(id, false);
             return;
         }
         let now_enabled = self.disabled_extensions.contains(&id);
@@ -226,6 +277,209 @@ impl App {
             if now_enabled { "Enabled" } else { "Disabled" }
         );
         self.set_extension_enabled(&id, now_enabled);
+    }
+
+    /// Add the extension `id`. A bundled one is only a file to write; one from
+    /// the signed index is downloaded, its program included, so it is added off
+    /// the main loop and its row says so meanwhile (#3095). An `update`
+    /// leaves a disabled one disabled; an add turns it on.
+    pub(super) fn add_extension(&mut self, id: String, update: bool) {
+        let dir = self.extensions_dir();
+        // Now, not once the download is under way: one that is disabled in
+        // another window from here on stays so.
+        let turn_on = !update && crate::mcp::catalog::is_disabled(&dir, &id);
+        let add = {
+            let id = id.clone();
+            move || {
+                crate::mcp::catalog::install_in(&dir, &id, turn_on)
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:#}"))
+            }
+        };
+        if crate::mcp::catalog::is_catalog_entry(&id) {
+            self.finish_extension_add(&id, update, add());
+            return;
+        }
+        if self.ext_adds.iter().any(|add| add.id == id) {
+            return;
+        }
+        match crate::jobs::Job::spawn("extension add", crate::jobs::Start::Now, add) {
+            Ok(job) => {
+                let doing = if update { "Updating" } else { "Adding" };
+                self.status = format!("{doing} '{id}'\u{2026}");
+                self.ext_failures.remove(&id);
+                self.ext_adds.push(ExtensionAdd { id, update, job });
+                self.show_extension_states();
+            }
+            Err(e) => self.finish_extension_add(&id, update, Err(e.to_string())),
+        }
+    }
+
+    /// Settle the extensions whose download has ended. True when one has.
+    pub fn drain_extension_adds(&mut self) -> bool {
+        use crate::jobs::Poll;
+        let mut ended = Vec::new();
+        self.ext_adds.retain(|add| match add.job.poll() {
+            Poll::Pending => true,
+            Poll::Done(outcome) => {
+                ended.push((add.id.clone(), add.update, outcome));
+                false
+            }
+            Poll::Died => {
+                let died = Err(String::from("it stopped unexpectedly"));
+                ended.push((add.id.clone(), add.update, died));
+                false
+            }
+        });
+        if ended.is_empty() {
+            return false;
+        }
+        for (id, update, outcome) in ended {
+            self.finish_extension_add(&id, update, outcome);
+        }
+        true
+    }
+
+    /// The installed extensions with a newer version on offer, and the line
+    /// that says so. Without versions to compare, another manifest is newer
+    /// unless it was here before the one that is.
+    fn extension_updates(&self) -> std::collections::BTreeMap<String, String> {
+        crate::mcp::catalog::relisted(&self.extensions_dir())
+            .into_iter()
+            .filter_map(|r| match (r.installed, r.listed) {
+                (Some(installed), Some(listed)) => {
+                    crate::update_check::is_newer(&listed, &installed)
+                        .then(|| (r.id, format!("Update {installed} to {listed}")))
+                }
+                (_, Some(listed)) if !r.had_before => Some((r.id, format!("Update to {listed}"))),
+                (_, None) if !r.had_before => Some((r.id, String::from("Update available"))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Show on the rows what is being downloaded, what has an update, and what
+    /// went wrong (#3095).
+    pub(super) fn show_extension_states(&mut self) {
+        use crate::widgets::extensions::RowState;
+        let mut states = std::collections::BTreeMap::<String, RowState>::new();
+        for add in &self.ext_adds {
+            states.entry(add.id.clone()).or_default().downloading = true;
+        }
+        for (id, line) in &self.ext_updates {
+            states.entry(id.clone()).or_default().update = Some(line.clone());
+        }
+        for (id, why) in self.ext_programs.troubles() {
+            states.entry(id.to_string()).or_default().trouble =
+                Some(format!("Stopped: {why}. It starts again when used"));
+        }
+        // Later than a program's trouble: it is what the user did last.
+        for (id, line) in &self.ext_failures {
+            states.entry(id.clone()).or_default().trouble = Some(line.clone());
+        }
+        self.extensions.set_states(states);
+    }
+
+    /// Update the selected extension (its row's Update button).
+    pub(super) fn update_selected_extension(&mut self) {
+        if let Some(id) = self.extensions.selected_id().map(str::to_string) {
+            self.add_extension(id, true);
+        }
+    }
+
+    /// Extensions: Update All.
+    pub(super) fn update_extensions(&mut self) {
+        self.refresh_extensions();
+        let ids: Vec<String> = self.ext_updates.keys().cloned().collect();
+        self.set_sidebar_view(SidebarView::Extensions);
+        if ids.is_empty() {
+            self.status = String::from("Every extension croft installed is up to date");
+        }
+        if let Some(first) = ids.first() {
+            self.extensions.reveal(first);
+        }
+        for id in ids {
+            self.add_extension(id, true);
+        }
+    }
+
+    /// Say how adding or updating `id` went, and take it in when it is there.
+    fn finish_extension_add(&mut self, id: &str, update: bool, outcome: Result<(), String>) {
+        if let Err(why) = outcome {
+            let doing = if update { "update" } else { "add" };
+            self.status = format!("Could not {doing} '{id}': {why}");
+            (self.ext_failures).insert(id.to_string(), format!("Could not {doing}: {why}"));
+            self.show_extension_states();
+            return;
+        }
+        self.ext_failures.remove(id);
+        if update {
+            self.finish_extension_update(id);
+            return;
+        }
+        // Adding is asking for it: a disabled state left from
+        // when it was built in (CodeQL, #1842) must not hide it. The install
+        // has cleared that in the settings, so one that is there now was put
+        // there since, in another window, or could not be cleared.
+        let was_disabled = self.disabled_extensions.remove(id);
+        let saved = if was_disabled && crate::mcp::catalog::is_catalog_entry(id) {
+            // Again, for the error to show: a first install goes on without.
+            crate::prefs::set_extension_disabled_in(&self.config_dir, id, false)
+        } else {
+            Ok(())
+        };
+        let disabled = crate::config_layers::is_extension_disabled_in(&self.config_dir, id);
+        if disabled {
+            self.disabled_extensions.insert(id.to_string());
+        }
+        // An install forgets what an earlier one was allowed to run.
+        self.consented_extensions.remove(id);
+        self.applied_settings.mcp_consented.remove(id);
+        self.refresh_extensions();
+        // One that was here all along, and only switched on or off, is no
+        // change the refresh sees.
+        if was_disabled != disabled {
+            self.reload_lsp_extensions();
+            if id == "codeql" {
+                self.codeql_availability_changed();
+            }
+        }
+        self.status = if disabled {
+            format!("Added '{id}', but your settings have it disabled")
+        } else if id == "codeql" {
+            String::from("Added 'codeql' — open it from the QL icon in the activity bar")
+        } else if crate::mcp::registry::contributed_viewer_commands_in_dir(
+            &self.config_dir,
+            &self.disabled_extensions,
+        )
+        .iter()
+        .any(|c| c.ext_id == id)
+        {
+            format!(
+                "Added '{id}' — right-click a file it opens in the Explorer, or use the Command Palette"
+            )
+        } else {
+            format!(
+                "Added '{id}' — invoke it from the Command Palette (its server installs on first use)"
+            )
+        };
+        if !disabled {
+            self.ask_wanted_viewer_again(id);
+        }
+        // After the confirmation, so a failed save is what shows.
+        self.report_unsaved_setting(saved);
+    }
+
+    /// Take in the new version of `id`. Whether it is disabled stays as it is,
+    /// and what the old one was allowed to run is forgotten.
+    fn finish_extension_update(&mut self, id: &str) {
+        self.consented_extensions.remove(id);
+        self.applied_settings.mcp_consented.remove(id);
+        self.stop_program(id);
+        self.refresh_extensions();
+        // The ids are the same, so the refresh sees no change.
+        self.reload_lsp_extensions();
+        self.status = format!("Updated '{id}'");
     }
 
     /// Uninstall the selected INSTALLED extension: delete its manifest from the
@@ -240,18 +494,31 @@ impl App {
         let Some(id) = self.extensions.selected_id().map(str::to_string) else {
             return;
         };
-        if !crate::mcp::catalog::is_removable(&id) {
+        if !crate::mcp::catalog::is_removable(&self.extensions_dir(), &id) {
             self.status =
                 format!("'{id}' is your own extension — croft won't delete it; disable it instead");
             return;
         }
+        // What the confirmation is about, so another installed meanwhile stays.
+        let Some(sha256) = crate::mcp::catalog::manifest_sha256(&self.extensions_dir(), &id) else {
+            self.status = format!("'{id}' is not installed any more");
+            self.refresh_extensions();
+            return;
+        };
+        self.prompted_manifest = Some((id.clone(), sha256));
         // Confirm before removing: uninstall is destructive and must never fire
         // from a single Delete keypress (or trash click) without asking. Enter in
         // the popup performs it; Esc keeps the extension.
         use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
         self.open_input_prompt(InputPrompt::confirm(
             InputPurpose::ExtensionUninstall { id: id.clone() },
-            format!("Uninstall '{id}'?  It returns to Available."),
+            if crate::mcp::catalog::is_catalog_entry(&id) {
+                format!("Uninstall '{id}'?  It returns to Available.")
+            } else if crate::mcp::catalog::is_listed(&id) {
+                format!("Uninstall '{id}'?  Adding it again needs a network, or its bundle.")
+            } else {
+                format!("Uninstall '{id}'?  Adding it again needs its bundle.")
+            },
             "Enter or Y to uninstall · Esc or N to keep",
         ));
     }
@@ -259,26 +526,45 @@ impl App {
     /// Perform the confirmed uninstall (the popup's Enter path). Removes the
     /// catalog/index-installed manifest and refreshes the panel.
     pub(super) fn perform_extension_uninstall(&mut self, id: &str) {
+        // An update that lands afterwards would bring it back.
+        if self.ext_adds.iter().any(|add| add.id == id) {
+            self.status = format!("'{id}' is being updated; uninstall it when that is done");
+            return;
+        }
         // Read before the manifest goes: a re-add of a newer version must
         // approve its tools afresh, like its consent below.
         let command_ids = crate::mcp::registry::command_ids_of_in_dir(&self.config_dir, id);
-        match crate::mcp::catalog::uninstall_in(&self.extensions_dir(), id) {
+        let seen = self
+            .prompted_manifest
+            .take()
+            .filter(|(asked, _)| asked == id);
+        let seen = seen.as_ref().map(|(_, sha256)| sha256.as_str());
+        match crate::mcp::catalog::uninstall_in(&self.extensions_dir(), id, seen) {
             Ok(()) => {
+                self.ext_failures.remove(id);
+                self.stop_program(id);
                 let mut saved =
                     crate::prefs::forget_mcp_tool_fingerprints_in(&self.config_dir, &command_ids);
                 // Drop any stale disabled-state for the removed id so a later
                 // re-add starts enabled, matching a fresh install.
                 if self.disabled_extensions.remove(id) {
-                    saved = saved.and(crate::prefs::save_disabled_extensions_in(
+                    saved = saved.and(crate::prefs::set_extension_disabled_in(
                         &self.config_dir,
-                        &self.disabled_extensions,
+                        id,
+                        false,
                     ));
                 }
                 // And its consent: a re-add is a program the user has not
                 // approved this time, so the first-run gate asks again.
                 saved = saved.and(self.forget_extension_consent(id));
                 self.refresh_extensions();
-                self.status = format!("Uninstalled '{id}' — it's back under AVAILABLE to re-add");
+                self.status = if crate::mcp::catalog::is_catalog_entry(id) {
+                    format!("Uninstalled '{id}' — it's back under AVAILABLE to re-add")
+                } else if crate::mcp::catalog::is_listed(id) {
+                    format!("Uninstalled '{id}' — adding it again needs a network, or its bundle")
+                } else {
+                    format!("Uninstalled '{id}' — adding it again needs its bundle")
+                };
                 self.report_unsaved_setting(saved);
             }
             Err(e) => self.status = format!("Could not uninstall '{id}': {e}"),
@@ -291,8 +577,23 @@ impl App {
     /// than swallowed, since the user would otherwise be asked again next
     /// launch with no idea why.
     pub(super) fn persist_extension_consent(&mut self, ext_id: &str) {
-        if let Err(e) = crate::prefs::save_mcp_consent_in(&self.config_dir, ext_id) {
-            self.status = format!("Allowed {ext_id}, but the consent could not be saved: {e}");
+        let Some(given_for) = self.consented_manifests.get(ext_id) else {
+            return;
+        };
+        match crate::prefs::save_mcp_consent_in(&self.config_dir, ext_id, given_for) {
+            // Noted as the file's value, so taking it out of the file again
+            // revokes it on the reload (#2920): the settings watch may skip
+            // croft's own write, and the reload compares with this snapshot.
+            Ok(()) => {
+                let applied = &mut self.applied_settings;
+                applied.mcp_consented.insert(ext_id.to_string());
+                applied
+                    .mcp_consented_manifests
+                    .insert(ext_id.to_string(), given_for.clone());
+            }
+            Err(e) => {
+                self.status = format!("Allowed {ext_id}, but the consent could not be saved: {e}");
+            }
         }
     }
 
@@ -300,7 +601,89 @@ impl App {
     /// returning whether prefs took it.
     pub(super) fn forget_extension_consent(&mut self, id: &str) -> anyhow::Result<()> {
         self.consented_extensions.remove(id);
-        crate::prefs::forget_mcp_consent_in(&self.config_dir, id)
+        crate::config_layers::forget_mcp_consent_in(&self.config_dir, id)?;
+        self.applied_settings.mcp_consented.remove(id);
+        Ok(())
+    }
+
+    /// Whether the user allowed the extension `id` to run what its manifest
+    /// with this `sha256` says. Another croft can replace the manifest, so the
+    /// id alone does not say. The caller passes the sha256 that came with the
+    /// command it is about to run, so both are from one reading.
+    ///
+    /// A consent is saved as an [`Self::approval`], which for an extension that
+    /// brings a program is about that program too.
+    pub(super) fn has_extension_consent(&self, id: &str, sha256: &str) -> bool {
+        self.consented_extensions.contains(id)
+            && match self.consented_manifests.get(id) {
+                Some(given_for) => *given_for == self.approval(id, sha256),
+                None => !crate::mcp::catalog::has_install_note(&self.extensions_dir(), id),
+            }
+    }
+
+    /// Whether the user allowed the program of the extension `id` that
+    /// `approval` is about. An id alone is no yes to a program: whoever wrote it
+    /// was not shown which one runs.
+    pub(super) fn has_program_consent(&self, id: &str, approval: &str) -> bool {
+        self.consented_extensions.contains(id)
+            && (self.consented_manifests.get(id)).is_some_and(|given_for| given_for == approval)
+    }
+
+    /// What a consent to the extension `id` with this manifest is saved as.
+    pub(super) fn approval(&self, id: &str, sha256: &str) -> String {
+        crate::ext_payload::approval(&self.ext_programs.store, id, sha256)
+    }
+
+    /// The user said yes to a consent prompt: allow `id` for this session if the
+    /// prompt was about it and the manifest with this `sha256`. Returns whether
+    /// it was.
+    pub(super) fn grant_asked_consent(&mut self, id: &str, sha256: &str) -> bool {
+        let approval = self.approval(id, sha256);
+        let asked = self.prompted_manifest.take();
+        if asked.is_none_or(|(asked, about)| asked != id || about != approval) {
+            return false;
+        }
+        self.consented_extensions.insert(id.to_string());
+        self.consented_manifests.insert(id.to_string(), approval);
+        true
+    }
+
+    /// Asks whether the extension `id`, whose manifest has this `sha256`, may run `command`. A yes is for the whole
+    /// extension, so one that brings a program is shown with all it can run.
+    fn ask_to_run(
+        &mut self,
+        purpose: crate::widgets::input_prompt::InputPurpose,
+        id: &str,
+        sha256: &str,
+        command: &str,
+    ) {
+        let store = &self.ext_programs.store;
+        let all = crate::mcp::registry::all_it_runs_in_dir(&self.config_dir, sha256, store);
+        self.open_input_prompt(
+            crate::widgets::input_prompt::InputPrompt::confirm(
+                purpose,
+                format!("Allow {id} to run:  {command}"),
+                "Enter or Y to allow · Esc or N to cancel",
+            )
+            .with_details(all),
+        );
+    }
+
+    /// Before a consent prompt for `id` opens: whatever was allowed before does
+    /// not hold, also when the prompt is cancelled, and the answer is about the
+    /// manifest the prompt was made from.
+    fn ask_consent_afresh(&mut self, id: &str, sha256: &str) {
+        self.consented_extensions.remove(id);
+        self.prompted_manifest = Some((id.to_string(), self.approval(id, sha256)));
+    }
+
+    /// Whether the prompt just answered was about the extension `id` and the
+    /// manifest with this `sha256`.
+    pub(super) fn prompt_was_about(&mut self, id: &str, sha256: &str) -> bool {
+        let approval = self.approval(id, sha256);
+        self.prompted_manifest
+            .take()
+            .is_some_and(|(asked, about)| asked == id && about == approval)
     }
 
     /// The user's added extensions, under the app's config dir.
@@ -317,7 +700,9 @@ impl App {
     /// Developer: Show Memory Usage (#694): what each subsystem holds, as a
     /// tab. Running it again refreshes the same tab.
     pub(super) fn show_memory_usage(&mut self) {
-        use memory_report::{BufferMem, ChannelMem, MemoryReport, ServerMem, TerminalMem};
+        use memory_report::{
+            BufferMem, ChannelMem, MemoryReport, RunningServerMem, ServerMem, TerminalMem,
+        };
         let live = self.terminals.iter().map(|t| (t, false));
         let closed = self.closed_terminals.iter().map(|c| (&c.term, true));
         let terminals = live
@@ -336,8 +721,9 @@ impl App {
             })
             .collect();
         let root = self.roots.primary().to_path_buf();
-        let buffers = std::iter::once(&self.editor)
-            .chain(self.editor_layout.inactive_groups())
+        let buffers = self
+            .editor_layout
+            .all_groups(&self.editor)
             .flat_map(|g| g.editors.iter())
             .map(|e| {
                 let (steps, bytes) = e.undo_history_size();
@@ -353,7 +739,7 @@ impl App {
             .map(|(name, lines, bytes)| ChannelMem { name, lines, bytes })
             .collect();
         let mut servers: std::collections::BTreeMap<&str, ServerMem> = Default::default();
-        for by_server in self.lsp_diagnostics.values() {
+        for by_server in self.lsp.diagnostics.values() {
             // A server's pushed and pulled entries are one file (#1102).
             let mut counted = std::collections::HashSet::new();
             for (key, diags) in by_server {
@@ -369,6 +755,19 @@ impl App {
                 entry.diagnostics += diags.len();
             }
         }
+        let running_servers = self
+            .lsp
+            .manager
+            .as_ref()
+            .map(|m| m.running_servers())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, pid)| RunningServerMem {
+                name,
+                pid,
+                rss_kb: pid.and_then(crate::proc::info::process_rss_kb),
+            })
+            .collect();
         let report = MemoryReport {
             rss_kb: perf_hud::read_rss_kb(),
             rewind_budget: crate::rewind::budget().total(),
@@ -376,6 +775,7 @@ impl App {
             terminals,
             buffers,
             channels,
+            running_servers,
             servers: servers.into_values().collect(),
         }
         .format();
@@ -409,9 +809,9 @@ impl App {
             self.disabled_extensions.remove(id);
         } else {
             self.disabled_extensions.insert(id.to_string());
+            self.stop_program(id);
         }
-        let mut saved =
-            crate::prefs::save_disabled_extensions_in(&self.config_dir, &self.disabled_extensions);
+        let mut saved = crate::prefs::set_extension_disabled_in(&self.config_dir, id, !enabled);
         // Turning an extension off forgets its tools' fingerprints, so
         // turning it back on re-approves a tool whose definition changed.
         if !enabled {
@@ -426,6 +826,9 @@ impl App {
         self.reload_lsp_extensions();
         if id == "codeql" {
             self.codeql_availability_changed();
+        }
+        if enabled {
+            self.ask_wanted_viewer_again(id);
         }
     }
 
@@ -446,14 +849,11 @@ impl App {
         }
     }
 
-    pub fn consume_command_palette_image_clear(&mut self) -> bool {
-        self.overlays.command_palette_clear.consume()
-    }
-
     /// Open the Command Palette (Cmd/Ctrl+Shift+P). The palette is built from
     /// the static command registry, so there is nothing to index — it opens
     /// instantly regardless of workspace size.
     pub(super) fn open_command_palette(&mut self) {
+        self.dismiss_context_menu();
         if self.command_palette.is_some() {
             return;
         }
@@ -485,6 +885,16 @@ impl App {
         } else {
             crate::widgets::command_palette::Command::UnpinEditor
         }];
+        if self.editor.path.is_none()
+            || !self.editor_is_text()
+            || !self
+                .debug
+                .sessions
+                .focused()
+                .is_some_and(|s| s.can_jump_to_cursor())
+        {
+            hidden.push(crate::widgets::command_palette::Command::DebugJumpToCursor);
+        }
         // rust-analyzer's commands (#1626) only where it serves the file.
         if !self.rust_analyzer_serves_active_file() {
             use crate::widgets::command_palette::Command as C;
@@ -505,7 +915,16 @@ impl App {
                     .filter(|c| c.is_codeql()),
             );
         }
+        if self.workspace_undo_stack.is_empty() {
+            hidden.push(crate::widgets::command_palette::Command::UndoLastRefactoring);
+        }
+        // One-shot Undo Replace All (#983) only while a Replace All batch can
+        // be taken back.
+        if self.search.last_replace_all.is_none() {
+            hidden.push(crate::widgets::command_palette::Command::SearchUndoReplaceAll);
+        }
         palette.set_hidden(hidden);
+        palette.set_pinned(crate::user_menu::UserMenu::load().pinned());
         // The chords as keybindings.json leaves them (#1482): a user's own
         // chord, and no built-in chord a user binding gave to another command.
         palette.hint_overrides = crate::widgets::command_palette::ALL_COMMANDS
@@ -520,13 +939,13 @@ impl App {
             .collect();
         let count = palette.results.len();
         self.command_palette = Some(palette);
-        self.overlays.command_palette_clear.request();
+        self.overlays.popup_clear.request();
         self.status = format!("Command Palette: {count} commands — Esc to close");
     }
 
     pub(super) fn close_command_palette(&mut self) {
         if self.command_palette.take().is_some() {
-            self.overlays.command_palette_clear.request();
+            self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
             self.overlays.welcome.mark_dirty();
             self.overlays.hero.mark_dirty();
@@ -554,16 +973,9 @@ impl App {
                     palette.select_next();
                 }
             }
-            (KeyCode::Left, _) => palette.move_cursor_left(),
-            (KeyCode::Right, _) => palette.move_cursor_right(),
-            (KeyCode::Home, _) => palette.move_cursor_home(),
-            (KeyCode::End, _) => palette.move_cursor_end(),
-            (KeyCode::Backspace, _) => palette.pop_char(),
-            (KeyCode::Delete, _) => palette.delete_char(),
-            (KeyCode::Char(c), m) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) => {
-                palette.push_char(c);
+            _ => {
+                palette.edit_key(key);
             }
-            _ => {}
         }
     }
 
@@ -584,31 +996,10 @@ impl App {
         let Some(palette) = self.command_palette.as_mut() else {
             return;
         };
-        let inside = rect_contains(palette.last_rect, m.column, m.row);
-        match m.kind {
-            MouseEventKind::ScrollDown => {
-                for _ in 0..3 {
-                    palette.select_next();
-                }
-            }
-            MouseEventKind::ScrollUp => {
-                for _ in 0..3 {
-                    palette.select_prev();
-                }
-            }
-            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Down(MouseButton::Right)
-                if !inside =>
-            {
-                self.close_command_palette();
-            }
-            // Click a row to run it, the way VS Code's quick-pick behaves.
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(idx) = palette.row_index_at(m.row) {
-                    palette.selected = idx;
-                    self.run_command_palette_selection();
-                }
-            }
-            _ => {}
+        match answer_mouse(palette, m) {
+            PickerMouse::Close => self.close_command_palette(),
+            PickerMouse::Accept => self.run_command_palette_selection(),
+            PickerMouse::Stay => {}
         }
     }
 
@@ -658,20 +1049,34 @@ impl App {
         // signed remote index, not only the bundled catalog. The first run of
         // an extension's viewer shows the exact command line and spawns
         // nothing until the user allows it; allowing resumes this open.
-        if !self.consented_extensions.contains(&viewer.ext_id) {
-            use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
-            let spawn_line = std::iter::once(viewer.command.clone())
+        let (id, sha256) = (&viewer.ext_id, &viewer.manifest_sha256);
+        let allowed = if viewer.program.is_some() {
+            self.has_program_consent(id, &self.approval(id, sha256))
+        } else {
+            self.has_extension_consent(id, sha256)
+        };
+        if !allowed {
+            self.ask_consent_afresh(&viewer.ext_id, &viewer.manifest_sha256);
+            let program = match viewer.program_path(&self.ext_programs.store) {
+                Ok(program) => program,
+                Err(why) => {
+                    self.status = format!("{}: {why}", viewer.label);
+                    return;
+                }
+            };
+            let spawn_line = std::iter::once(program)
                 .chain(viewer.args.iter().map(|a| a.replace("{file}", &file)))
                 .collect::<Vec<_>>()
                 .join(" ");
-            self.open_input_prompt(InputPrompt::confirm(
-                InputPurpose::ViewerConsent {
-                    key: viewer.key(),
-                    path: path.to_path_buf(),
-                },
-                format!("Allow {} to run:  {}", viewer.ext_id, spawn_line),
-                "Enter or Y to allow · Esc or N to cancel",
-            ));
+            let purpose = crate::widgets::input_prompt::InputPurpose::ViewerConsent {
+                key: viewer.key(),
+                path: path.to_path_buf(),
+            };
+            self.ask_to_run(purpose, id, sha256, &spawn_line);
+            return;
+        }
+        if viewer.program.is_some() {
+            self.open_with_program(viewer, path);
             return;
         }
         let install_name = viewer.install_name();
@@ -682,11 +1087,11 @@ impl App {
                     Some((command, _extra_paths)) => command,
                     None => {
                         let name: &'static str = crate::lsp::install::static_name(&install_name);
-                        let config = crate::lsp::config::ServerConfig {
+                        let config = crate::ext_manifest::config::ServerConfig {
                             name,
                             command: viewer.command.clone(),
                             args: viewer.args.clone(),
-                            language: crate::lsp::config::Language("viewer"),
+                            language: crate::ext_manifest::config::Language("viewer"),
                             initialization_options: None,
                             provision: Some(provision.clone()),
                         };
@@ -801,22 +1206,27 @@ impl App {
         // One set answers this gate and the viewer gate alike: it is loaded
         // from prefs at startup and fed by every grant since, so the two
         // cannot disagree, whatever became of a prefs write.
-        if !self.consented_extensions.contains(&resolved.ext_id) {
+        if !self.has_extension_consent(&resolved.ext_id, &resolved.manifest_sha256) {
+            self.ask_consent_afresh(&resolved.ext_id, &resolved.manifest_sha256);
             let spawn_line = std::iter::once(resolved.server.command.clone())
                 .chain(resolved.server.args.iter().cloned())
                 .collect::<Vec<_>>()
                 .join(" ");
-            self.open_input_prompt(InputPrompt::confirm(
-                InputPurpose::McpConsent {
-                    command_id: command_id.to_string(),
-                },
-                format!("Allow {} to run:  {}", resolved.ext_id, spawn_line),
-                "Enter or Y to allow · Esc or N to cancel",
-            ));
+            let purpose = InputPurpose::McpConsent {
+                command_id: command_id.to_string(),
+            };
+            self.ask_to_run(
+                purpose,
+                &resolved.ext_id,
+                &resolved.manifest_sha256,
+                &spawn_line,
+            );
             return;
         }
         // Collect the declared argument, if any, then run.
         if let (Some(_), Some(label)) = (resolved.arg.as_ref(), resolved.prompt.as_ref()) {
+            let approval = self.approval(&resolved.ext_id, &resolved.manifest_sha256);
+            self.prompted_manifest = Some((resolved.ext_id.clone(), approval));
             self.open_input_prompt(InputPrompt::new(
                 InputPurpose::McpArg {
                     command_id: command_id.to_string(),
@@ -928,11 +1338,32 @@ impl App {
         true
     }
 
+    /// Run one Cursor Align command and say in the status bar what it did. A
+    /// command that quietly does nothing reads as a broken shortcut, and the
+    /// two commonest answers are worth naming: it needs more than one caret,
+    /// or every caret is already in its column.
+    fn report_align(
+        &mut self,
+        name: &str,
+        align: impl FnOnce(&mut crate::widgets::editor::Editor) -> bool,
+    ) {
+        if !self.editor.has_multi_cursor() {
+            self.status = format!("{name} needs more than one caret");
+            return;
+        }
+        if align(&mut self.editor) {
+            self.status = String::from("Aligned every caret");
+        } else {
+            self.status = format!("{name}: nothing to align");
+        }
+    }
+
     /// Execute a Command Palette entry. Editor text commands act on the active
     /// editor buffer; view / navigation commands defer to the same methods
     /// their dedicated chords use, so the palette can never drift from the
     /// keyboard surface.
     pub(crate) fn run_command(&mut self, cmd: crate::widgets::command_palette::Command) {
+        let _turn = crate::proc::UiTurn::enter();
         use crate::widgets::command_palette::Command as Cmd;
         use crate::widgets::editor::CaseTransform;
         // The tab a tab command acts on (#1427): the clicked tab when a
@@ -1020,6 +1451,41 @@ impl App {
                     String::from("Word wrap: off")
                 };
             }
+            Cmd::ToggleMultiCursorPersist => self.toggle_multi_cursor_persist(),
+            // Cursor Align pads the carets' selections into columns. The tab
+            // variant reads the buffer's own indent width: a tab stop is not
+            // always four columns, and the padding has to land on the same
+            // stops the buffer's own tabs do.
+            // A preview's placeholder lines are not the file: aligning them
+            // would edit text no save can write, exactly as the line commands
+            // above refuse to. The chord path checks this too; the palette
+            // runs the command directly.
+            Cmd::AlignCursors
+            | Cmd::AlignCursorsPadFront
+            | Cmd::AlignCursorsUsingTabs
+            | Cmd::AlignLineLastCursors
+            | Cmd::AlignCursorsUsingAuto
+                if !self.editor_is_text() =>
+            {
+                self.status = format!("{} needs a text file", cmd.title());
+            }
+            // Both say what happened: a command that quietly did nothing
+            // reads as a broken shortcut, and the commonest real answer is
+            // "one caret" or "already in one column".
+            Cmd::AlignCursors => self.report_align(cmd.title(), |e| e.align_cursors()),
+            Cmd::AlignCursorsPadFront => {
+                self.report_align(cmd.title(), |e| e.align_cursors_pad_front())
+            }
+            Cmd::AlignCursorsUsingTabs => {
+                let width = self.editor.indent_style().width as usize;
+                self.report_align(cmd.title(), |e| e.align_cursors_using_tabs(width))
+            }
+            Cmd::AlignLineLastCursors => {
+                self.report_align(cmd.title(), |e| e.align_line_last_cursors())
+            }
+            Cmd::AlignCursorsUsingAuto => {
+                self.report_align(cmd.title(), |e| e.align_cursors_using_auto())
+            }
             Cmd::AddCursorAbove => self.editor.add_cursor_above(),
             Cmd::AddCursorBelow => self.editor.add_cursor_below(),
             Cmd::ColumnSelectUp => self.editor.column_select(-1, 0),
@@ -1075,6 +1541,17 @@ impl App {
             Cmd::CycleLineNumbers => self.cycle_line_numbers(),
             Cmd::ToggleInlineValues => self.toggle_inline_values(),
             Cmd::ToggleInlayHints => self.toggle_inlay_hints(),
+            Cmd::BrowserOpen => self.browser_address(None),
+            Cmd::BrowserInspect => self.inspect_browser(),
+            Cmd::BrowserConsole => self.show_browser_console(),
+            Cmd::PreviewDoctor => self.check_preview_setup(),
+            Cmd::BrowserSnapshot => self.prompt_browser_snapshot(),
+            Cmd::NotebookInteractive => self.interactive_cell(),
+            Cmd::PreviewInteractiveFile => self.interactive_file(),
+            Cmd::SheetChart => self.choose_sheet_chart(),
+            Cmd::PreviewStorybook => self.choose_storybook(),
+            Cmd::NavigatorVisualize => self.visualize_navigator(),
+            Cmd::OpenExtensionWebview => self.choose_extension_webview(),
             Cmd::ToggleMarkdownPreview => self.toggle_markdown_preview(),
             Cmd::OpenMarkdownPreviewToSide => self.open_markdown_preview_to_side(),
             // Cmd+Enter's run from any terminal (#843): the same confirm popup.
@@ -1094,6 +1571,8 @@ impl App {
             Cmd::SearchFromTerminal => self.search_from_last_terminal_command(),
             Cmd::RestoreSnapshot => self.restore_history_snapshot(),
             Cmd::QuickFix => self.start_code_action(),
+            Cmd::SourceAction => self.start_source_action(ActionMenu::Source),
+            Cmd::OrganizeImports => self.start_source_action(ActionMenu::OrganizeImports),
             Cmd::ReplaceInFile => self.open_editor_replace(),
             Cmd::ToggleFindInSelection => self.toggle_editor_find_in_selection(),
             // The accept/navigate commands serve both merge flows: the
@@ -1156,8 +1635,11 @@ impl App {
                 }
             }
             Cmd::GoToNextChange => self.jump_editor_change(true),
-            Cmd::GoToNextProblem => self.go_to_problem(true),
-            Cmd::GoToPrevProblem => self.go_to_problem(false),
+            Cmd::GoToNextProblem => self.go_to_problem(true, false),
+            Cmd::GoToPrevProblem => self.go_to_problem(false, false),
+            Cmd::GoToNextProblemInFile => self.go_to_problem(true, true),
+            Cmd::GoToPrevProblemInFile => self.go_to_problem(false, true),
+            Cmd::TogglePerfHud => self.perf.toggle(),
             Cmd::GoToPrevChange => self.jump_editor_change(false),
             Cmd::MergePrevConflict => {
                 if self.editor.merge.is_some() {
@@ -1324,7 +1806,11 @@ impl App {
             Cmd::DebugClearWatch => {
                 let n = self.watch_exprs.len();
                 self.watch_exprs.clear();
+                self.early_clears.watches = self.saved_session.is_some();
+                self.schedule_marks_save();
                 self.watch_vals.clear();
+                self.watch_refs.clear();
+                self.watch_expanded.clear();
                 self.watch_prev.clear();
                 self.status = format!(
                     "Removed {n} watch expression{}",
@@ -1411,7 +1897,8 @@ impl App {
             Cmd::NextBookmark => self.goto_bookmark(true),
             Cmd::PreviousBookmark => self.goto_bookmark(false),
             Cmd::ClearBookmarks => self.clear_bookmarks(),
-            Cmd::ViewBookmarks => self.open_bookmark_picker(),
+            Cmd::ViewBookmarks => self.open_bookmark_picker(false),
+            Cmd::ViewAllBookmarks => self.open_bookmark_picker(true),
             Cmd::SaveFile => self.save(),
             Cmd::SaveAs => self.open_save_as_prompt(),
             Cmd::SaveWithSudo => self.save_with_sudo(),
@@ -1426,22 +1913,51 @@ impl App {
                 let target = self.palette_create_target_dir();
                 self.open_create_prompt(CreateKind::Folder, target);
             }
-            Cmd::Undo => {
-                self.status = if self.editor.undo() {
-                    String::from("Undo")
-                } else {
-                    String::from("Nothing to undo")
-                };
+            Cmd::Undo | Cmd::Redo if self.is_notebook_view() => {
+                self.notebook_history(matches!(cmd, Cmd::Redo));
             }
-            Cmd::Redo => {
-                self.status = if self.editor.redo() {
-                    String::from("Redo")
-                } else {
-                    String::from("Nothing to redo")
-                };
+            Cmd::SelectAll
+                if self
+                    .editor
+                    .markdown_preview
+                    .as_ref()
+                    .is_some_and(|m| m.notebook_editing.is_some()) =>
+            {
+                self.focus_pane(Pane::Editor);
+                if let Some(ed) = self
+                    .editor
+                    .markdown_preview
+                    .as_mut()
+                    .and_then(|m| m.notebook_editing.as_mut())
+                {
+                    ed.select_all();
+                    self.editor.refresh_notebook_edit();
+                }
             }
-            // The keyboard route on Linux, where Ctrl+A is line start and a
-            // terminal without Super forwarding never delivers Cmd+A (#852).
+            Cmd::Undo => self.undo_active_editor(),
+            Cmd::UndoLastRefactoring => self.undo_last_refactoring(),
+            Cmd::Redo => self.redo_active_editor(),
+            Cmd::EditorCopy | Cmd::EditorPaste if self.web_preview_focused() => {
+                let c = if cmd == Cmd::EditorCopy { 'c' } else { 'v' };
+                self.web_preview_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+            }
+            Cmd::EditorCopy => self.copy_editor_selection(),
+            Cmd::EditorCut | Cmd::EditorPaste => {
+                if self.editor_blocked_by_history() {
+                    // Status already explains how to return to the working tree.
+                } else if self.editor_is_text() {
+                    if !self.editor_blocked_by_collab() {
+                        if cmd == Cmd::EditorCut {
+                            self.cut_editor_selection();
+                        } else {
+                            let text = self.clipboard_text();
+                            self.paste_clipboard_into_editor(text.as_deref());
+                        }
+                    }
+                } else {
+                    self.status = String::from("Open a text editor to cut or paste");
+                }
+            }
             Cmd::SelectAll => {
                 self.focus_pane(Pane::Editor);
                 self.editor.select_all();
@@ -1468,11 +1984,27 @@ impl App {
             Cmd::MoveEditorToNextGroup => self.move_active_editor_to_adjacent_group(true),
             Cmd::MoveEditorToPreviousGroup => self.move_active_editor_to_adjacent_group(false),
             Cmd::SplitEditor => self.split_editor(),
+            Cmd::SplitEditorUp => self.split_editor_dir(editor_layout::SplitDir::Vertical, false),
+            Cmd::SplitEditorDown => self.split_editor_dir(editor_layout::SplitDir::Vertical, true),
+            Cmd::SplitEditorLeft => {
+                self.split_editor_dir(editor_layout::SplitDir::Horizontal, false)
+            }
+            Cmd::SplitEditorInGroup => self.split_in_group(),
+            Cmd::MoveEditorToAboveGroup => self.move_active_editor(editor_layout::Dir::Up),
+            Cmd::MoveEditorToBelowGroup => self.move_active_editor(editor_layout::Dir::Down),
+            Cmd::MoveEditorToLeftGroup => self.move_active_editor(editor_layout::Dir::Left),
+            Cmd::MoveEditorToRightGroup => self.move_active_editor(editor_layout::Dir::Right),
+            Cmd::MoveEditorToNewWindow => self.move_into_new_window(tab_target),
+            Cmd::CopyEditorToNewWindow => self.copy_into_new_window(tab_target),
+            Cmd::RevealActiveFileInExplorer => self.reveal_active_file_in_explorer(),
             // The chords' own moves (#843): Cmd+Opt+Left / Right have no
             // `Ctrl` form off macOS.
             Cmd::FocusLeftEditorGroup => self.focus_editor_group(true),
             Cmd::FocusRightEditorGroup => self.focus_editor_group(false),
             Cmd::QuickOpen => self.open_file_finder(),
+            Cmd::OpenFile => self.open_file_picker(),
+            Cmd::OpenFolder => self.open_folder_picker(),
+            Cmd::OpenRecent => self.open_recent_picker(),
             Cmd::TakeTheTour => self.start_demo(),
             Cmd::SponsorCroft => self.open_sponsor_page(),
             Cmd::SarifNextResult => self.step_sarif_result(true),
@@ -1539,6 +2071,7 @@ impl App {
                 self.set_sidebar_view(SidebarView::Search);
                 self.search.toggle_details();
             }
+            Cmd::SearchUndoReplaceAll => self.undo_last_replace_all(),
             Cmd::ShowSourceControl => self.set_sidebar_view(SidebarView::SourceControl),
             Cmd::AddWorkspaceFolder => self.open_add_folder_picker(),
             Cmd::SaveWorkspaceAs => {
@@ -1589,13 +2122,14 @@ impl App {
                 None => self.status = String::from("No file in the active tab"),
             },
             Cmd::NotebookRunAll => {
-                let text = self.editor.lines.join("\n");
                 if self
                     .editor
                     .markdown_preview
                     .as_ref()
                     .is_some_and(|m| m.notebook)
                 {
+                    self.editor.commit_notebook_edit();
+                    let text = self.editor.lines.join("\n");
                     self.run_notebook_cells(crate::notebook_kernel::code_cells(&text));
                 } else {
                     self.status = String::from("Run All works on a notebook's rendered view");
@@ -1608,6 +2142,30 @@ impl App {
                 self.notebook_kernel_request(crate::notebook_kernel::Request::Restart)
             }
             Cmd::NotebookSelectKernel => self.select_notebook_kernel(),
+            Cmd::NotebookEditCell => self.notebook_start_edit(None),
+            Cmd::NotebookInsertCodeAbove => {
+                self.notebook_insert_cell(true, crate::notebook_edit::CellKind::Code)
+            }
+            Cmd::NotebookInsertCodeBelow => {
+                self.notebook_insert_cell(false, crate::notebook_edit::CellKind::Code)
+            }
+            Cmd::NotebookInsertMarkdownAbove => {
+                self.notebook_insert_cell(true, crate::notebook_edit::CellKind::Markdown)
+            }
+            Cmd::NotebookInsertMarkdownBelow => {
+                self.notebook_insert_cell(false, crate::notebook_edit::CellKind::Markdown)
+            }
+            Cmd::NotebookDeleteCell => self.notebook_delete_cell(),
+            Cmd::NotebookMoveCellUp => self.notebook_move_cell(-1),
+            Cmd::NotebookMoveCellDown => self.notebook_move_cell(1),
+            Cmd::NotebookChangeCellToCode => {
+                self.notebook_change_cell_type(crate::notebook_edit::CellKind::Code)
+            }
+            Cmd::NotebookChangeCellToMarkdown => {
+                self.notebook_change_cell_type(crate::notebook_edit::CellKind::Markdown)
+            }
+            Cmd::NotebookClearCellOutputs => self.notebook_clear_cell_outputs(),
+            Cmd::NotebookClearAllOutputs => self.notebook_clear_all_outputs(),
             Cmd::RestartLanguageServers => self.restart_language_servers(),
             Cmd::RestartLanguageServersForFile => self.restart_language_servers_for_file(),
             Cmd::TestingRunWithCoverage => self.run_all_tests_with_coverage(),
@@ -1694,7 +2252,7 @@ impl App {
                     // A remote session has no display to hand the file
                     // to (#202 review): the opener would run on the
                     // headless host and claim success.
-                    if is_remote_session() {
+                    if self.session.is_remote {
                         self.status = format!(
                             "Running remotely: copy {} to your machine to play it",
                             p.display()
@@ -1790,6 +2348,7 @@ impl App {
             Cmd::ShowRemote => self.set_sidebar_view(SidebarView::Remote),
             Cmd::ShowExtensions => self.set_sidebar_view(SidebarView::Extensions),
             Cmd::CompareExtensionsWithVscode => self.compare_extensions_with_vscode(),
+            Cmd::UpdateExtensions => self.update_extensions(),
             Cmd::ShowTesting => self.open_testing_view(),
             Cmd::CodeqlRunQuery => self.run_codeql_query(),
             Cmd::CodeqlRemoveDatabase => {
@@ -1912,6 +2471,7 @@ impl App {
             Cmd::CodeqlOpenVariantConfig => self.open_codeql_variant_config(),
             Cmd::CodeqlOpenVariantOnGithub => self.open_codeql_variant_on_github(),
             Cmd::CodeqlRunVariantAnalysis => self.run_codeql_variant_analysis(),
+            Cmd::CodeqlRunVariantPack => self.prompt_run_codeql_variant_pack(),
             Cmd::CodeqlExportVariantResults => {
                 self.prompt_export_codeql_variant_results(self.codeql.selected_variant_run())
             }
@@ -2003,6 +2563,7 @@ impl App {
             Cmd::SetQuickInputPosition => self.open_quick_input_position_picker(),
             Cmd::CustomizeLayout => self.open_customize_layout_menu(),
             Cmd::ToggleMinimap => self.toggle_minimap(),
+            Cmd::ToggleMinimapSide => self.toggle_minimap_side(),
             Cmd::ProblemsToggleProjectAuto => {
                 // auto -> on -> off -> auto. Cycling rather than a boolean
                 // because `auto` is a distinct answer from both, not a
@@ -2013,6 +2574,12 @@ impl App {
                     _ => "auto",
                 };
                 self.problems_project_scope = String::from(next);
+                self.project_check_auto_too_large = false;
+                if next == "off" {
+                    self.project_check_auto_due = None;
+                } else {
+                    self.arm_startup_project_check();
+                }
                 // `on` and `off` are answers on their own. `auto` is the
                 // only mode whose effect depends on a count, and counting is
                 // a whole-workspace walk - which this repo runs on a
@@ -2028,125 +2595,34 @@ impl App {
                     _ => " (runs on its own unless the workspace is very large)",
                 };
                 self.status = format!("Whole-project check: {next}{effect}");
-                if !cfg!(test) {
-                    self.report_unsaved_setting(crate::prefs::save_problems_project_scope(next));
-                }
+                let saved = if cfg!(test) {
+                    Ok(())
+                } else {
+                    crate::prefs::save_problems_project_scope(next)
+                };
+                self.note_saved_setting(saved, |s| s.problems_project_scope = String::from(next));
             }
             Cmd::ProblemsCheckProject => {
                 // An explicit ask always runs: the cap governs UNASKED runs
                 // (#256 criterion 5), and refusing what the user just
                 // requested would be answering a question nobody asked.
-                let root = self.workspace_root().to_path_buf();
-                match Self::project_check_command(&root) {
-                    None => {
-                        self.status = String::from(
-                            "No whole-project checker for this workspace (expected tsconfig.json)",
-                        );
-                    }
-                    Some(ProjectCheck::Empty) => {
-                        self.status =
-                            String::from("Whole-project check: tsconfig.json includes no files");
-                    }
-                    Some(_) if self.project_check.is_some() => {
-                        self.status = String::from("A whole-project check is already running");
-                    }
-                    Some(ProjectCheck::Run(runs)) => {
-                        // Off the main loop: tsc on a large project takes tens
-                        // of seconds, and running it inline froze input and
-                        // redraw for the duration - the "Checking..." status
-                        // below never even painted. Same shape as
-                        // `record_history_snapshot_of`: spawn, send, drain on
-                        // the tick.
-                        let root_for_thread = root.clone();
-                        let mode = self.problems_project_scope.clone();
-                        let hint_tx = self.project_hint_tx.clone();
-                        // NOT set here: this fires for every explicit check,
-                        // so a run under `on`, `off`, or an under-cap `auto`
-                        // would consume the one-shot and a later oversized
-                        // `auto` run would stay silent forever. The flag is
-                        // set where the hint is RECEIVED, which is the only
-                        // point that knows one was warranted.
-                        let hinted = self.project_check_hinted;
-                        let job = crate::jobs::Job::spawn(
-                            "check-project",
-                            crate::jobs::Start::Now,
-                            move || {
-                                // The cap's one-time hint (#256 criterion 5).
-                                // Computed HERE, on the thread already spawned
-                                // for the compile, because it is a whole-
-                                // workspace walk - never on the UI thread. The
-                                // explicit run still proceeds either way; the
-                                // cap governs UNASKED runs, and this tells the
-                                // user once that automatic ones will not start.
-                                if !hinted
-                                    && !Self::project_check_auto_enabled(
-                                        &root_for_thread,
-                                        &mode,
-                                        Self::PROJECT_CHECK_AUTO_MAX_FILES,
-                                    )
-                                    && Self::project_scope_mode(&mode) == "auto"
-                                {
-                                    let _ = hint_tx.send(());
-                                }
-                                // .output(), never .status(): the checker must not
-                                // inherit croft's TTY, or its diagnostics spray
-                                // over the UI. One run per referenced project,
-                                // merged: both streams concatenated, and the
-                                // last failing status kept, so one failing
-                                // project fails the sweep.
-                                let mut done: Option<std::io::Result<std::process::Output>> = None;
-                                for (program, args) in runs {
-                                    let out = std::process::Command::new(&program)
-                                        .args(&args)
-                                        .current_dir(&root_for_thread)
-                                        .output();
-                                    done = Some(match (done, out) {
-                                        (Some(Ok(mut acc)), Ok(o)) => {
-                                            acc.stdout.extend(o.stdout);
-                                            acc.stderr.extend(o.stderr);
-                                            if !o.status.success() {
-                                                acc.status = o.status;
-                                            }
-                                            Ok(acc)
-                                        }
-                                        (Some(Err(e)), _) | (_, Err(e)) => Err(e),
-                                        (None, Ok(o)) => Ok(o),
-                                    });
-                                    if matches!(done, Some(Err(_))) {
-                                        break;
-                                    }
-                                }
-                                // `runs` is never empty, so `done` is always set.
-                                let done = done.unwrap_or_else(|| {
-                                    Err(std::io::Error::other("no checker to run"))
-                                });
-                                (root_for_thread, done)
-                            },
-                        );
-                        match job {
-                            Ok(job) => {
-                                self.project_check = Some(job);
-                                self.status = String::from("Checking the whole project...");
-                            }
-                            Err(e) => {
-                                self.status = format!("Could not start the project check: {e}");
-                            }
-                        }
-                    }
-                }
+                self.start_project_check(false);
             }
             Cmd::ProblemsToggleScope => {
                 self.problems.scope = self.problems.scope.next();
+                self.configure_language_servers();
                 // Rebuild rather than filter in the panel: the badge counts
                 // the same list, so both follow the scope from one place.
                 self.rebuild_problems();
                 self.refresh_problems_badge();
                 self.status = format!("Problems: {}", self.problems.scope.label());
-                if !cfg!(test) {
-                    self.report_unsaved_setting(crate::prefs::save_problems_scope(
-                        self.problems.scope.to_config(),
-                    ));
-                }
+                let scope = self.problems.scope.to_config();
+                let saved = if cfg!(test) {
+                    Ok(())
+                } else {
+                    crate::prefs::save_problems_scope(scope)
+                };
+                self.note_saved_setting(saved, |s| s.problems_scope = String::from(scope));
             }
             Cmd::DiffToggleIgnoreWhitespace => self.diff_cycle_whitespace_mode(),
             Cmd::RunSelectedText => self.run_selected_text_in_terminal(),
@@ -2182,7 +2658,9 @@ impl App {
                     self.status = format!("Split terminal failed: {e}");
                 }
             },
+            Cmd::SelectPythonInterpreter => self.open_python_interpreter_picker(),
             Cmd::StartDebugging => self.debug_start_or_continue(),
+            Cmd::DebugRunWithoutDebugging => self.debug_run_without_debugging(),
             Cmd::SelectDebugConfig => self.open_debug_config_picker(),
             Cmd::AddDebugConfig => self.open_add_debug_config(),
             Cmd::StopDebugging => self.debug_stop_by_user(),
@@ -2216,6 +2694,15 @@ impl App {
                 self.dispatch_scm_action(crate::widgets::scm_menu::ScmAction::CheckoutTo)
             }
             Cmd::GitStash => self.dispatch_scm_action(crate::widgets::scm_menu::ScmAction::Stash),
+            Cmd::GitShowSourceControlActions => self.open_scm_actions_menu_from_keyboard(),
+            Cmd::GitShowCommitActions => self.open_commit_actions_menu_from_keyboard(),
+            Cmd::GitCompareImage => self.compare_git_image(),
+            Cmd::GitOpenChanges => self.git_file_command(super::scm::GitFileCommand::Open),
+            Cmd::GitStageChanges => self.git_file_command(super::scm::GitFileCommand::Stage),
+            Cmd::GitUnstageChanges => self.git_file_command(super::scm::GitFileCommand::Unstage),
+            Cmd::GitDiscardChanges => self.git_file_command(super::scm::GitFileCommand::Discard),
+            Cmd::GitRefresh => self.refresh_source_control_from_key(),
+            Cmd::GitInitializeRepository => self.initialize_repository_command(),
             Cmd::ToggleTerminalSuggestions => self.toggle_terminal_suggestions(),
             Cmd::ToggleScreenReader => self.toggle_screen_reader(),
             Cmd::OpenKeyboardShortcuts => self.open_keyboard_shortcuts(),
@@ -2226,6 +2713,7 @@ impl App {
             Cmd::DebugAddFunctionBreakpoint => self.debug_add_function_breakpoint(),
             Cmd::DebugRemoveFunctionBreakpoints => self.debug_clear_function_breakpoints(),
             Cmd::DebugRunToCursor => self.debug_run_to_cursor(),
+            Cmd::DebugJumpToCursor => self.debug_jump_to_cursor(),
             Cmd::DebugBreakOnValueChange => self.debug_break_on_value_change(),
             Cmd::DebugRemoveDataBreakpoints => self.debug_clear_data_breakpoints(),
             Cmd::RunCodeLens => self.run_code_lens_at_cursor(),
@@ -2233,6 +2721,7 @@ impl App {
             Cmd::ShowOutgoingCalls => self.request_call_hierarchy_at_cursor(false),
             Cmd::EditBreakpointCondition => self.debug_edit_condition(),
             Cmd::StepOver => self.debug_step("next"),
+            Cmd::ShowContextMenu => self.show_context_menu(),
             Cmd::ContinueDebugging => self.debug_continue(),
             Cmd::StepInto => self.debug_step("stepIn"),
             Cmd::StepOut => self.debug_step("stepOut"),
@@ -2267,18 +2756,22 @@ impl App {
             Cmd::NoteAdd => self.open_sticky_note_prompt(),
             Cmd::NoteDelete => self.delete_sticky_note_here(),
             Cmd::ReviewDiscardPending => {
-                let n = self.review_pending.len();
-                self.review_pending.clear();
-                self.review_pending_pr = None;
+                let n = self.review.pending.len();
+                self.review.pending.clear();
+                self.review.pending_pr = None;
                 self.status = format!("Discarded {n} pending comment(s)");
             }
             Cmd::ToggleSessionRecording => self.toggle_session_recording(),
             Cmd::FleetRun => {
-                self.open_input_prompt(crate::widgets::input_prompt::InputPrompt::new(
-                    crate::widgets::input_prompt::InputPurpose::FleetCommand,
-                    String::from("Fleet run"),
-                    String::from("hosts: command   (or  *: command  for every host)"),
-                ))
+                if !self.reopen_running_fleet() {
+                    self.open_input_prompt(crate::widgets::input_prompt::InputPrompt::new(
+                        crate::widgets::input_prompt::InputPurpose::FleetCommand,
+                        String::from("Fleet run"),
+                        String::from(
+                            "hosts [60s]: command   (* for all SSH hosts, [0] for no limit)",
+                        ),
+                    ));
+                }
             }
             Cmd::NewWorktreeLane => self.open_new_lane_prompt(),
             Cmd::ReviewPullRequest => {
@@ -2392,6 +2885,7 @@ impl App {
             Cmd::SendHttpRequest => self.send_http_request_under_caret(),
             Cmd::CopyHttpRequestAsCurl => self.copy_http_request_as_curl(),
             Cmd::SwitchHttpEnvironment => self.open_http_environment_picker(),
+            Cmd::CancelHttpRequest => self.cancel_http_request(),
             Cmd::AskNavigator => {
                 let (range, selection) = match self.editor.selection_rows() {
                     Some(rows) => (rows, self.editor.selection_text()),
@@ -2404,10 +2898,20 @@ impl App {
             }
             Cmd::YieldToNavigator => self.yield_to_navigator(),
             Cmd::ToggleNavigator => self.toggle_navigator(),
+            Cmd::ChooseNavigatorModel => self.choose_navigator_model(),
             Cmd::ClearNavigatorNotes => self.clear_navigator_notes(),
+            Cmd::NewNavigatorConversation => self.new_navigator_conversation(),
+            Cmd::ShowNavigatorThinking => self.show_navigator_thinking(),
             Cmd::ToggleProactiveNavigator => self.toggle_proactive_navigator(),
             Cmd::NextComment => self.cycle_comment_box(),
             Cmd::IgnoreComment => self.ignore_focused_comment(),
+            Cmd::CompareActiveFileWithSaved => self.compare_active_file_with_saved(),
+            Cmd::CompareActiveFileWithClipboard => self.compare_active_file_with_clipboard(),
+            Cmd::ReopenWithEncoding => self.open_palette_encoding_menu(false),
+            Cmd::SaveWithEncoding => self.open_palette_encoding_menu(true),
+            Cmd::ChangeLanguageMode => self.open_language_mode_picker(),
+            Cmd::ExplorerUndo => self.undo_explorer_op(),
+            Cmd::ExplorerRedo => self.redo_explorer_op(),
             Cmd::RunTask => self.open_run_task_picker(),
             Cmd::RunBuildTask => self.run_build_task(),
             Cmd::RerunLastTask => self.rerun_last_task(),
@@ -2433,6 +2937,11 @@ impl App {
                 crate::triggers::triggers_path(),
                 ConfigFileSeed::Triggers,
             ),
+            Cmd::OpenUserMenu => self.open_user_menu(),
+            Cmd::OpenUserMenuJson => self.open_config_file_in_editor(
+                crate::user_menu::menu_path(),
+                ConfigFileSeed::UserMenu,
+            ),
             Cmd::OpenMatchersJson => self.open_config_file_in_editor(
                 crate::problem_matchers::matchers_path(),
                 ConfigFileSeed::Matchers,
@@ -2450,8 +2959,9 @@ pub(super) fn build_extension_items(
     disabled: &std::collections::BTreeSet<String>,
     vscode: &[crate::vscode_extensions::Comparison],
 ) -> Vec<crate::widgets::extensions::ExtensionItem> {
-    use crate::lsp::manifest;
-    let user = manifest::read_extension_sources(&manifest::user_extensions_dir());
+    use crate::ext_manifest as manifest;
+    let user_dir = manifest::user_extensions_dir();
+    let user = manifest::read_extension_sources(&user_dir);
     let mut sources: Vec<&str> = manifest::BUNDLED_MANIFESTS.to_vec();
     sources.extend(user.iter().map(String::as_str));
     let summaries = manifest::summaries(&sources);
@@ -2460,7 +2970,8 @@ pub(super) fn build_extension_items(
     // (so uninstall is reversible), while a hand-dropped user manifest is the
     // user's own file and is never deleted. Drives the per-row trash button.
     for it in &mut items {
-        it.removable = !it.builtin && !it.available && crate::mcp::catalog::is_removable(&it.id);
+        it.removable =
+            !it.builtin && !it.available && crate::mcp::catalog::is_removable(&user_dir, &it.id);
     }
     // Append the curated MCP catalog's not-yet-installed entries under AVAILABLE.
     items.extend(crate::widgets::extensions::items_from_available(
@@ -2488,11 +2999,11 @@ pub(super) fn resolve_mcp_program(
     // 'static once, only on this first-install path — `resolve_managed` keys its
     // install-started gate on it), and ask the user to retry once it lands.
     let name: &'static str = Box::leak(server.id.clone().into_boxed_str());
-    let config = crate::lsp::config::ServerConfig {
+    let config = crate::ext_manifest::config::ServerConfig {
         name,
         command: server.command.clone(),
         args: server.args.clone(),
-        language: crate::lsp::config::Language("mcp"),
+        language: crate::ext_manifest::config::Language("mcp"),
         initialization_options: None,
         provision: Some(provision.clone()),
     };

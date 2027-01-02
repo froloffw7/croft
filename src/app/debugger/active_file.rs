@@ -9,14 +9,9 @@ impl App {
     /// which directory the PTY should `chdir` to. Returns `None` for
     /// extensions we don't know how to run.
     ///
-    /// For Python files the resolver walks from the file's directory up to
-    /// (and including) `workspace_root`, picking the first `.venv/bin/python`,
-    /// `venv/bin/python`, or `.env/bin/python` it finds. The cwd is set to
-    /// the directory that owns the venv so relative imports, `.env` reads,
-    /// and any path-relative work the script does line up with how the user
-    /// would run it from their own shell. With no venv anywhere on the
-    /// path the resolver falls back to the system `python3` and the file's
-    /// own directory.
+    /// Python Run and F5 use the workspace folder that owns the file as
+    /// their working directory (#1407). A nearer virtual environment can
+    /// change the interpreter without changing how relative paths resolve.
     pub(in crate::app) fn run_spec_for(file: &Path, workspace_root: &Path) -> Option<RunSpec> {
         let ext = file
             .extension()
@@ -26,17 +21,31 @@ impl App {
         let file_str = file.to_string_lossy().into_owned();
         let file_dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
         if matches!(ext.as_str(), "py" | "pyi" | "pyw") {
-            if let Some((py, venv_dir)) = find_python_venv(&file_dir, workspace_root) {
-                return Some(RunSpec {
-                    program: py.to_string_lossy().into_owned(),
-                    args: vec![file_str],
-                    cwd: venv_dir,
-                });
-            }
+            // Match F5's interpreter order. Leave PATH lookup to the PTY
+            // when there is no selected, discovered or configured Python.
+            let python = crate::python_env::resolve_python_for(&file_dir, workspace_root, None)
+                .unwrap_or_else(|| PathBuf::from("python3"));
             return Some(RunSpec {
-                program: String::from("python3"),
+                program: python.to_string_lossy().into_owned(),
                 args: vec![file_str],
-                cwd: file_dir,
+                cwd: workspace_root.to_path_buf(),
+            });
+        }
+        if ext == "cs"
+            && let Some(csproj) = crate::dap::configs::find_csproj_for(file, workspace_root)
+        {
+            let dotnet = crate::proc::find::dotnet()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| String::from("dotnet"));
+            let cwd = csproj.parent().unwrap_or(workspace_root).to_path_buf();
+            return Some(RunSpec {
+                program: dotnet,
+                args: vec![
+                    String::from("run"),
+                    String::from("--project"),
+                    csproj.to_string_lossy().into_owned(),
+                ],
+                cwd,
             });
         }
         let runner: &str = match ext.as_str() {
@@ -52,7 +61,7 @@ impl App {
             _ => {
                 // No known script runner. If the file is itself an executable
                 // (a compiled binary, usually extensionless), run it directly.
-                if is_executable_file(file) {
+                if crate::proc::find::runnable(file) {
                     return Some(RunSpec {
                         program: file_str,
                         args: vec![],
@@ -72,16 +81,15 @@ impl App {
 
 impl App {
     /// Launch a debug session for the active file, choosing the adapter by file
-    /// type. Python (debugpy) is the verified path; other recognised compiled
-    /// languages route to lldb-dap.
+    /// type. The debug-adapter registry selects the language backend.
     pub(in crate::app) fn start_debug_session(&mut self) {
         use crate::dap::session::AdapterKind;
         // Same as every other launch path: a parked older launch must not
-        // fire later and replace this one (#567).
-        self.pending_debug_launch = None;
-        self.debug_build = None;
+        // fire later and replace this one (#567), nor one waiting for its
+        // debugger to be set up (#2803).
+        self.supersede_waiting_launches();
         // Zero-config "Debug active file" declares no postDebugTask.
-        self.debug_post_tasks.clear();
+        self.debug.post_tasks.clear();
         let Some(path) = self.editor.path.clone() else {
             self.debug_error(String::from("Open a file to debug"));
             return;
@@ -92,23 +100,15 @@ impl App {
             .unwrap_or("")
             .to_ascii_lowercase();
         match crate::dap::registry::adapter_for_extension(&ext) {
-            Some(AdapterKind::Debugpy) => {}
-            Some(AdapterKind::LldbDap) => {
-                self.start_lldb_debug_session(&path);
-                return;
-            }
-            Some(AdapterKind::JsDebug) => {
-                self.start_js_debug_session(&path);
-                return;
-            }
-            Some(AdapterKind::Delve) => {
-                self.start_delve_debug_session(&path);
-                return;
-            }
+            Some(AdapterKind::Debugpy) => self.start_python_debug_session(&path),
+            Some(AdapterKind::LldbDap) => self.start_lldb_debug_session(&path),
+            Some(AdapterKind::JsDebug) => self.start_js_debug_session(&path),
+            Some(AdapterKind::Delve) => self.start_delve_debug_session(&path),
+            Some(AdapterKind::Netcoredbg) => self.start_dotnet_debug_session(&path),
             None => {
                 // An executable binary (e.g. a compiled `target/debug/app`) can
                 // be debugged directly by lldb-dap with no build step.
-                if is_executable_file(&path) {
+                if crate::proc::find::runnable(&path) {
                     self.launch_lldb(&path, &path);
                 } else if let Some(ext_id) = crate::dap::registry::disabled_extension_for(&ext) {
                     // A debugger exists for this file type but its extension is
@@ -118,15 +118,20 @@ impl App {
                     ));
                 } else {
                     self.debug_error(format!(
-                        "No debugger for .{ext} files (Python, JS/TS, Rust, C/C++ are supported)"
+                        "No debugger for .{ext} files (Python, JS/TS, Rust, C/C++, Go, C# are supported)"
                     ));
                 }
-                return;
             }
         }
+    }
+
+    /// Debug the Python file at `path` under debugpy: the adapter runs from
+    /// croft's debug venv, built on a job the first time (#2803), and the
+    /// program under the interpreter and in the workspace folder Run would use.
+    pub(in crate::app) fn start_python_debug_session(&mut self, path: &Path) {
         let debug_root = self
             .roots
-            .owning_root(&path)
+            .owning_root(path)
             .unwrap_or_else(|| self.roots.primary())
             .to_path_buf();
         // The debug venv hosts only the adapter; the program runs under
@@ -144,12 +149,9 @@ impl App {
                 return;
             }
         };
-        let py = match crate::dap::install::ensure_debug_venv() {
-            Ok(py) => py,
-            Err(e) => {
-                self.debug_error(format!("Debugger setup failed: {e}"));
-                return;
-            }
+        let Some(py) = self.debug_python_or_park(|| ParkedLaunch::PythonFile(path.to_path_buf()))
+        else {
+            return;
         };
         let program_py = program_py.unwrap_or_else(|| py.clone());
         let breakpoints = self.collect_editor_breakpoints();
@@ -159,7 +161,7 @@ impl App {
             &py_str,
             &adapter_args,
             &debug_root,
-            &path,
+            path,
             &program_py,
             breakpoints,
             false,
@@ -223,23 +225,15 @@ impl App {
     }
 
     /// Launch a vscode-js-debug session for a `.js`/`.ts` file run under Node.
-    /// Provisions the js-debug server on first use, then drives the shared DAP
+    /// Provisions node and the js-debug server on a job on first use (#2803),
+    /// then drives the shared DAP
     /// session machinery (which transparently spawns the parent + child
     /// connections js-debug requires). TypeScript binds via source maps.
     pub(in crate::app) fn start_js_debug_session(&mut self, path: &Path) {
-        let node = match crate::dap::install::node_program() {
-            Ok(n) => n,
-            Err(e) => {
-                self.debug_error(format!("{e}"));
-                return;
-            }
-        };
-        let server = match crate::dap::install::ensure_js_debug() {
-            Ok(s) => s,
-            Err(e) => {
-                self.debug_error(format!("Debugger setup failed: {e}"));
-                return;
-            }
+        let Some((node, server)) =
+            self.debug_js_or_park(|| ParkedLaunch::JsFile(path.to_path_buf()))
+        else {
+            return;
         };
         let breakpoints = self.collect_editor_breakpoints();
         let debug_root = self
@@ -287,22 +281,36 @@ impl App {
             self.debug_error(lldb_dap_missing_message());
             return;
         }
-        let is_rust = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("rs"));
-        if !is_rust {
-            self.begin_debug_build(path);
+        // Compiled source: build a debuggable binary off the UI thread
+        // (#1359, #997); `poll_debug_build` debugs it once it is built.
+        self.begin_debug_build(path);
+    }
+
+    /// Build the nearest `.csproj` for `path` in Debug configuration and launch
+    /// its compiled `.dll` under `netcoredbg --interpreter=vscode` (#2021).
+    pub(in crate::app) fn start_dotnet_debug_session(&mut self, path: &Path) {
+        if let Err(e) = crate::dap::install::netcoredbg_program() {
+            self.debug_error(e.to_string());
             return;
         }
-        // Compiled source: build a debuggable binary first, then debug it.
-        let binary = match self.build_debuggable_binary(path) {
-            Ok(b) => b,
-            Err(e) => {
-                self.debug_error(format!("Build for debug failed: {e}"));
-                return;
-            }
+        let debug_root = self
+            .roots
+            .owning_root(path)
+            .unwrap_or_else(|| self.roots.primary())
+            .to_path_buf();
+        let Some(csproj) = crate::dap::configs::find_csproj_for(path, &debug_root) else {
+            self.debug_error(String::from(
+                "No .csproj file found for this C# file — open a .NET project or configure .croft/launch.json",
+            ));
+            return;
         };
-        self.launch_lldb(&binary, path);
+        let config = crate::dap::configs::dotnet_project_launch(&csproj);
+        self.start_program_build(
+            config,
+            LaunchSlot::Replace,
+            "dotnet build".into(),
+            move || crate::dap::configs::build_dotnet_program(&csproj),
+        );
     }
 
     /// Spawn a fresh PTY at the resolved working directory, seed it with the
@@ -314,7 +322,8 @@ impl App {
             self.run_debug.feedback_is_error = true;
             return;
         }
-        self.launch_with_unsaved_saved(Self::run_active_file_now);
+        // No debugger, so it need not wait for the saved breakpoints.
+        self.run_with_unsaved_saved("the launch", Self::run_active_file_now);
     }
 
     pub(in crate::app) fn run_active_file_now(&mut self) {

@@ -12,7 +12,7 @@ impl App {
         if !self.inline_values_enabled {
             return;
         }
-        let Some(session) = self.debug_sessions.focused() else {
+        let Some(session) = self.debug.sessions.focused() else {
             return;
         };
         if session.phase != SessionPhase::Stopped {
@@ -21,17 +21,25 @@ impl App {
         let Some((path, line)) = session.current_location.clone() else {
             return;
         };
+        let canon_target = path.canonicalize().ok();
         let locals = crate::dap::session::inline_locals(&session.scopes, &session.variables);
-        for ed in self.editor.editors.iter_mut() {
-            if ed.path.as_deref() == Some(path.as_path()) {
+        for ed in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|g| g.editors.iter_mut())
+        {
+            let matches = ed.path.as_deref() == Some(path.as_path())
+                || match (
+                    canon_target.as_ref(),
+                    ed.path.as_deref().and_then(|p| p.canonicalize().ok()),
+                ) {
+                    (Some(a), Some(b)) => a == &b,
+                    _ => false,
+                };
+            if matches {
                 ed.set_inline_values_from_locals(line, &locals);
-            }
-        }
-        for group in self.editor_layout.inactive_groups_mut() {
-            for ed in group.editors.iter_mut() {
-                if ed.path.as_deref() == Some(path.as_path()) {
-                    ed.set_inline_values_from_locals(line, &locals);
-                }
+            } else {
+                ed.inline_values.clear();
             }
         }
     }
@@ -39,13 +47,12 @@ impl App {
     /// Drop every inline-value trailer, in every editor of every group —
     /// called wherever the stop arrow clears (resume, step, terminate).
     pub(in crate::app) fn clear_inline_values(&mut self) {
-        for ed in self.editor.editors.iter_mut() {
+        for ed in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|g| g.editors.iter_mut())
+        {
             ed.inline_values.clear();
-        }
-        for group in self.editor_layout.inactive_groups_mut() {
-            for ed in group.editors.iter_mut() {
-                ed.inline_values.clear();
-            }
         }
     }
 

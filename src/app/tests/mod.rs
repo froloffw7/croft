@@ -16,6 +16,7 @@ mod diff_merge;
 mod editing;
 mod editor_view;
 mod explorer;
+mod ext_tables;
 mod extensions;
 mod files;
 #[cfg(target_os = "linux")]
@@ -25,6 +26,7 @@ mod input;
 #[cfg(target_os = "linux")]
 mod key_ledger;
 mod keybindings;
+mod keyboard_routes;
 mod layout;
 mod lsp;
 mod menus;
@@ -32,9 +34,12 @@ mod misc;
 mod navigation;
 mod notebook;
 mod palette;
+mod popups;
 mod problems;
 mod remote;
 mod review;
+#[cfg(target_os = "linux")]
+mod right_click;
 mod sarif;
 mod scm;
 mod search;
@@ -48,7 +53,23 @@ mod tick;
 mod updates;
 mod viewers;
 mod vim;
+mod web_preview;
 mod welcome;
+
+impl App {
+    /// A workspace change is now a request. Drive the production drain
+    /// before asserting on its resulting tree, terminals and other fan-out.
+    fn settle_workspace_load(&mut self) {
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "workspace load",
+            || {
+                self.poll_workspace_load();
+                self.workspace_load.is_none()
+            },
+        );
+    }
+}
 
 /// Every `.rs` file under `dir`, at any depth, in sorted path order. Hidden
 /// entries are skipped: an editor's lock file such as `.#mod.rs` is a link
@@ -115,8 +136,73 @@ fn crash_slot_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// `TestBackend`, plus whether the caret is shown, which it keeps private:
+/// the screen snapshots and the caret tests read both.
+pub(super) struct CaretBackend {
+    pub(super) inner: ratatui::backend::TestBackend,
+    pub(super) caret_shown: bool,
+}
+
+impl ratatui::backend::Backend for CaretBackend {
+    type Error = std::convert::Infallible;
+
+    fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+    where
+        I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+    {
+        ratatui::backend::Backend::draw(&mut self.inner, content)
+    }
+
+    fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+        self.caret_shown = false;
+        ratatui::backend::Backend::hide_cursor(&mut self.inner)
+    }
+
+    fn show_cursor(&mut self) -> Result<(), Self::Error> {
+        self.caret_shown = true;
+        ratatui::backend::Backend::show_cursor(&mut self.inner)
+    }
+
+    fn get_cursor_position(&mut self) -> Result<ratatui::layout::Position, Self::Error> {
+        ratatui::backend::Backend::get_cursor_position(&mut self.inner)
+    }
+
+    fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+        &mut self,
+        position: P,
+    ) -> Result<(), Self::Error> {
+        ratatui::backend::Backend::set_cursor_position(&mut self.inner, position)
+    }
+
+    fn clear(&mut self) -> Result<(), Self::Error> {
+        ratatui::backend::Backend::clear(&mut self.inner)
+    }
+
+    fn clear_region(&mut self, clear_type: ratatui::backend::ClearType) -> Result<(), Self::Error> {
+        ratatui::backend::Backend::clear_region(&mut self.inner, clear_type)
+    }
+
+    fn size(&self) -> Result<ratatui::layout::Size, Self::Error> {
+        ratatui::backend::Backend::size(&self.inner)
+    }
+
+    fn window_size(&mut self) -> Result<ratatui::backend::WindowSize, Self::Error> {
+        ratatui::backend::Backend::window_size(&mut self.inner)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        ratatui::backend::Backend::flush(&mut self.inner)
+    }
+}
+
 fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
     KeyEvent::new(code, mods)
+}
+
+/// Whether side-bar `view` has the keyboard: the side bar has focus and
+/// shows it, which is what the side bar draws the view's focus from.
+fn side_view_has_keys(app: &App, view: SidebarView) -> bool {
+    app.focus == Pane::Tree && app.sidebar_view == view
 }
 
 /// A key check of the key router.
@@ -150,14 +236,22 @@ fn key_predicates() -> Vec<(&'static str, KeyPredicate)> {
         is_terminal_find_key,
         is_editor_replace_key,
         is_file_finder_key,
+        is_open_recent_key,
         is_command_palette_key,
         is_go_to_symbol_key,
         is_focus_breadcrumbs_key,
         is_toggle_line_comment_key,
         is_toggle_block_comment_key,
         is_toggle_wrap_key,
+        is_align_cursors_key,
+        is_align_cursors_pad_front_key,
+        is_align_cursors_using_tabs_key,
+        is_align_cursors_using_auto_key,
+        is_align_line_last_cursors_key,
+        is_run_selected_text_key,
         is_switch_header_source_key,
         is_tree_zoxide_jump_key,
+        is_tree_redo_key,
         is_tree_new_file_key,
         is_tree_new_folder_key,
         is_tree_rename_key,
@@ -242,13 +336,13 @@ fn key_predicates() -> Vec<(&'static str, KeyPredicate)> {
         is_peek_definition_key,
         is_go_to_references_key,
         is_run_to_cursor_key,
+        is_jump_to_cursor_key,
+        is_show_context_menu_key,
         is_peek_references_key,
         is_go_to_declaration_key,
         is_go_to_type_definition_key,
         is_go_to_implementation_key,
         is_vim_toggle_key,
-        is_editor_line_home_key,
-        is_editor_line_end_key,
         is_editor_kill_to_eol_key,
         is_editor_kill_to_bol_key,
         is_editor_open_line_below_key,
@@ -312,6 +406,30 @@ fn await_terminal_probe(app: &mut App, probe: &str) {
     );
 }
 
+/// `text` with every word that reads as a commit id (7 to 40 lowercase hex
+/// digits, letters among them or not) as `<id>`: a commit's id changes with
+/// the clock. Only the Linux-only ledgers use it.
+#[cfg(target_os = "linux")]
+fn no_commit_ids(text: &str) -> String {
+    let id = |w: &str| {
+        (7..=40).contains(&w.len())
+            && w.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in text.chars().map(Some).chain([None]) {
+        if let Some(c) = c.filter(char::is_ascii_alphanumeric) {
+            word.push(c);
+            continue;
+        }
+        out.push_str(if id(&word) { "<id>" } else { &word });
+        word.clear();
+        out.extend(c);
+    }
+    out
+}
+
 /// Display label of a menu entry ("---" for a divider) — test helper for the
 /// `MenuEntry`-based context menus.
 fn menu_label(e: &MenuEntry) -> &str {
@@ -340,7 +458,8 @@ fn menu_action_of<'a>(items: &'a [MenuEntry], label: &str) -> Option<&'a MenuAct
 /// Explorer menus over `file` (with a copied file to paste and another to
 /// compare with), and of the rows with a shortcut in the menus built where
 /// they open: the editor's, its gutter's, the Outline's, a folder's in the
-/// Explorer, the terminal's, a finished command's and a CAPTURES row's. These
+/// Explorer, the terminal's, the status bar's indentation menu's, a finished
+/// command's and a CAPTURES row's. These
 /// are the rows whose shortcuts the menus advertise (#885).
 fn menu_row_actions(app: &App, file: &Path) -> Vec<MenuAction> {
     fn actions(entries: Vec<MenuEntry>) -> Vec<MenuAction> {
@@ -377,6 +496,11 @@ fn menu_row_actions(app: &App, file: &Path) -> Vec<MenuAction> {
         Some(&root.join("selected-for-compare.rs")),
     );
     all.extend(tree.into_iter().map(|(_, a)| a));
+    let mut node = file_node(root);
+    node.is_dir = true;
+    let folder =
+        build_tree_context_menu_items(Some(&node), root, &[root.to_path_buf()], root, None, None);
+    all.extend(folder.into_iter().map(|(_, a)| a));
     let (row, col, line) = (0, 0, 0);
     let path = file.to_path_buf();
     all.extend([
@@ -407,6 +531,18 @@ fn menu_row_actions(app: &App, file: &Path) -> Vec<MenuAction> {
         MenuAction::ShowCommandPalette,
         MenuAction::OpenThemePicker,
         MenuAction::ToggleBreakpointAt { line },
+        MenuAction::DebugCursorAt {
+            path: file.into(),
+            line,
+            inspection: 0,
+            jump: false,
+        },
+        MenuAction::DebugCursorAt {
+            path: file.into(),
+            line,
+            inspection: 0,
+            jump: true,
+        },
         MenuAction::EditBreakpointConditionAt { line },
         MenuAction::EditLogpointAt { line },
         MenuAction::ToggleBookmarkAt { line },
@@ -425,6 +561,8 @@ fn menu_row_actions(app: &App, file: &Path) -> Vec<MenuAction> {
             last: 0,
         },
         MenuAction::MakeRoot(root.join("src")),
+        MenuAction::ExplorerUndo,
+        MenuAction::ExplorerRedo,
         MenuAction::TerminalCopySelection,
         MenuAction::TerminalPaste,
         MenuAction::TerminalQuickSelect,
@@ -439,6 +577,8 @@ fn menu_row_actions(app: &App, file: &Path) -> Vec<MenuAction> {
         MenuAction::ToggleMaximizeTerminal(0),
         MenuAction::KillTerminal(0),
         MenuAction::ClearTerminal(0),
+        MenuAction::ConvertIndentation(true),
+        MenuAction::ConvertIndentation(false),
     ]);
     let finished = crate::widgets::terminal::CommandDecoration {
         id: 0,
@@ -448,6 +588,7 @@ fn menu_row_actions(app: &App, file: &Path) -> Vec<MenuAction> {
         input: None,
         output_start: 0,
         output_end: 0,
+        authenticated: true,
     };
     all.extend([
         MenuAction::CopyCommandOutput(0, finished),
@@ -458,38 +599,29 @@ fn menu_row_actions(app: &App, file: &Path) -> Vec<MenuAction> {
     all
 }
 
+/// Activity-bar pictures that are all empty, for tests that only need
+/// croft to be drawing pictures. The sponsor heart has no active picture,
+/// as when it is baked.
+fn empty_activity_images() -> ActivityBarImages {
+    ActivityBarImages {
+        icons: ActivityIcon::ALL.map(|icon| ActivityIconImages {
+            active: (icon != ActivityIcon::Sponsor).then(String::new),
+            inactive: String::new(),
+            hovered: String::new(),
+        }),
+        ..ActivityBarImages::default()
+    }
+}
+
 fn dummy_activity_images() -> ActivityBarImages {
     let s = || String::from("\x1b]1337;File=inline=1:Zm9v\x07");
     ActivityBarImages {
-        explorer_active: s(),
-        explorer_inactive: s(),
-        explorer_hovered: s(),
-        search_active: s(),
-        search_inactive: s(),
-        search_hovered: s(),
-        source_control_active: s(),
-        source_control_inactive: s(),
-        source_control_hovered: s(),
-        remote_active: s(),
-        remote_inactive: s(),
-        remote_hovered: s(),
-        run_debug_active: s(),
-        run_debug_inactive: s(),
-        run_debug_hovered: s(),
-        extensions_active: s(),
-        extensions_inactive: s(),
-        extensions_hovered: s(),
-        testing_active: s(),
-        testing_inactive: s(),
-        testing_hovered: s(),
-        codeql_active: s(),
-        codeql_inactive: s(),
-        codeql_hovered: s(),
-        sponsor_inactive: s(),
-        sponsor_hovered: s(),
-        settings_active: s(),
-        settings_inactive: s(),
-        settings_hovered: s(),
+        // The sponsor heart is never selected, so it has no active picture.
+        icons: ActivityIcon::ALL.map(|icon| ActivityIconImages {
+            active: (icon != ActivityIcon::Sponsor).then(s),
+            inactive: s(),
+            hovered: s(),
+        }),
         layout_sidebar_on: s(),
         layout_sidebar_on_hover: s(),
         layout_sidebar_off: s(),
@@ -719,6 +851,7 @@ fn file_node(path: &Path) -> crate::widgets::file_tree::Node {
         expanded: false,
         loaded: false,
         folded: 0,
+        symlink: None,
     }
 }
 
@@ -731,19 +864,11 @@ fn type_into_sheet(app: &mut App, text: &str) {
     }
 }
 
-/// `prices.xlsx` from #1141 open in the grid, drawn once so clicks land.
-fn prices_xlsx_app() -> (tempfile::TempDir, std::path::PathBuf, App) {
+/// `prices.csv` open in the grid, drawn once so clicks land.
+fn prices_app() -> (tempfile::TempDir, std::path::PathBuf, App) {
     let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path().join("prices.xlsx");
-    let mut book = umya_spreadsheet::new_file();
-    let ws = book.sheet_mut(0).unwrap();
-    ws.cell_mut((1u32, 1u32)).set_value("item");
-    ws.cell_mut((2u32, 1u32)).set_value("price");
-    for (row, (item, price)) in [("bolt", 4), ("nut", 9), ("washer", 25)].iter().enumerate() {
-        ws.cell_mut((1u32, row as u32 + 2)).set_value(*item);
-        ws.cell_mut((2u32, row as u32 + 2)).set_value_number(*price);
-    }
-    umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
+    let p = tmp.path().join("prices.csv");
+    std::fs::write(&p, "item,price\nbolt,4\nnut,9\nwasher,25\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open(&p).unwrap();
     assert!(app.editor.sheet.is_some());
@@ -758,16 +883,6 @@ fn sheet_cell_on_screen(app: &App, row: usize, col: usize) -> (u16, u16) {
         .flat_map(|y| (0..120).map(move |x| (x, y)))
         .find(|&(x, y)| sheet_cell_at(view, x, y) == Some((row, col)))
         .expect("the cell is on screen")
-}
-
-fn xlsx_value(p: &std::path::Path, col: u32, row: u32) -> String {
-    let book = umya_spreadsheet::reader::xlsx::read(p).unwrap();
-    book.sheet(0)
-        .unwrap()
-        .cell((col, row))
-        .unwrap()
-        .value()
-        .to_string()
 }
 
 fn press_ctrl_q(app: &mut App) {
@@ -813,7 +928,7 @@ fn settle_hot_exit(app: &mut App) {
 
 /// The hot-exit backup files for the workspace `root` under `cache`.
 fn hot_exit_files(cache: &std::path::Path, root: &std::path::Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(crate::hot_exit::workspace_dir(cache, root)) else {
+    let Ok(entries) = std::fs::read_dir(crate::paths::workspace_dir(cache, root)) else {
         return Vec::new();
     };
     let mut files: Vec<PathBuf> = entries
@@ -1114,7 +1229,7 @@ fn own_settings(app: &mut App) -> tempfile::TempDir {
 /// clipboard, or `None` when nothing went over the relay.
 fn relay_copied(app: &mut App, copy: impl FnOnce(&mut App)) -> Option<String> {
     let home = tempfile::tempdir().unwrap();
-    app.is_relay_session = true;
+    app.session.relay_key = Some(String::from("testrelay"));
     let (log, inbox) = with_relay_home(home.path(), || {
         let log = app.relay_log_path().expect("relay log path derivable");
         let inbox = app.relay_inbox_path().expect("relay inbox path derivable");
@@ -1311,7 +1426,7 @@ fn python_module(defs: usize) -> String {
 /// outline keys on it.
 fn note_edit_for_outline(app: &mut App) {
     let path = app.editor.path.clone().unwrap();
-    app.lsp_last_seen.insert(path, app.editor.edit_seq);
+    app.lsp.last_seen.insert(path, app.editor.edit_seq);
 }
 
 fn diag(
@@ -1571,6 +1686,7 @@ fn local_test_spawn(cfg: &crate::pair::PairConfig) -> anyhow::Result<crate::pair
         task: None,
         provider: crate::pair::Provider::Local {
             base_url: String::from("http://127.0.0.1:9"),
+            context: None,
         },
     })
 }
@@ -1594,10 +1710,10 @@ fn owner_and_pilot_on(tmp: &tempfile::TempDir, text: &str) -> (App, crate::colla
         std::thread::sleep(Duration::from_millis(10));
     }
     let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
-    owner.collab_config = Some((socket.clone(), crate::collab::CollabRole::Owner));
+    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
     owner.open_file_at_launch(&file);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while owner.collab.is_none() {
+    while owner.collab.session.is_none() {
         assert!(Instant::now() < deadline, "owner never joined the relay");
         owner.poll_collab();
         std::thread::sleep(Duration::from_millis(5));
@@ -1719,6 +1835,30 @@ fn wheel(app: &mut App, kind: crossterm::event::MouseEventKind, col: u16, row: u
     app.handle_mouse(mouse(kind, col, row));
 }
 
+/// Let the PDF previews' work that runs off the UI thread land (#2824): a
+/// page turn, the page count and a click's link read are jobs, and the tick
+/// shows what finished.
+fn settle_pdf(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        app.poll_pdf_previews();
+        let busy = app
+            .editor_layout
+            .all_groups(&app.editor)
+            .flat_map(|group| group.editors.iter())
+            .any(|ed| ed.pdf_jobs.busy() || ed.pdf_jobs.waiting_click.is_some());
+        if !busy {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the PDF work must land; status: {}",
+            app.status
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn require_pdf_backend() {
     assert!(
         crate::pdf::detect_backend().is_some(),
@@ -1735,12 +1875,12 @@ fn click_open_in_explorer(app: &mut App, name: &str) {
         width: 32,
         height: 20,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 5,
         y: 1,
         width: 30,
         height: 18,
-    };
+    });
     app.focus_pane(Pane::Tree);
     let idx = app
         .tree
@@ -1973,22 +2113,24 @@ fn linked_wake(app: &mut App) -> Option<u64> {
 
 /// The tick alone, the answer left to the caller.
 fn linked_tick_only(app: &mut App) -> Option<u64> {
-    let before = app.linked_request.as_ref().map(|r| r.0);
+    let before = app.linked_request.as_ref().map(|r| r.id);
     app.linked_observed_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
     app.tick_linked_editing();
     app.linked_request
         .as_ref()
-        .map(|r| r.0)
+        .map(|r| r.id)
         .filter(|id| Some(*id) != before)
 }
 
 fn answer_linked(app: &App, id: u64, ranges: Vec<(u32, u32, u32, u32)>) {
-    app.lsp.as_ref().unwrap().push_linked_editing_for_test(
-        crate::lsp::manager::LinkedEditingResult {
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .push_linked_editing_for_test(crate::lsp::manager::LinkedEditingResult {
             request_id: id,
             ranges,
-        },
-    );
+        });
 }
 
 /// A file with two functions, `fn b` the LAST thing in it (no trailing
@@ -2299,7 +2441,7 @@ fn app_with_breakpoints() -> (tempfile::TempDir, App, PathBuf, PathBuf) {
 /// Poll until the set shrinks below `from` members or two seconds pass.
 fn poll_until_shrinks(app: &mut App, from: usize) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while app.debug_sessions.len() >= from && std::time::Instant::now() < deadline {
+    while app.debug.sessions.len() >= from && std::time::Instant::now() < deadline {
         app.poll_dap();
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -2494,6 +2636,7 @@ fn long_task(label: &str) -> crate::tasks::Task {
         is_build: false,
         is_default: false,
         problem_matcher: None,
+        runs_pytest: false,
         is_background: false,
         vscode: None,
     }
@@ -2580,7 +2723,7 @@ fn fake_codeql(dir: &std::path::Path, body: &str, code: i32, err: &str) -> std::
 /// Drain the query run until it lands, or fail after a few seconds.
 fn wait_for_codeql(app: &mut App) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while app.codeql_run.is_some() {
+    while app.codeql_jobs.run.is_some() {
         app.drain_codeql_run();
         assert!(
             std::time::Instant::now() < deadline,
@@ -2761,7 +2904,7 @@ fn settle_viewed_writes(app: &mut App) {
         "the viewed mutations",
         || {
             app.poll_pr_gh();
-            app.pr_viewed_queue.is_empty() && app.pr_viewed_write.is_none()
+            app.review.pr_viewed_queue.is_empty() && app.review.pr_viewed_write.is_none()
         },
     );
 }
@@ -2950,7 +3093,7 @@ fn tabs_snapshot_852(app: &App) -> TabsSnapshot852 {
             .collect::<Vec<_>>()
     };
     let mut groups = vec![group(&app.editor)];
-    groups.extend(app.editor_layout.inactive_groups().into_iter().map(group));
+    groups.extend(app.editor_layout.inactive_groups().map(group));
     (
         groups,
         app.editor.active_index(),

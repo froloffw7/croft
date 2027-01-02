@@ -3,24 +3,94 @@
 //! CAPTURES, links and inline suggestions.
 
 use super::*;
+use crate::widgets::confirm_frame::{
+    ConfirmFrame, Inset, confirm_width, draw_confirm, yes_no_keys,
+};
+
+/// Unicode directional formatting characters that could visually reorder text
+/// in a command preview or confirmation modal (Trojan Source / bidi spoofing).
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Strip control characters (except `\n`) and Unicode bidi overrides from a
+/// recorded command before showing it in the re-run confirmation popup or
+/// writing it to the PTY.
+fn sanitize_command_for_rerun(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len());
+    for c in cmd.chars() {
+        if c == '\n' {
+            out.push('\n');
+        } else if c == '\t' {
+            out.push(' ');
+        } else if !c.is_control() && !is_bidi_control(c) {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Collapse a command to a safe single-line preview for menu headers and the
+/// status bar, stripping controls and bidi overrides and truncating with `…`.
+fn sanitize_single_line_preview(cmd: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(cmd.len().min(max_chars + 4));
+    let mut count = 0usize;
+    let mut truncated = false;
+    for c in cmd.chars() {
+        let mapped = if c == '\r' || c == '\n' || c == '\t' {
+            if out.ends_with(' ') || out.is_empty() {
+                continue;
+            }
+            ' '
+        } else if c.is_control() || is_bidi_control(c) {
+            continue;
+        } else {
+            c
+        };
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(mapped);
+        count += 1;
+    }
+    let trimmed = out.trim_end().to_string();
+    if truncated {
+        format!("{trimmed}\u{2026}")
+    } else {
+        trimmed
+    }
+}
 
 impl App {
     /// Settings / palette "Terminal: Toggle Secret Redaction" (#360): the
     /// built-in key and token rules leave or rejoin the trigger set; the
     /// user's own `redact` rows in triggers.json are unaffected.
     pub fn toggle_secret_redaction(&mut self) {
-        self.secret_redaction = !self.secret_redaction;
-        self.triggers = load_trigger_set(self.secret_redaction);
+        self.set_secret_redaction(!self.secret_redaction);
         self.status = String::from(if self.secret_redaction {
             "Secret redaction: on"
         } else {
             "Secret redaction: off"
         });
-        if !cfg!(test) {
-            self.report_unsaved_setting(crate::prefs::save_disable_secret_redaction(
-                !self.secret_redaction,
-            ));
-        }
+        let off = !self.secret_redaction;
+        let saved = if cfg!(test) {
+            Ok(())
+        } else {
+            crate::prefs::save_disable_secret_redaction(off)
+        };
+        self.note_saved_setting(saved, |s| s.disable_secret_redaction = off);
+    }
+
+    /// Turn secret redaction on or off: the toggle, and a settings reload
+    /// that changed it (#2907). The trigger set is rebuilt with or without
+    /// the built-in redactions.
+    pub(super) fn set_secret_redaction(&mut self, on: bool) {
+        self.secret_redaction = on;
+        self.triggers = load_trigger_set(on);
     }
 
     /// Palette "Terminal: Reveal Redacted Secrets for 10s": every mask on
@@ -82,6 +152,37 @@ impl App {
         });
     }
 
+    /// Whether terminal pane `idx` is visible and eligible to receive broadcast
+    /// input mirroring for `target` (#1107). Collapsed panes and panes hidden
+    /// behind a maximized pane show no `⇶` marker and never receive mirrored
+    /// keystrokes or pastes.
+    pub(super) fn pane_receives_broadcast(&self, idx: usize, target: usize) -> bool {
+        if idx == target {
+            return true;
+        }
+        if !self.broadcast_input || self.terminal_pane_maximized {
+            return false;
+        }
+        self.terminals
+            .get(idx)
+            .is_some_and(|t| !t.broadcast_excluded && !t.collapsed)
+    }
+
+    /// Number of visible terminal panes that will receive broadcast input
+    /// (#1107): the active pane plus every other visible, non-excluded pane.
+    /// Collapsed panes and panes hidden behind a maximized pane are excluded.
+    pub(super) fn broadcast_target_count(&self) -> usize {
+        if self.terminal_pane_maximized {
+            return usize::from(!self.terminals.is_empty());
+        }
+        let active = self.active_terminal;
+        self.terminals
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| *i == active || (!t.broadcast_excluded && !t.collapsed))
+            .count()
+    }
+
     /// Cmd+K I: toggle broadcast input. Turning it ON goes through a confirm
     /// popup (iTerm2 warns the same way); turning it OFF is immediate.
     pub(super) fn toggle_broadcast_input(&mut self) {
@@ -95,17 +196,24 @@ impl App {
                 String::from("Broadcast input needs at least two terminal panes (Cmd+T splits)");
             return;
         }
+        let visible = if self.terminal_pane_maximized {
+            usize::from(!self.terminals.is_empty())
+        } else {
+            self.terminals.iter().filter(|t| !t.collapsed).count()
+        };
+        if visible < 2 {
+            self.status = String::from(
+                "Broadcast input needs at least two visible terminal panes (unfold collapsed panes or restore the maximized pane)",
+            );
+            return;
+        }
         self.pending_broadcast_enable = true;
     }
 
     pub(super) fn confirm_pending_broadcast(&mut self) {
         self.pending_broadcast_enable = false;
         self.broadcast_input = true;
-        let receiving = self
-            .terminals
-            .iter()
-            .filter(|t| !t.broadcast_excluded)
-            .count();
+        let receiving = self.broadcast_target_count();
         self.status = format!(
             "Broadcast input ON: keystrokes go to {receiving} panes (Cmd+K I to stop, Cmd+K Shift+I excludes a pane)"
         );
@@ -133,19 +241,20 @@ impl App {
         };
     }
 
-    /// Terminal: Run Selected Text in Active Terminal (#1292): send the
+    /// Send Selection/Line to Terminal (#1292, #2340), `Alt+X`: send the
     /// editor's selection, or with none the caret's line, to the active
     /// pane, then Enter. A block goes as one paste, bracketed when the
     /// program in the pane asked for it, and Enter follows outside the
-    /// brackets so it runs. Without a selection the caret steps to the next
-    /// non-blank line, so repeated runs walk through a script. Focus stays
-    /// in the editor.
+    /// brackets so it runs. With several carets every selection is sent, in
+    /// buffer order and one per line, so a multi-caret edit runs the way it
+    /// reads. Without a selection the caret steps to the next non-blank line,
+    /// so repeated runs walk through a script. Focus stays in the editor.
     pub(super) fn run_selected_text_in_terminal(&mut self) {
         if !self.editor_is_text() {
             self.status = String::from("Run Selected Text works on text tabs");
             return;
         }
-        let selected = self.editor.selection_text();
+        let selected = self.editor.selections_text();
         let stepping = selected.is_empty();
         let text = if stepping {
             self.editor
@@ -193,15 +302,31 @@ impl App {
     ///
     /// A multi-line paste a pane would run line by line asks first (#1274).
     pub(super) fn paste_terminal_input(&mut self, payload: &[u8]) {
+        self.paste_terminal_input_to(self.active_terminal, None, payload);
+    }
+
+    /// Deliver an asynchronous relay clipboard paste only to the terminal pane
+    /// (`uid`) that requested it (#2967), so switching panes before the relay
+    /// responds cannot paste into another shell.
+    pub(super) fn paste_terminal_input_for_uid(&mut self, uid: Option<u64>, payload: &[u8]) {
+        let Some(target) = uid.and_then(|id| self.terminals.iter().position(|t| t.uid() == id))
+        else {
+            self.status = String::from("Paste cancelled: requesting terminal closed");
+            return;
+        };
+        self.paste_terminal_input_to(target, uid, payload);
+    }
+
+    fn paste_terminal_input_to(&mut self, target: usize, target_uid: Option<u64>, payload: &[u8]) {
         // A paste is input, so on a pane whose shell exited it does what a
         // typed key does (#912): close the pane, or start a new shell in the
         // last one, instead of going to a shell that is gone.
-        if self
-            .terminals
-            .get(self.active_terminal)
-            .is_some_and(|t| t.has_exited())
-        {
-            self.dismiss_exited_terminal();
+        if self.terminals.get(target).is_some_and(|t| t.has_exited()) {
+            if target == self.active_terminal {
+                self.dismiss_exited_terminal();
+            } else {
+                self.status = String::from("Paste cancelled: requesting terminal exited");
+            }
             return;
         }
         // A paste while the popup asks about another would replace the
@@ -210,21 +335,22 @@ impl App {
             self.status = String::from("Resolve the pending paste before pasting again");
             return;
         }
-        if self.multiline_paste_needs_confirm(payload) {
+        if self.multiline_paste_needs_confirm(target, payload) {
             self.pending_terminal_paste = Some(payload.to_vec());
+            self.pending_terminal_paste_target = target_uid;
             // An armed Cmd+K chord would take the popup's next key (Cmd+K I
             // turning broadcast on behind it), so the popup disarms it.
             self.cmd_k_leader = None;
             return;
         }
-        self.paste_terminal_input_now(payload);
+        self.paste_terminal_input_to_now(target, payload);
     }
 
     /// Whether `payload` waits on the confirm popup: it holds a line break,
     /// and per `terminal_multiline_paste_warning` either always, or (`auto`)
     /// when a pane it goes to has not turned on bracketed paste, where every
     /// line break is an Enter (sh/dash, an old Python REPL, psql).
-    pub(super) fn multiline_paste_needs_confirm(&self, payload: &[u8]) -> bool {
+    pub(super) fn multiline_paste_needs_confirm(&self, target: usize, payload: &[u8]) -> bool {
         use crate::prefs::MultilinePasteWarning;
         if !payload.iter().any(|&b| b == b'\n' || b == b'\r') {
             return false;
@@ -232,20 +358,35 @@ impl App {
         match self.multiline_paste_warning {
             MultilinePasteWarning::Never => false,
             MultilinePasteWarning::Always => true,
-            MultilinePasteWarning::Auto => {
-                let active = self.active_terminal;
-                self.terminals.iter().enumerate().any(|(i, t)| {
-                    let receives = i == active || (self.broadcast_input && !t.broadcast_excluded);
-                    receives && !t.bracketed_paste()
-                })
-            }
+            MultilinePasteWarning::Auto => self
+                .terminals
+                .iter()
+                .enumerate()
+                .any(|(i, t)| self.pane_receives_broadcast(i, target) && !t.bracketed_paste()),
         }
     }
 
     /// The confirm popup's Paste (`one_line` false) or Paste as one line.
     pub(super) fn confirm_pending_terminal_paste(&mut self, one_line: bool) {
         let Some(payload) = self.pending_terminal_paste.take() else {
+            self.pending_terminal_paste_target = None;
             return;
+        };
+        let target = match self.pending_terminal_paste_target.take() {
+            Some(uid) => match self.terminals.iter().position(|t| t.uid() == uid) {
+                Some(idx) => {
+                    if self.terminals[idx].has_exited() {
+                        self.status = String::from("Paste cancelled: requesting terminal exited");
+                        return;
+                    }
+                    idx
+                }
+                None => {
+                    self.status = String::from("Paste cancelled: requesting terminal closed");
+                    return;
+                }
+            },
+            None => self.active_terminal,
         };
         let lines = pasted_lines(&payload);
         self.status = if one_line {
@@ -254,24 +395,28 @@ impl App {
             format!("Pasted {} lines", lines.len())
         };
         let payload = if one_line { lines.join(&b' ') } else { payload };
-        self.paste_terminal_input_now(&payload);
+        self.paste_terminal_input_to_now(target, &payload);
     }
 
     pub(super) fn cancel_pending_terminal_paste(&mut self) {
         self.pending_terminal_paste = None;
+        self.pending_terminal_paste_target = None;
         self.status = String::from("Paste cancelled");
     }
 
     pub(super) fn paste_terminal_input_now(&mut self, payload: &[u8]) {
+        self.paste_terminal_input_to_now(self.active_terminal, payload);
+    }
+
+    fn paste_terminal_input_to_now(&mut self, target: usize, payload: &[u8]) {
         if self.broadcast_input {
-            let active = self.active_terminal;
-            for (i, t) in self.terminals.iter_mut().enumerate() {
-                if i == active || !t.broadcast_excluded {
-                    t.paste_input(payload);
+            for i in 0..self.terminals.len() {
+                if self.pane_receives_broadcast(i, target) {
+                    self.terminals[i].paste_input(payload);
                 }
             }
-        } else {
-            self.terminal_mut().paste_input(payload);
+        } else if let Some(t) = self.terminals.get_mut(target) {
+            t.paste_input(payload);
         }
     }
 
@@ -282,75 +427,30 @@ impl App {
         if !self.pending_broadcast_enable {
             return;
         }
-        let area = frame.area();
-        let width = area.width.saturating_sub(8).clamp(50, 96).min(area.width);
-        let height: u16 = 7;
-        let rect = Rect {
-            x: (area.width.saturating_sub(width)) / 2 + area.x,
-            y: (area.height.saturating_sub(height)) / 2 + area.y,
-            width,
-            height,
+        let frame_spec = ConfirmFrame {
+            title: " BROADCAST INPUT TO ALL PANES? ",
+            accent: self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70)),
+            title_fg: Color::White,
+            height: 7,
+            inset: Inset::Wide,
         };
-        let rect = rect.intersection(area);
-        let warn = self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70));
-        let block = ratatui::widgets::Block::default()
-            .borders(ratatui::widgets::Borders::ALL)
-            .border_style(Style::default().fg(warn))
-            .style(Style::default().bg(self.theme.ui(Color::Rgb(0x1e, 0x1e, 0x1e))))
-            .title(ratatui::text::Span::styled(
-                " BROADCAST INPUT TO ALL PANES? ",
-                Style::default()
-                    .fg(Color::White)
-                    .bg(warn)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        frame.render_widget(ratatui::widgets::Clear, rect);
-        frame.render_widget(block, rect);
-        let inner = Rect {
-            x: rect.x + 2,
-            y: rect.y + 1,
-            width: rect.width.saturating_sub(4),
-            height: rect.height.saturating_sub(2),
-        };
-        let receiving = self
-            .terminals
-            .iter()
-            .filter(|t| !t.broadcast_excluded)
-            .count()
-            .max(1);
-        let body = ratatui::text::Text::from(vec![
-            ratatui::text::Line::from(ratatui::text::Span::styled(
-                format!(
-                    "Every keystroke and paste will go to {receiving} terminal panes at once (red \u{21f6} pills mark them). Cmd+K I stops it; Cmd+K Shift+I excludes a pane."
-                ),
-                Style::default().fg(self.theme.ui(Color::White)),
-            )),
-            ratatui::text::Line::from(""),
-            ratatui::text::Line::from(vec![
-                ratatui::text::Span::styled(
-                    "[Y]",
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                ),
-                ratatui::text::Span::raw("es, broadcast   "),
-                ratatui::text::Span::styled(
-                    "[N]",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                ratatui::text::Span::raw("o / Esc"),
-            ]),
-        ]);
-        frame.render_widget(
-            ratatui::widgets::Paragraph::new(body).wrap(ratatui::widgets::Wrap { trim: true }),
-            inner,
-        );
-        crate::widgets::approval_popup::paint_warning_card(
-            frame.buffer_mut(),
-            rect,
-            self.theme,
-            warn,
-        );
+        draw_confirm(frame, self.theme, frame_spec, |frame, inner| {
+            let receiving = self.broadcast_target_count().max(1);
+            let body = ratatui::text::Text::from(vec![
+                ratatui::text::Line::from(ratatui::text::Span::styled(
+                    format!(
+                        "Every keystroke and paste will go to {receiving} terminal panes at once (red \u{21f6} pills mark them). Cmd+K I stops it; Cmd+K Shift+I excludes a pane."
+                    ),
+                    Style::default().fg(self.theme.ui(Color::White)),
+                )),
+                ratatui::text::Line::from(""),
+                yes_no_keys("es, broadcast"),
+            ]);
+            frame.render_widget(
+                ratatui::widgets::Paragraph::new(body).wrap(ratatui::widgets::Wrap { trim: true }),
+                inner,
+            );
+        });
     }
 
     /// The confirm popup for a multi-line terminal paste (#1274): how many
@@ -364,80 +464,54 @@ impl App {
         const PREVIEW: usize = 3;
         let preview = lines.len().min(PREVIEW);
         let more = lines.len() > PREVIEW;
-        let area = frame.area();
-        let width = area.width.saturating_sub(8).clamp(50, 96).min(area.width);
-        let height = 7 + preview as u16 + u16::from(more);
-        let rect = Rect {
-            x: (area.width.saturating_sub(width)) / 2 + area.x,
-            y: (area.height.saturating_sub(height)) / 2 + area.y,
-            width,
-            height,
-        }
-        .intersection(area);
-        let warn = self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70));
         let n = lines.len();
-        let block = ratatui::widgets::Block::default()
-            .borders(ratatui::widgets::Borders::ALL)
-            .border_style(Style::default().fg(warn))
-            .style(Style::default().bg(self.theme.ui(Color::Rgb(0x1e, 0x1e, 0x1e))))
-            .title(Span::styled(
-                format!(
-                    " PASTE {n} LINE{} INTO THE TERMINAL? ",
-                    if n == 1 { "" } else { "S" }
-                ),
-                Style::default()
-                    .fg(Color::White)
-                    .bg(warn)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        frame.render_widget(ratatui::widgets::Clear, rect);
-        frame.render_widget(block, rect);
-        let inner = Rect {
-            x: rect.x + 2,
-            y: rect.y + 1,
-            width: rect.width.saturating_sub(4),
-            height: rect.height.saturating_sub(2),
-        };
-        let white = Style::default().fg(self.theme.ui(Color::White));
-        let dim = Style::default().fg(self.theme.ui(Color::Rgb(0x8b, 0x93, 0xa5)));
-        let mut body = vec![
-            Line::from(Span::styled(
-                "Each line break is an Enter here, so the lines run as they land:",
-                white,
-            )),
-            Line::from(""),
-        ];
-        for line in &lines[..preview] {
-            body.push(Line::from(Span::styled(
-                format!("  {}", String::from_utf8_lossy(line)),
-                dim,
-            )));
-        }
-        if more {
-            body.push(Line::from(Span::styled(
-                format!("  … and {} more", lines.len() - PREVIEW),
-                dim,
-            )));
-        }
-        let key = |k: &'static str, color: Color| {
-            Span::styled(k, Style::default().fg(color).add_modifier(Modifier::BOLD))
-        };
-        body.push(Line::from(""));
-        body.push(Line::from(vec![
-            key("[Y]", Color::Red),
-            Span::raw(" / Enter paste   "),
-            key("[L]", Color::Yellow),
-            Span::raw(" paste as one line   "),
-            key("[N]", Color::Green),
-            Span::raw(" / Esc cancel"),
-        ]));
-        frame.render_widget(ratatui::widgets::Paragraph::new(body), inner);
-        crate::widgets::approval_popup::paint_warning_card(
-            frame.buffer_mut(),
-            rect,
-            self.theme,
-            warn,
+        let title = format!(
+            " PASTE {n} LINE{} INTO THE TERMINAL? ",
+            if n == 1 { "" } else { "S" }
         );
+        let frame_spec = ConfirmFrame {
+            title: &title,
+            accent: self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70)),
+            title_fg: Color::White,
+            height: 7 + preview as u16 + u16::from(more),
+            inset: Inset::Wide,
+        };
+        draw_confirm(frame, self.theme, frame_spec, |frame, inner| {
+            let white = Style::default().fg(self.theme.ui(Color::White));
+            let dim = Style::default().fg(self.theme.ui(Color::Rgb(0x8b, 0x93, 0xa5)));
+            let mut body = vec![
+                Line::from(Span::styled(
+                    "Each line break is an Enter here, so the lines run as they land:",
+                    white,
+                )),
+                Line::from(""),
+            ];
+            for line in &lines[..preview] {
+                body.push(Line::from(Span::styled(
+                    format!("  {}", String::from_utf8_lossy(line)),
+                    dim,
+                )));
+            }
+            if more {
+                body.push(Line::from(Span::styled(
+                    format!("  … and {} more", lines.len() - PREVIEW),
+                    dim,
+                )));
+            }
+            let key = |k: &'static str, color: Color| {
+                Span::styled(k, Style::default().fg(color).add_modifier(Modifier::BOLD))
+            };
+            body.push(Line::from(""));
+            body.push(Line::from(vec![
+                key("[Y]", Color::Red),
+                Span::raw(" / Enter paste   "),
+                key("[L]", Color::Yellow),
+                Span::raw(" paste as one line   "),
+                key("[N]", Color::Green),
+                Span::raw(" / Esc cancel"),
+            ]));
+            frame.render_widget(ratatui::widgets::Paragraph::new(body), inner);
+        });
     }
 
     /// The confirm popup for a runnable fence (#353): the whole block, the
@@ -447,8 +521,7 @@ impl App {
             return;
         };
         let area = frame.area();
-        let width = area.width.saturating_sub(8).clamp(50, 96).min(area.width);
-        let inner_w = width.saturating_sub(4) as usize;
+        let inner_w = confirm_width(area).saturating_sub(4) as usize;
         let shown: Vec<String> = block
             .code
             .lines()
@@ -466,15 +539,6 @@ impl App {
             })
             .collect();
         let more = block.code.lines().count().saturating_sub(shown.len());
-        let height =
-            (shown.len() as u16 + 6 + u16::from(more > 0)).min(area.height.saturating_sub(2));
-        let rect = Rect {
-            x: (area.width.saturating_sub(width)) / 2 + area.x,
-            y: (area.height.saturating_sub(height)) / 2 + area.y,
-            width,
-            height,
-        };
-        let rect = rect.intersection(area);
         let (title, accent) = if block.destructive {
             (
                 " RUN THIS BLOCK? IT LOOKS DESTRUCTIVE ",
@@ -483,67 +547,121 @@ impl App {
         } else {
             (" RUN THIS BLOCK? ", self.theme.accent())
         };
-        let popup = ratatui::widgets::Block::default()
-            .borders(ratatui::widgets::Borders::ALL)
-            .border_style(Style::default().fg(accent))
-            .style(Style::default().bg(self.theme.ui(Color::Rgb(0x1e, 0x1e, 0x1e))))
-            .title(ratatui::text::Span::styled(
-                title,
-                Style::default()
-                    .fg(Color::White)
-                    .bg(accent)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        frame.render_widget(ratatui::widgets::Clear, rect);
-        frame.render_widget(popup, rect);
-        let inner = Rect {
-            x: rect.x + 2,
-            y: rect.y + 1,
-            width: rect.width.saturating_sub(4),
-            height: rect.height.saturating_sub(2),
-        };
-        let mut lines: Vec<ratatui::text::Line> =
-            vec![ratatui::text::Line::from(ratatui::text::Span::styled(
-                format!("in pane {} at {}", block.pane_name, block.cwd.display()),
-                Style::default().fg(self.theme.ui(Color::Rgb(0xCC, 0xCC, 0xCC))),
-            ))];
-        for l in &shown {
-            lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
-                l.clone(),
-                Style::default().fg(self.theme.ui(Color::White)),
-            )));
-        }
-        if more > 0 {
-            lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
-                format!("… {more} more line(s)"),
-                Style::default().fg(self.theme.ui(Color::Rgb(0x88, 0x88, 0x88))),
-            )));
-        }
-        lines.push(ratatui::text::Line::from(""));
-        lines.push(ratatui::text::Line::from(vec![
-            ratatui::text::Span::styled(
-                "[Y]",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            ),
-            ratatui::text::Span::raw("es, run   "),
-            ratatui::text::Span::styled(
-                "[N]",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            ratatui::text::Span::raw("o / Esc"),
-        ]));
-        frame.render_widget(
-            ratatui::widgets::Paragraph::new(ratatui::text::Text::from(lines)),
-            inner,
-        );
-        crate::widgets::approval_popup::paint_warning_card(
-            frame.buffer_mut(),
-            rect,
-            self.theme,
+        let frame_spec = ConfirmFrame {
+            title,
             accent,
-        );
+            title_fg: Color::White,
+            height: (shown.len() as u16 + 6 + u16::from(more > 0))
+                .min(area.height.saturating_sub(2)),
+            inset: Inset::Wide,
+        };
+        draw_confirm(frame, self.theme, frame_spec, |frame, inner| {
+            let mut lines: Vec<ratatui::text::Line> =
+                vec![ratatui::text::Line::from(ratatui::text::Span::styled(
+                    format!("in pane {} at {}", block.pane_name, block.cwd.display()),
+                    Style::default().fg(self.theme.ui(Color::Rgb(0xCC, 0xCC, 0xCC))),
+                ))];
+            for l in &shown {
+                lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
+                    l.clone(),
+                    Style::default().fg(self.theme.ui(Color::White)),
+                )));
+            }
+            if more > 0 {
+                lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
+                    format!("… {more} more line(s)"),
+                    Style::default().fg(self.theme.ui(Color::Rgb(0x88, 0x88, 0x88))),
+                )));
+            }
+            lines.push(ratatui::text::Line::from(""));
+            lines.push(yes_no_keys("es, run"));
+            frame.render_widget(
+                ratatui::widgets::Paragraph::new(ratatui::text::Text::from(lines)),
+                inner,
+            );
+        });
+    }
+
+    /// The confirm popup for re-running a terminal command from a decoration
+    /// menu or `Cmd+K Shift+R`: shows the exact sanitized command text and
+    /// flags unverified (unauthenticated OSC 133) or destructive commands in
+    /// red before writing anything to the PTY.
+    pub(super) fn render_rerun_command_confirm(&self, frame: &mut ratatui::Frame) {
+        let Some(pending) = self.pending_rerun_command.as_ref() else {
+            return;
+        };
+        let area = frame.area();
+        let inner_w = confirm_width(area).saturating_sub(4) as usize;
+        // Apply the same secret redaction the pane and history use to the
+        // displayed preview while keeping `pending.cmd` intact for execution.
+        let masked_cmd = crate::triggers::mask_text(&pending.cmd, &self.triggers, false);
+        let shown: Vec<String> = masked_cmd
+            .lines()
+            .take(8)
+            .map(|l| {
+                if l.chars().count() > inner_w {
+                    let mut cut: String = l.chars().take(inner_w.saturating_sub(1)).collect();
+                    cut.push('\u{2026}');
+                    cut
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect();
+        let more = masked_cmd.lines().count().saturating_sub(shown.len());
+        let (title, accent) = if !pending.authenticated {
+            (
+                " RE-RUN UNVERIFIED COMMAND? ",
+                self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70)),
+            )
+        } else if pending.destructive {
+            (
+                " RE-RUN COMMAND? IT LOOKS DESTRUCTIVE ",
+                self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70)),
+            )
+        } else {
+            (" RE-RUN COMMAND? ", self.theme.accent())
+        };
+        let warn_line = !pending.authenticated;
+        let frame_spec = ConfirmFrame {
+            title,
+            accent,
+            title_fg: Color::White,
+            height: (shown.len() as u16 + 6 + u16::from(more > 0) + u16::from(warn_line))
+                .min(area.height.saturating_sub(2)),
+            inset: Inset::Wide,
+        };
+        draw_confirm(frame, self.theme, frame_spec, |frame, inner| {
+            let mut lines: Vec<ratatui::text::Line> =
+                vec![ratatui::text::Line::from(ratatui::text::Span::styled(
+                    format!("in pane {}", pending.pane_name),
+                    Style::default().fg(self.theme.ui(Color::Rgb(0xCC, 0xCC, 0xCC))),
+                ))];
+            if warn_line {
+                lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
+                    "Unverified mark — could have been forged by terminal output",
+                    Style::default().fg(self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70))),
+                )));
+            }
+            for l in &shown {
+                lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
+                    l.clone(),
+                    Style::default().fg(self.theme.ui(Color::White)),
+                )));
+            }
+            if more > 0 {
+                lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
+                    format!("… {more} more line(s)"),
+                    Style::default().fg(self.theme.ui(Color::Rgb(0x88, 0x88, 0x88))),
+                )));
+            }
+            lines.push(ratatui::text::Line::from(""));
+            lines.push(yes_no_keys("es, run"));
+            frame.render_widget(
+                ratatui::widgets::Paragraph::new(ratatui::text::Text::from(lines)),
+                inner,
+            );
+        });
     }
 
     pub(super) fn handle_captures_key(&mut self, key: KeyEvent) {
@@ -862,11 +980,11 @@ impl App {
     pub(super) fn write_terminal_key(&mut self, key: KeyEvent) {
         if self.broadcast_input {
             let active = self.active_terminal;
-            for (i, t) in self.terminals.iter_mut().enumerate() {
-                if i == active || !t.broadcast_excluded {
-                    let bytes = key_to_bytes(key, t.app_cursor_keys());
+            for i in 0..self.terminals.len() {
+                if self.pane_receives_broadcast(i, active) {
+                    let bytes = key_to_bytes(key, self.terminals[i].app_cursor_keys());
                     if !bytes.is_empty() {
-                        t.write_input(&bytes);
+                        self.terminals[i].write_input(&bytes);
                     }
                 }
             }
@@ -884,8 +1002,15 @@ impl App {
     /// and re-pins the selection head to the new edge. Returns true when a
     /// scroll happened so the caller knows it owes a redraw.
     pub fn tick_terminal_autoscroll(&mut self) -> bool {
-        let Some(state) = self.terminal_select_autoscroll else {
-            return false;
+        let (state, forwarded) = match self.gesture {
+            Some(Gesture::TerminalForwarded {
+                fp,
+                autoscroll: Some(state),
+            }) => (state, Some(fp)),
+            Some(Gesture::TerminalSelect {
+                autoscroll: Some(state),
+            }) => (state, None),
+            _ => return false,
         };
         if state.last.elapsed() < std::time::Duration::from_millis(30) {
             return false;
@@ -898,13 +1023,12 @@ impl App {
         // the parked pointer sends nothing to re-arm, so cycling back to the
         // origin pane must resume the scroll on its own (and the untouched
         // `last` stamp makes that first tick fire at once).
-        if let Some(fp) = self.terminal_pointer_forwarded {
+        if let Some(fp) = forwarded {
             let Some(idx) = self.forwarded_pane_index(fp) else {
                 // The origin pane is gone (closed by its button while the
                 // pointer was parked): nothing can ever resume this, so
                 // drop the gesture rather than hold it to the release.
-                self.terminal_pointer_forwarded = None;
-                self.terminal_select_autoscroll = None;
+                self.gesture = None;
                 return false;
             };
             if idx != self.active_terminal {
@@ -912,30 +1036,29 @@ impl App {
             }
         }
         self.terminal_mut().autoscroll_select(state.dir, state.col);
-        self.terminal_select_autoscroll = Some(TerminalSelectAutoScroll {
+        let next = Some(TerminalSelectAutoScroll {
             last: std::time::Instant::now(),
             ..state
         });
+        match self.gesture.as_mut() {
+            Some(Gesture::TerminalForwarded { autoscroll, .. })
+            | Some(Gesture::TerminalSelect { autoscroll }) => *autoscroll = next,
+            _ => {}
+        }
         true
     }
 
     /// Cmd+Opt+Up / Cmd+Opt+Down in the terminal: scroll the previous / next
     /// OSC 133 prompt mark to the top of the pane.
     pub(super) fn terminal_prompt_jump(&mut self, forward: bool) {
-        let prompts = self.terminal().prompt_lines();
-        let top = self.terminal().viewport_top_line();
-        let Some(target) = crate::widgets::terminal::pick_prompt_jump(&prompts, top, forward)
-        else {
-            self.status = String::from(if prompts.is_empty() {
-                "No command marks yet (shell integration needs a zsh prompt)"
-            } else if forward {
-                "No next command"
-            } else {
-                "No previous command"
-            });
-            return;
+        use crate::widgets::terminal::PromptJump;
+        let message = match self.terminal_mut().jump_to_prompt(forward) {
+            PromptJump::Jumped => return,
+            PromptJump::NoMarks => "No command marks yet (shell integration needs a zsh prompt)",
+            PromptJump::NoneThatWay if forward => "No next command",
+            PromptJump::NoneThatWay => "No previous command",
         };
-        self.terminal_mut().scroll_line_to_top(target);
+        self.status = String::from(message);
     }
 
     /// The most recent finished command in the active pane, for the
@@ -1011,17 +1134,48 @@ impl App {
         let Some(t) = self.terminals.get(idx) else {
             return;
         };
-        let cmd = t.command_input_text(&d);
-        if cmd.is_empty() {
+        let cmd = sanitize_command_for_rerun(&t.command_input_text(&d));
+        if cmd.trim().is_empty() {
             self.status = String::from("No command text recorded at that prompt");
             return;
         }
-        self.terminals[idx].write_input(format!("{cmd}\r").as_bytes());
-        self.status = format!("Re-running: {cmd}");
+        let destructive = !d.authenticated || crate::markdown::looks_destructive(&cmd);
+        self.pending_rerun_command = Some(PendingRerunCommand {
+            pane_uid: t.uid(),
+            pane_name: t.label().to_string(),
+            cmd,
+            authenticated: d.authenticated,
+            destructive,
+        });
+    }
+
+    /// Execute the parked command re-run after the user confirmed it.
+    pub(super) fn confirm_pending_rerun_command(&mut self) {
+        let Some(pending) = self.pending_rerun_command.take() else {
+            return;
+        };
+        let Some(t) = self
+            .terminals
+            .iter_mut()
+            .find(|t| t.uid() == pending.pane_uid)
+        else {
+            self.status = String::from("Terminal pane is no longer open");
+            return;
+        };
+        t.write_input(format!("{}\r", pending.cmd).as_bytes());
+        let preview = sanitize_single_line_preview(&pending.cmd, 60);
+        self.status = format!("Re-running: {preview}");
+    }
+
+    /// Dismiss the command re-run confirm popup without writing to the PTY.
+    pub(super) fn cancel_pending_rerun_command(&mut self) {
+        self.pending_rerun_command = None;
+        self.status = String::from("Command not re-run");
     }
 
     /// The context menu a click on a command decoration dot opens: a header
-    /// with the outcome, then the VS Code decoration actions.
+    /// with the outcome and a sanitized preview of the recorded command, then
+    /// the VS Code decoration actions.
     pub(super) fn open_command_decoration_menu(
         &mut self,
         origin: (u16, u16),
@@ -1029,17 +1183,38 @@ impl App {
     ) {
         let idx = self.active_terminal;
         let code = d.exit.map_or_else(|| String::from("?"), |c| c.to_string());
-        let header = match d.duration {
+        let outcome = match d.duration {
             Some(dur) => format!(
                 "exit {code} in {}",
-                crate::widgets::terminal::human_duration(dur)
+                crate::command_history::human_duration(dur)
             ),
             None => format!("exit {code}"),
+        };
+        let cmd_preview = self
+            .terminals
+            .get(idx)
+            .map(|t| {
+                let masked =
+                    crate::triggers::mask_text(&t.command_input_text(&d), &self.triggers, false);
+                sanitize_single_line_preview(&masked, 40)
+            })
+            .unwrap_or_default();
+        let prefix = if d.authenticated {
+            ""
+        } else {
+            "unverified · "
+        };
+        let header = if cmd_preview.is_empty() {
+            format!("{prefix}{outcome}")
+        } else {
+            format!("{prefix}{outcome} · {cmd_preview}")
         };
         self.context_menu = Some(ContextMenu {
             crumb: None,
             scroll: Default::default(),
             submenu_scroll: Default::default(),
+            look: MenuLook::Panel,
+            keyed: true,
             origin,
             items: vec![
                 MenuEntry::header(header),
@@ -1101,6 +1276,12 @@ impl App {
         t.line_text_at(col, row).is_some_and(|(text, c)| {
             crate::port_detect::url_at(&text, c).is_some()
                 || crate::file_ref::file_ref_at(&text, c).is_some()
+                || crate::file_ref::bare_path_candidates_at(&text, c)
+                    .into_iter()
+                    .any(|cand| {
+                        self.resolve_pane_path(idx, &cand)
+                            .is_some_and(|p| p.is_file())
+                    })
         })
     }
 
@@ -1135,13 +1316,31 @@ impl App {
         let Some((text, c)) = self.terminal().line_text_at(col, row) else {
             return false;
         };
-        let Some(fr) = crate::file_ref::file_ref_at(&text, c) else {
-            return false;
-        };
-        let Some(abs) = self.resolve_pane_path(self.active_terminal, &fr.path) else {
-            return false;
-        };
-        self.open_resolved_file_ref(&abs, fr.line, fr.column, fr.end_line)
+        if let Some(node) = crate::file_ref::pytest_node_at(&text, c)
+            && let Some(abs) = self.resolve_pane_path(self.active_terminal, &node.path)
+            && abs.is_file()
+        {
+            let line = find_python_def_line(&abs, &node.classes, &node.test).unwrap_or(1);
+            if self.open_resolved_file_ref(&abs, line, None, None) {
+                return true;
+            }
+        }
+        if let Some(fr) = crate::file_ref::file_ref_at(&text, c)
+            && let Some(abs) = self.resolve_pane_path(self.active_terminal, &fr.path)
+            && self.open_resolved_file_ref(&abs, fr.line, fr.column, fr.end_line)
+        {
+            return true;
+        }
+        // Bare file path fallback (`git status`, `ls`, `find`, quoted paths):
+        // validate against the pane's cwd / workspace before opening (#991).
+        for cand in crate::file_ref::bare_path_candidates_at(&text, c) {
+            if let Some(abs) = self.resolve_pane_path(self.active_terminal, &cand)
+                && self.open_resolved_file_ref(&abs, 1, None, None)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// A path printed in pane `idx`, made absolute: `~` against $HOME, a
@@ -1163,11 +1362,20 @@ impl App {
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| self.workspace_root().to_path_buf());
         let joined = cwd.join(&path);
-        Some(if joined.is_file() {
-            joined
-        } else {
-            self.workspace_root().join(&path)
-        })
+        if joined.is_file() {
+            return Some(joined);
+        }
+        let primary = self.workspace_root().join(&path);
+        if primary.is_file() {
+            return Some(primary);
+        }
+        for root in self.roots.iter() {
+            let cand = root.join(&path);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        Some(primary)
     }
 
     /// Jump the editor to an absolute `path:line[:col]`, recording where the
@@ -1318,30 +1526,7 @@ impl App {
                 return;
             }
         }
-        let scheme_ok = {
-            let l = url.trim_start().to_ascii_lowercase();
-            l.starts_with("http://") || l.starts_with("https://")
-        };
-        if !scheme_ok {
-            self.status = format!("Refused to open non-web link: {url}");
-            return;
-        }
-        let loopback = crate::port_detect::loopback_url_port(url);
-        if self.drop_relay_active() {
-            if let Some(port) = loopback {
-                self.request_remote_forward(port, true);
-            } else if self.trust_local_browser {
-                self.request_remote_url_open(url.to_string());
-                self.status = format!("Opening {url} on your local Mac");
-            } else {
-                self.pending_local_open = Some(url.to_string());
-            }
-            return;
-        }
-        match open_url(url) {
-            Ok(()) => self.status = format!("Opened {url}"),
-            Err(e) => self.status = format!("Open link failed: {e}"),
-        }
+        self.open_web_url(url, WebOpenOpts::default());
     }
 
     pub(super) fn render_command_history_popup(&mut self, frame: &mut ratatui::Frame) {
@@ -1363,7 +1548,7 @@ impl App {
         if self.terminal_find.is_some() {
             return;
         }
-        let opts = self.search.opts;
+        let opts = self.terminal_find_opts;
         let sel = self.terminal().selection_text();
         let initial = if !sel.is_empty() && !sel.contains('\n') {
             sel
@@ -1372,10 +1557,8 @@ impl App {
         };
         let lines = find_texts(self.terminal().find_lines());
         let mut state = crate::widgets::editor_find::EditorFind::new(initial.clone(), opts);
-        state.set_match_count(
-            crate::widgets::editor_find::count_matches(&lines, &initial, opts),
-            false,
-        );
+        state.show_selection_chip = false;
+        state.set_match_count(crate::find::count_matches(&lines, &initial, opts), false);
         self.terminal_find = Some(state);
         self.terminal_find_pane = self.active_terminal;
         self.terminal_find_match = None;
@@ -1432,7 +1615,7 @@ impl App {
     pub(super) fn close_terminal_find(&mut self) {
         if self.terminal_find.take().is_some() {
             self.terminal_find_match = None;
-            let opts = self.search.opts;
+            let opts = self.terminal_find_opts;
             // Clear every pane, not just the active one: the close may be
             // the pane-binding invariant firing after `active_terminal`
             // already moved off the pane that owns the highlight.
@@ -1443,12 +1626,40 @@ impl App {
         }
     }
 
+    /// Flip one of the terminal find bar's mode toggles (`Aa`, `ab`, `.*`),
+    /// from a chip click or `Alt+C` / `Alt+W` / `Alt+R` (#947).
+    pub(super) fn toggle_terminal_find_opt(
+        &mut self,
+        toggle: crate::widgets::search::SearchToggle,
+    ) {
+        use crate::widgets::search::SearchToggle;
+        let Some(state) = self.terminal_find.as_mut() else {
+            return;
+        };
+        if toggle == SearchToggle::PreserveCase {
+            return;
+        }
+        let on = toggle.flip(&mut state.opts);
+        let name = toggle.name();
+        self.terminal_find_opts = state.opts;
+        let query = state.query.clone();
+        let caret = state.caret();
+        self.status = format!("Find in terminal: {name} {}", if on { "on" } else { "off" });
+        self.terminal_find_set_query(query);
+        if let Some(state) = self.terminal_find.as_mut() {
+            state.set_caret(caret);
+        }
+    }
+
     /// Re-run the terminal search after the query changed: recount,
     /// re-highlight every occurrence, and re-anchor on the most recent match.
     pub(super) fn terminal_find_set_query(&mut self, new_query: String) {
-        let opts = self.search.opts;
+        let opts = self
+            .terminal_find
+            .as_ref()
+            .map_or(self.terminal_find_opts, |s| s.opts);
         let lines = find_texts(self.terminal().find_lines());
-        let count = crate::widgets::editor_find::count_matches(&lines, &new_query, opts);
+        let count = crate::find::count_matches(&lines, &new_query, opts);
         if let Some(state) = self.terminal_find.as_mut() {
             state.query = new_query.clone();
             state.set_caret(new_query.chars().count());
@@ -1501,23 +1712,9 @@ impl App {
         };
         let skip_current = anchor.is_some();
         let m = if forward {
-            crate::widgets::editor_find::find_next_match(
-                &lines,
-                &needle,
-                opts,
-                from_row,
-                from_col,
-                skip_current,
-            )
+            crate::find::find_next_match(&lines, &needle, opts, from_row, from_col, skip_current)
         } else {
-            crate::widgets::editor_find::find_prev_match(
-                &lines,
-                &needle,
-                opts,
-                from_row,
-                from_col,
-                skip_current,
-            )
+            crate::find::find_prev_match(&lines, &needle, opts, from_row, from_col, skip_current)
         };
         let Some(m) = m else {
             return;
@@ -1528,8 +1725,7 @@ impl App {
             .set_current_match(Some((abs_line, m.col_chars, m.len_chars)), now);
         self.terminal_mut()
             .scroll_to_line(find_lines[m.row].line_of(m.col_chars));
-        let idx =
-            crate::widgets::editor_find::match_index_at(&lines, &needle, opts, m.row, m.col_chars);
+        let idx = crate::find::match_index_at(&lines, &needle, opts, m.row, m.col_chars);
         if let Some(state) = self.terminal_find.as_mut() {
             state.match_index = idx;
         }
@@ -1561,6 +1757,10 @@ impl App {
     }
 
     pub(super) fn handle_terminal_find_key(&mut self, key: KeyEvent) {
+        if let Some(toggle) = search_toggle_for_key(key) {
+            self.toggle_terminal_find_opt(toggle);
+            return;
+        }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let by_word = key
             .modifiers
@@ -1788,15 +1988,33 @@ impl App {
     }
 
     /// The char index in `text` whose grid column covers `col` (the last
-    /// char whose start column is <= col), for word motions over the
-    /// spacer-skipped row text.
+    /// cell whose start column is <= col), for word motions over the
+    /// spacer-skipped row text. A cell's combining marks share its column
+    /// (#1046), so this is the cell's base char, never one of its marks.
     pub(super) fn char_idx_at_col(colmap: &[usize], col: u16) -> usize {
         let col = col as usize;
-        match colmap.binary_search(&col) {
-            Ok(i) => i,
-            Err(0) => 0,
-            Err(i) => i - 1,
+        let covering = colmap.partition_point(|&c| c <= col);
+        let Some(&cell) = colmap[..covering].last().or(colmap.first()) else {
+            return 0;
+        };
+        colmap.partition_point(|&c| c < cell)
+    }
+
+    /// Whether each char of a row's text is part of a word for the
+    /// copy-mode motions. A combining mark shares its base char's cell
+    /// (#1046) and takes its base's class, so a decomposed accent inside
+    /// a word (`a\u{301}bc`) does not split it.
+    fn copy_mode_word_chars(text: &str, colmap: &[usize]) -> Vec<bool> {
+        let mut words: Vec<bool> = Vec::with_capacity(colmap.len());
+        for (i, ch) in text.chars().enumerate() {
+            let is_mark = i > 0 && colmap.get(i) == colmap.get(i - 1);
+            let word = match words.last() {
+                Some(&base) if is_mark => base,
+                _ => crate::widgets::terminal::is_terminal_word_char(ch),
+            };
+            words.push(word);
         }
+        words
     }
 
     pub(super) fn handle_terminal_copy_mode_key(&mut self, key: KeyEvent) {
@@ -1835,7 +2053,6 @@ impl App {
         let half = (rows as i32 / 2).max(1);
         let page = (rows as i32 - 1).max(1);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let word = crate::widgets::terminal::is_terminal_word_char;
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.terminal_copy_mode = Some(st);
@@ -1904,12 +2121,12 @@ impl App {
             KeyCode::PageDown => st.line = (st.line + page).min(bottom),
             KeyCode::Char('w') => {
                 let (text, colmap) = self.terminal().row_text(st.line);
-                let chars: Vec<char> = text.chars().collect();
+                let word = Self::copy_mode_word_chars(&text, &colmap);
                 let mut i = Self::char_idx_at_col(&colmap, st.col);
-                while i < chars.len() && word(chars[i]) {
+                while i < word.len() && word[i] {
                     i += 1;
                 }
-                while i < chars.len() && !word(chars[i]) {
+                while i < word.len() && !word[i] {
                     i += 1;
                 }
                 // Trailing blanks reach the row's end: wrap to the next row
@@ -1923,7 +2140,7 @@ impl App {
             }
             KeyCode::Char('b') => {
                 let (text, colmap) = self.terminal().row_text(st.line);
-                let chars: Vec<char> = text.chars().collect();
+                let word = Self::copy_mode_word_chars(&text, &colmap);
                 let mut i = Self::char_idx_at_col(&colmap, st.col);
                 if i == 0 {
                     if st.line > top {
@@ -1938,10 +2155,10 @@ impl App {
                     }
                 } else {
                     i -= 1;
-                    while i > 0 && !word(chars[i]) {
+                    while i > 0 && !word[i] {
                         i -= 1;
                     }
-                    while i > 0 && word(chars[i - 1]) {
+                    while i > 0 && word[i - 1] {
                         i -= 1;
                     }
                     st.col = colmap.get(i).map_or(0, |&c| c as u16);
@@ -1949,11 +2166,11 @@ impl App {
             }
             KeyCode::Char('e') => {
                 let (text, colmap) = self.terminal().row_text(st.line);
-                let chars: Vec<char> = text.chars().collect();
+                let word = Self::copy_mode_word_chars(&text, &colmap);
                 let content = text.trim_end().chars().count();
                 let mut i = Self::char_idx_at_col(&colmap, st.col);
                 i += 1;
-                while i < chars.len() && !word(chars[i]) {
+                while i < word.len() && !word[i] {
                     i += 1;
                 }
                 // Past the last word on this row (the scan ran into the
@@ -1969,13 +2186,13 @@ impl App {
                     let mut line = st.line + 1;
                     while line <= bottom {
                         let (ntext, ncolmap) = self.terminal().row_text(line);
-                        let nchars: Vec<char> = ntext.chars().collect();
+                        let nword = Self::copy_mode_word_chars(&ntext, &ncolmap);
                         let mut j = 0;
-                        while j < nchars.len() && !word(nchars[j]) {
+                        while j < nword.len() && !nword[j] {
                             j += 1;
                         }
-                        if j < nchars.len() && word(nchars[j]) {
-                            while j + 1 < nchars.len() && word(nchars[j + 1]) {
+                        if j < nword.len() && nword[j] {
+                            while j + 1 < nword.len() && nword[j + 1] {
                                 j += 1;
                             }
                             landed = Some((line, ncolmap.get(j).map_or(0, |&c| c as u16)));
@@ -1985,10 +2202,10 @@ impl App {
                     }
                     (st.line, st.col) = landed.unwrap_or((st.line + 1, 0));
                 } else {
-                    while i + 1 < chars.len() && word(chars[i + 1]) {
+                    while i + 1 < word.len() && word[i + 1] {
                         i += 1;
                     }
-                    if i < chars.len() {
+                    if i < word.len() {
                         st.col = colmap.get(i).map_or(last_col, |&c| c as u16);
                     }
                 }
@@ -2115,10 +2332,10 @@ impl App {
         if x >= right {
             return;
         }
-        let shown: String = rest.chars().take((right - x) as usize).collect();
+        let style = Style::default().fg(self.theme.ignored_fg());
         frame
             .buffer_mut()
-            .set_string(x, y, &shown, Style::default().fg(self.theme.ignored_fg()));
+            .set_stringn(x, y, &rest, usize::from(right - x), style);
         self.term_suggestion = Some((idx, typed, rest));
     }
 
@@ -2250,4 +2467,21 @@ pub(super) fn key_to_bytes(key: KeyEvent, app_cursor: bool) -> Vec<u8> {
         }
         _ => Vec::new(),
     }
+}
+
+/// The 1-based line of the test a pytest node names in a Python file
+/// (bounded to 1 MiB): `def <fn_name>(` or `async def <fn_name>(` inside
+/// its `classes` ([`crate::file_ref::python_def_line`]), so Ctrl+click on a
+/// pytest node ID lands straight on the test function (#991).
+fn find_python_def_line(path: &std::path::Path, classes: &[String], fn_name: &str) -> Option<u32> {
+    if fn_name.is_empty() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let line = crate::file_ref::python_def_line(&text, classes, fn_name)?;
+    u32::try_from(line + 1).ok()
 }

@@ -22,7 +22,7 @@ impl App {
             return;
         };
         if !run.progress.as_ref().is_some_and(|p| p.is_done()) {
-            self.codeql_variant_polled = None;
+            self.codeql_jobs.variant_polled = None;
         }
         let path = croft_cache_dir()
             .join("codeql")
@@ -60,13 +60,13 @@ impl App {
     /// CodeQL never calls GitHub for it. Returns true when progress landed.
     pub fn poll_codeql_variant_runs(&mut self) -> bool {
         use crate::codeql_submit as cs;
-        if let Some(rx) = self.codeql_variant_poll.as_ref() {
+        if let Some(rx) = self.codeql_jobs.variant_poll.as_ref() {
             let polled = match rx.try_recv() {
                 Ok(p) => p,
                 Err(std::sync::mpsc::TryRecvError::Empty) => return false,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => Vec::new(),
             };
-            self.codeql_variant_poll = None;
+            self.codeql_jobs.variant_poll = None;
             let path = Self::codeql_variant_runs_path();
             for (mut run, outcome) in polled {
                 let Ok(progress) = outcome else { continue };
@@ -76,7 +76,7 @@ impl App {
                     self.status = format!(
                         "Variant analysis {} of {} {}: {done}/{total} repositories, {} results",
                         run.id,
-                        run.query.file_name().unwrap_or_default().to_string_lossy(),
+                        run.name(),
                         progress.status,
                         progress.results()
                     );
@@ -90,7 +90,8 @@ impl App {
         if self.codeql.variant_runs.is_empty()
             || !self.is_extension_enabled("codeql")
             || self
-                .codeql_variant_polled
+                .codeql_jobs
+                .variant_polled
                 .is_some_and(|t| t.elapsed() < CODEQL_VARIANT_POLL)
         {
             return false;
@@ -104,7 +105,7 @@ impl App {
             .filter(|r| !r.progress.as_ref().is_some_and(|p| p.is_done()))
             .filter(|r| now.saturating_sub(r.submitted_at) < CODEQL_VARIANT_FOLLOW.as_secs())
             .collect();
-        self.codeql_variant_polled = Some(std::time::Instant::now());
+        self.codeql_jobs.variant_polled = Some(std::time::Instant::now());
         if unfinished.is_empty() {
             return false;
         }
@@ -127,7 +128,7 @@ impl App {
                 .collect();
             let _ = tx.send(polled);
         });
-        self.codeql_variant_poll = Some(rx);
+        self.codeql_jobs.variant_poll = Some(rx);
         false
     }
 
@@ -194,7 +195,7 @@ impl App {
     /// [`Self::drain_codeql_variant_results`] opens what it made.
     pub(in crate::app) fn open_codeql_variant_results(&mut self, index: Option<usize>) {
         use crate::codeql_submit as cs;
-        if self.codeql_variant_results.is_some() {
+        if self.codeql_jobs.variant_results.is_some() {
             self.status = String::from("Variant analysis results are already being fetched");
             return;
         }
@@ -219,7 +220,7 @@ impl App {
             .join("variant-results")
             .join(format!("{}-{}", run.controller.replace('/', "-"), run.id));
         let gh = self.gh_program.to_string_lossy().into_owned();
-        let program = self.codeql_program.clone();
+        let program = self.codeql_jobs.program.clone();
         let root = self.active_workspace_root().to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
         let count = repos.len();
@@ -228,7 +229,7 @@ impl App {
                 &gh, &program, &root, &run, &repos, &dir,
             ));
         });
-        self.codeql_variant_results = Some(rx);
+        self.codeql_jobs.variant_results = Some(rx);
         self.status = format!(
             "Fetching the results of {count} repositor{}\u{2026}",
             if count == 1 { "y" } else { "ies" }
@@ -276,7 +277,7 @@ impl App {
                         .map_err(|e| format!("download failed: {e}"))?;
                     let zip = repo_dir.join("results.zip");
                     let mut f = std::fs::File::create(&zip).map_err(|e| e.to_string())?;
-                    std::io::copy(&mut resp.into_reader(), &mut f)
+                    std::io::copy(&mut resp.into_body().into_reader(), &mut f)
                         .map_err(|e| format!("download failed: {e}"))?;
                     crate::codeql_db::extract_zip(&zip, &repo_dir, Some(cs::ARTIFACT_LIMIT))?;
                     let _ = std::fs::remove_file(&zip);
@@ -334,7 +335,7 @@ impl App {
     /// Open the results a finished fetch made: the SARIF log in the viewer
     /// (else the CSV), saying what else there is and what failed.
     pub fn drain_codeql_variant_results(&mut self) -> bool {
-        let Some(rx) = self.codeql_variant_results.as_ref() else {
+        let Some(rx) = self.codeql_jobs.variant_results.as_ref() else {
             return false;
         };
         let outcome = match rx.try_recv() {
@@ -344,7 +345,7 @@ impl App {
                 Err(String::from("the fetch stopped without answering"))
             }
         };
-        self.codeql_variant_results = None;
+        self.codeql_jobs.variant_results = None;
         let files = match outcome {
             Ok(files) => files,
             Err(why) => {
@@ -421,7 +422,7 @@ impl App {
         value: &str,
     ) {
         use crate::codeql_submit as cs;
-        if self.codeql_variant_export.is_some() {
+        if self.codeql_jobs.variant_export.is_some() {
             self.status = String::from("Variant analysis results are already being exported");
             return;
         }
@@ -447,7 +448,7 @@ impl App {
         };
         let repos = cs::repos_with_results(&run);
         let gh = self.gh_program.to_string_lossy().into_owned();
-        let program = self.codeql_program.clone();
+        let program = self.codeql_jobs.program.clone();
         let root = self.active_workspace_root().to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -484,12 +485,7 @@ impl App {
                 let url = match gist {
                     false => None,
                     true => {
-                        let name = run
-                            .query
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
+                        let name = run.name();
                         let desc = format!(
                             "{name} (variant analysis {} of {} repositories)",
                             run.id, files.repos
@@ -519,14 +515,14 @@ impl App {
             })();
             let _ = tx.send(outcome);
         });
-        self.codeql_variant_export = Some(rx);
+        self.codeql_jobs.variant_export = Some(rx);
         self.status = String::from("Exporting the variant analysis results\u{2026}");
     }
 
     /// Report a finished export: open a folder export's summary, or name
     /// the gist.
     pub fn drain_codeql_variant_export(&mut self) -> bool {
-        let Some(rx) = self.codeql_variant_export.as_ref() else {
+        let Some(rx) = self.codeql_jobs.variant_export.as_ref() else {
             return false;
         };
         let outcome = match rx.try_recv() {
@@ -536,7 +532,7 @@ impl App {
                 Err(String::from("the export stopped without answering"))
             }
         };
-        self.codeql_variant_export = None;
+        self.codeql_jobs.variant_export = None;
         let done = match outcome {
             Ok(done) => done,
             Err(why) => {
@@ -578,7 +574,7 @@ impl App {
     /// reports the run.
     pub(in crate::app) fn run_codeql_variant_analysis(&mut self) {
         use crate::codeql_submit as cs;
-        if self.codeql_variant_submit.is_some() {
+        if self.codeql_jobs.variant_submit.is_some() {
             self.status = String::from("A variant analysis is already being submitted");
             return;
         }
@@ -594,26 +590,8 @@ impl App {
             self.status = String::from("Save the query before running a variant analysis");
             return;
         }
-        let config = match crate::codeql_variant::VariantConfig::load(&Self::codeql_variant_path())
-        {
-            Ok(c) => c,
-            Err(why) => {
-                self.status = format!("Could not read the variant analysis config: {why}");
-                return;
-            }
-        };
-        let Some(controller) = config.controller_repo.clone() else {
-            self.status = String::from(
-                "Set up a controller repository under Variant Analysis Repositories first",
-            );
+        let Some((controller, targets)) = self.codeql_variant_target() else {
             return;
-        };
-        let targets = match cs::targets(&config) {
-            Ok(t) => t,
-            Err(why) => {
-                self.status = why;
-                return;
-            }
         };
         let pack_language = cs::enclosing_pack(&query)
             .and_then(|(_, file)| std::fs::read_to_string(file).ok())
@@ -626,6 +604,106 @@ impl App {
             );
             return;
         };
+        self.submit_codeql_variant(query.clone(), controller, targets, move |_, work| {
+            Ok((
+                cs::prepare_pack(&query, &language, work)?,
+                language,
+                Vec::new(),
+            ))
+        });
+    }
+
+    /// CodeQL: Run Variant Analysis with Published Pack (#578): ask which
+    /// pack, offering GitHub's own for the side bar's language.
+    pub(in crate::app) fn prompt_run_codeql_variant_pack(&mut self) {
+        use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
+        let pack = self
+            .codeql_search_language()
+            .map(|language| format!("codeql/{language}-queries"))
+            .unwrap_or_default();
+        self.open_input_prompt(
+            InputPrompt::new(
+                InputPurpose::CodeqlRunVariantPack,
+                String::from("Run Variant Analysis with Published Pack"),
+                "e.g. codeql/python-queries, scope/name@1.0.0, scope/name:path/in/pack",
+            )
+            .with_value(pack),
+        );
+    }
+
+    /// Download the pack `reference` names and run its alert queries, or
+    /// those in the part of it after `:`, as a variant analysis (#578).
+    pub(in crate::app) fn run_codeql_variant_pack(&mut self, reference: &str) {
+        use crate::codeql_query as cq;
+        if self.codeql_jobs.variant_submit.is_some() {
+            self.status = String::from("A variant analysis is already being submitted");
+            return;
+        }
+        let reference = reference.trim().to_string();
+        let Some(pack) = cq::published_pack(&reference).map(str::to_string) else {
+            self.status = format!("{reference:?} is not a pack: write scope/name");
+            return;
+        };
+        let Some((controller, targets)) = self.codeql_variant_target() else {
+            return;
+        };
+        let picked = self.codeql_search_language();
+        let query = PathBuf::from(&reference);
+        self.submit_codeql_variant(query.clone(), controller, targets, move |program, work| {
+            Self::codeql_command(program, &cq::pack_download_args(&[pack]))
+                .map_err(|e| format!("downloading the pack failed: {e}"))?;
+            let resolved = Self::codeql_output(program, &cq::resolve_suite_args(&query))
+                .map_err(|e| format!("finding the pack's queries failed: {e}"))?;
+            let (pack, language, libraries) =
+                crate::codeql_submit::prepare_published_pack(&resolved, work)?;
+            let language = language
+                .or_else(|| picked.map(str::to_string))
+                .ok_or("the pack names no language: pick one in the CodeQL side bar")?;
+            Ok((pack, language, libraries))
+        });
+    }
+
+    /// The controller repository and what the side bar selects to run on, or
+    /// `None` with the status line saying what is missing.
+    fn codeql_variant_target(&mut self) -> Option<(String, crate::codeql_submit::Targets)> {
+        let config = match crate::codeql_variant::VariantConfig::load(&Self::codeql_variant_path())
+        {
+            Ok(config) => config,
+            Err(why) => {
+                self.status = format!("Could not read the variant analysis config: {why}");
+                return None;
+            }
+        };
+        let Some(controller) = config.controller_repo.clone() else {
+            self.status = String::from(
+                "Set up a controller repository under Variant Analysis Repositories first",
+            );
+            return None;
+        };
+        match crate::codeql_submit::targets(&config) {
+            Ok(targets) => Some((controller, targets)),
+            Err(why) => {
+                self.status = why;
+                None
+            }
+        }
+    }
+
+    /// Bundle and post a variant analysis on a worker thread. `prepare` lays
+    /// out the pack to send in the folder it is given, with the `codeql` it is
+    /// given, and returns the pack's folder, its language, and the folders of
+    /// libraries to take before the registry's. `query` is what the run is
+    /// remembered by.
+    fn submit_codeql_variant(
+        &mut self,
+        query: PathBuf,
+        controller: String,
+        targets: crate::codeql_submit::Targets,
+        prepare: impl FnOnce(&Path, &Path) -> Result<(PathBuf, String, Vec<PathBuf>), String>
+        + Send
+        + 'static,
+    ) {
+        use crate::codeql_submit as cs;
         let submitted_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -638,18 +716,29 @@ impl App {
             .join("codeql")
             .join("variant")
             .join(format!("{submitted_at}-{stem}"));
-        let program = self.codeql_program.clone();
+        let program = self.codeql_jobs.program.clone();
         let gh = self.gh_program.to_string_lossy().into_owned();
         let root = self.active_workspace_root().to_path_buf();
         let describe = targets.describe();
         let (tx, rx) = std::sync::mpsc::channel();
-        let query_for_run = query.clone();
+        let name = match query.is_absolute() {
+            true => query
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            false => query.to_string_lossy().into_owned(),
+        };
         std::thread::spawn(move || {
-            let query = query_for_run;
             let outcome = (|| {
                 let _ = std::fs::remove_dir_all(&work);
-                let pack = cs::prepare_pack(&query, &language, &work)?;
-                let run = |args: Vec<String>| Self::codeql_command(&program, &args);
+                let (pack, language, libraries) = prepare(&program, &work)?;
+                let libraries = cs::library_args(&libraries)?;
+                let run = |mut args: Vec<String>| {
+                    // After `pack install` or `pack bundle`.
+                    args.splice(2..2, libraries.iter().cloned());
+                    Self::codeql_command(&program, &args)
+                };
                 run(crate::codeql_query::pack_install_args(&pack))
                     .map_err(|e| format!("installing the pack's dependencies failed: {e}"))?;
                 let bundle = work.join("pack.tgz");
@@ -674,17 +763,14 @@ impl App {
             let _ = std::fs::remove_dir_all(&work);
             let _ = tx.send(outcome);
         });
-        self.codeql_variant_submit = Some(rx);
-        self.status = format!(
-            "Submitting {} as a variant analysis against {describe}\u{2026}",
-            query.file_name().unwrap_or_default().to_string_lossy()
-        );
+        self.codeql_jobs.variant_submit = Some(rx);
+        self.status = format!("Submitting {name} as a variant analysis against {describe}\u{2026}");
     }
 
     /// Report a finished variant analysis submission, and remember the run.
     /// Returns true when one finished.
     pub fn drain_codeql_variant_submit(&mut self) -> bool {
-        let Some(rx) = self.codeql_variant_submit.as_ref() else {
+        let Some(rx) = self.codeql_jobs.variant_submit.as_ref() else {
             return false;
         };
         let outcome = match rx.try_recv() {
@@ -694,15 +780,10 @@ impl App {
                 Err(String::from("the submission stopped without answering"))
             }
         };
-        self.codeql_variant_submit = None;
+        self.codeql_jobs.variant_submit = None;
         self.status = match outcome {
             Ok(run) => {
-                let name = run
-                    .query
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
+                let name = run.name();
                 let skipped = match run.skipped {
                     0 => String::new(),
                     n => format!(
@@ -716,7 +797,7 @@ impl App {
                 {
                     Ok(()) => {
                         // Follow it from now on, starting with the next tick.
-                        self.codeql_variant_polled = None;
+                        self.codeql_jobs.variant_polled = None;
                         self.refresh_codeql_variant_runs();
                         format!("Variant analysis {id} of {name} submitted{skipped}: {url}")
                     }

@@ -81,12 +81,12 @@ pub(super) fn source_sync_tar_members(source: &Path) -> Vec<&'static str> {
 }
 
 pub(super) fn source_sync_rsync_command(
-    lane: &crate::remote_bulk::BulkLane,
+    lane: &crate::remote::bulk::BulkLane,
     interactive_socket: &Path,
     source_arg: &std::ffi::OsStr,
     dest: &str,
 ) -> Command {
-    let mut rsync = Command::new("rsync");
+    let mut rsync = crate::proc::command("rsync");
     rsync.args(["-a", "-z", "--delete"]);
     rsync.args(source_sync_filter_args());
     rsync.args(lane.rsync_throttle_args());
@@ -125,14 +125,11 @@ pub(super) fn sync_via_rsync(ssh: &SshControl) -> Result<()> {
     if !mkdir_status.success() {
         anyhow::bail!("remote mkdir exited with {mkdir_status}");
     }
-    let ssh_e = format!(
-        "ssh -S {} -o ControlMaster=no",
-        shell_quote_for_e_arg(&ssh.socket_path),
-    );
+    let ssh_e = rsync_transport(&ssh.socket_path);
     let mut source_arg: std::ffi::OsString = source.clone().into_os_string();
     source_arg.push("/");
     let dest = format!("{}:.cache/croft/source/", ssh.host);
-    let status = Command::new("rsync")
+    let status = crate::proc::command("rsync")
         .args(["-a", "-z", "--delete"])
         .args(source_sync_filter_args())
         .arg("-e")
@@ -273,7 +270,7 @@ pub(super) const SOURCE_STAMP_INPUTS: &[&str] = &[
     "build.rs",
     "rust-toolchain.toml",
     "src",
-    "assets",
+    "crates",
     // Dependencies croft builds from its own tree (`[patch.crates-io]` in
     // Cargo.toml): without them a remote `cargo install --locked` fails.
     "vendor",

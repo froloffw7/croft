@@ -181,7 +181,7 @@ impl App {
             .clone()
             .filter(|p| self.editor.sheet.is_some() && cq::locations_path(p).is_file());
         let on_table = active.is_some();
-        let Some(table) = active.or_else(|| self.codeql_results_walk.clone()) else {
+        let Some(table) = active.or_else(|| self.codeql_jobs.results_walk.clone()) else {
             self.status = String::from("Open a CodeQL results table first");
             return;
         };
@@ -195,7 +195,7 @@ impl App {
                 .find(|t| t.path.as_deref() == Some(table.as_path()) && t.sheet.is_some())
         };
         let Some(sheet) = tab.and_then(|t| t.sheet.as_mut()) else {
-            self.codeql_results_walk = None;
+            self.codeql_jobs.results_walk = None;
             self.status = String::from("Open a CodeQL results table first");
             return;
         };
@@ -214,7 +214,7 @@ impl App {
         data.cur_col = step(data.cur_col, cols, data.col_widths.len().max(1));
         let (cells, col) = (data.rows[data.cur_row].clone(), data.cur_col);
         let row = data.cur_row + 1;
-        self.codeql_results_walk = Some(table.clone());
+        self.codeql_jobs.results_walk = Some(table.clone());
         let saved: Vec<cq::RowLocs> = std::fs::read_to_string(cq::locations_path(&table))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
@@ -232,7 +232,8 @@ impl App {
             self.status = format!("Result {row} has no location");
             return;
         };
-        let Some(path) = self.codeql_source_file(&loc.path) else {
+        let db = Self::codeql_table_database(&table);
+        let Some(path) = self.codeql_source_file(&loc.path, db.as_deref()) else {
             self.status = format!("{} is not on this machine", loc.path.display());
             return;
         };
@@ -246,25 +247,44 @@ impl App {
         };
     }
 
+    /// The database the results `table` is of ran on: a run's tables are
+    /// together in its folder.
+    fn codeql_table_database(table: &Path) -> Option<PathBuf> {
+        crate::codeql_query::History::load(&Self::codeql_history_path())
+            .entries
+            .iter()
+            .find(|e| e.output == table || e.output.parent() == table.parent())
+            .and_then(Self::codeql_run_database)
+    }
+
     /// A source file a CodeQL result names, on this machine: the path
-    /// itself, else its copy in an extracted source archive or in a
-    /// database's `src` folder, which both mirror the original paths.
-    pub(in crate::app) fn codeql_source_file(&self, path: &Path) -> Option<PathBuf> {
+    /// itself, else its copy in the source of `db`, the database it is from,
+    /// either the archive's extraction or the `src` folder. Both mirror the
+    /// original paths. Without `db`, the current database goes first and then
+    /// the others.
+    pub(in crate::app) fn codeql_source_file(
+        &self,
+        path: &Path,
+        db: Option<&Path>,
+    ) -> Option<PathBuf> {
         if path.is_file() {
             return Some(path.to_path_buf());
         }
         let rel = path.strip_prefix("/").unwrap_or(path);
-        let extracted = std::fs::read_dir(Self::codeql_source_cache_dir())
-            .into_iter()
+        let dbs: Vec<PathBuf> = match db {
+            Some(db) => vec![db.to_path_buf()],
+            None => {
+                let store = crate::codeql_db::DatabaseStore::load(&Self::codeql_db_store_path());
+                let mut dbs: Vec<_> = store.databases.into_iter().map(|d| d.path).collect();
+                if let Some(current) = store.current.filter(|&i| i < dbs.len()) {
+                    dbs[..=current].rotate_right(1);
+                }
+                dbs
+            }
+        };
+        dbs.iter()
+            .flat_map(|db| [self.codeql_extracted_source(db), Some(db.join("src"))])
             .flatten()
-            .flatten()
-            .map(|e| e.path());
-        let src = crate::codeql_db::DatabaseStore::load(&Self::codeql_db_store_path())
-            .databases
-            .into_iter()
-            .map(|d| d.path.join("src"));
-        extracted
-            .chain(src)
             .map(|root| root.join(rel))
             .find(|p| p.is_file())
     }
@@ -410,12 +430,12 @@ impl App {
             self.status = format!("The database {name} ran on is gone", name = entry.database);
             return;
         };
-        if self.codeql_doc_job.is_some() {
+        if self.codeql_jobs.doc_job.is_some() {
             self.status = String::from("A CodeQL view is already being made");
             return;
         }
         let out = entry.output.with_file_name("alerts.csv");
-        let program = self.codeql_program.clone();
+        let program = self.codeql_jobs.program.clone();
         let query = entry.query.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -427,7 +447,7 @@ impl App {
             let _ = tx.send(made);
         });
         self.status = format!("Writing the alerts of {name} as CSV\u{2026}");
-        self.codeql_doc_job = Some((
+        self.codeql_jobs.doc_job = Some((
             rx,
             format!("Alerts of {name} (CSV)"),
             format!("Could not write the alerts of {name} as CSV"),
@@ -461,12 +481,12 @@ impl App {
             self.status = format!("The database no longer keeps the results of {name}");
             return;
         };
-        if self.codeql_doc_job.is_some() {
+        if self.codeql_jobs.doc_job.is_some() {
             self.status = String::from("A CodeQL view is already being made");
             return;
         }
         let out = entry.output.with_file_name("raw-results.csv");
-        let program = self.codeql_program.clone();
+        let program = self.codeql_jobs.program.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let made = Self::codeql_decode_sets(&program, &bqrs, &out, &|args| {
@@ -476,7 +496,7 @@ impl App {
             let _ = tx.send(made);
         });
         self.status = format!("Decoding the results of {name}\u{2026}");
-        self.codeql_doc_job = Some((
+        self.codeql_jobs.doc_job = Some((
             rx,
             format!("Results of {name} (CSV)"),
             format!("Could not decode the results of {name}"),

@@ -3,6 +3,7 @@
 //! rebase-todo editing, self-update and relaunch, and the update card.
 
 use super::*;
+use crate::widgets::confirm_frame::{ConfirmFrame, Inset, draw_confirm};
 
 /// Why Help: Update croft must not check for a release itself (#1844),
 /// for the same reasons the startup check stays off: a remote-launched
@@ -106,12 +107,19 @@ impl App {
         // buffer is far larger than any legal reply, which is why it is set
         // rather than tested.
         let reply = match crate::view_ipc::read_request(&stream, deadline) {
-            Ok(req) if req.probe => self.probe_view_path(&req.to_path()),
+            Ok(req) if req.plot => self.open_plot_stream(&stream),
+            Ok(req) if req.probe => self.handle_probe_view_request(&req.to_path(), req.pane_uid),
             Ok(req) => {
-                let reply = self.apply_view_request(&req.to_path());
-                // `croft edit file:line[:col]` (#1606).
-                if let (crate::view_ipc::ViewReply::Ok, Some((row, col))) = (&reply, req.at) {
-                    self.place_caret_at(row, col);
+                let path = req.to_path();
+                let reply = self.apply_view_request(&path);
+                if matches!(reply, crate::view_ipc::ViewReply::Ok) {
+                    // `croft edit file:line[:col]` (#1606).
+                    if let Some((row, col)) = req.at {
+                        self.place_caret_at(row, col);
+                    }
+                    if req.wait {
+                        self.record_edit_wait_return_pane(&path, req.pane_uid);
+                    }
                 }
                 reply
             }
@@ -144,105 +152,56 @@ impl App {
         if !self.pending_terminal_warning {
             return;
         }
-        let area = frame.area();
-        // The lower clamp bound must never beat the frame itself: on a
-        // terminal narrower than 50 columns the modal used to come out
-        // WIDER than the buffer and the paint panicked at launch (#192).
-        let width = area.width.saturating_sub(8).clamp(50, 96).min(area.width);
-        let height: u16 = 11u16.min(area.height);
-        let x = (area.width.saturating_sub(width)) / 2 + area.x;
-        let y = (area.height.saturating_sub(height)) / 2 + area.y;
-        let rect = Rect {
-            x,
-            y,
-            width,
-            height,
+        let frame_spec = ConfirmFrame {
+            title: " UNSUPPORTED TERMINAL ",
+            accent: self.theme.ui(Color::Rgb(0xff, 0xa5, 0x00)),
+            title_fg: Color::Black,
+            height: 11,
+            inset: Inset::Wide,
         };
-        let rect = rect.intersection(area);
-        let warn = self.theme.ui(Color::Rgb(0xff, 0xa5, 0x00));
-        let accent = self.theme.ui(Color::Rgb(0x4e, 0x9a, 0xff));
-        let block = ratatui::widgets::Block::default()
-            .borders(ratatui::widgets::Borders::ALL)
-            .border_style(Style::default().fg(warn))
-            .style(Style::default().bg(self.theme.ui(Color::Rgb(0x1e, 0x1e, 0x1e))))
-            .title(ratatui::text::Span::styled(
-                " UNSUPPORTED TERMINAL ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(warn)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        frame.render_widget(ratatui::widgets::Clear, rect);
-        frame.render_widget(block, rect);
-        let inner = Rect {
-            x: rect.x + 2,
-            y: rect.y + 1,
-            width: rect.width.saturating_sub(4),
-            height: rect.height.saturating_sub(2),
-        };
-        let current = std::env::var("TERM_PROGRAM")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| std::env::var("TERM").ok().filter(|s| !s.is_empty()))
-            .unwrap_or_else(|| String::from("this terminal"));
-        let body = ratatui::text::Text::from(vec![
-            Line::from(Span::styled(
-                "Croft draws its icons and images with inline-image protocols",
-                Style::default().fg(self.theme.ui(Color::White)),
-            )),
-            Line::from(Span::styled(
-                format!("that {current} does not support, so the activity bar and"),
-                Style::default().fg(self.theme.ui(Color::White)),
-            )),
-            Line::from(Span::styled(
-                "file icons stay blank. Croft still runs; for the full UI use:",
-                Style::default().fg(self.theme.ui(Color::White)),
-            )),
-            Line::from(""),
-            Line::from(vec![
-                Span::raw("  macOS:  "),
-                Span::styled(
-                    "iTerm2",
-                    Style::default().fg(accent).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("  or  "),
-                Span::styled(
-                    "Ghostty",
-                    Style::default().fg(accent).add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Line::from(vec![
-                Span::raw("  Linux:  "),
-                Span::styled(
-                    "Ghostty",
-                    Style::default().fg(accent).add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Line::from(""),
-            Line::from(vec![
-                Span::styled(
-                    "[any key]",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" dismiss    "),
-                Span::styled(
-                    "[D]",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("on't show again"),
-            ]),
-        ]);
-        frame.render_widget(ratatui::widgets::Paragraph::new(body), inner);
-        crate::widgets::approval_popup::paint_warning_card(
-            frame.buffer_mut(),
-            rect,
-            self.theme,
-            warn,
-        );
+        draw_confirm(frame, self.theme, frame_spec, |frame, inner| {
+            let accent = self.theme.ui(Color::Rgb(0x4e, 0x9a, 0xff));
+            let current = std::env::var("TERM_PROGRAM")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| std::env::var("TERM").ok().filter(|s| !s.is_empty()))
+                .unwrap_or_else(|| String::from("this terminal"));
+            let text = Style::default().fg(self.theme.ui(Color::White));
+            let name = Style::default().fg(accent).add_modifier(Modifier::BOLD);
+            let key = Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD);
+            let body = ratatui::text::Text::from(vec![
+                Line::from(Span::styled(
+                    "Croft draws its icons and images with inline-image protocols",
+                    text,
+                )),
+                Line::from(Span::styled(
+                    format!("that {current} does not support, so the activity bar and"),
+                    text,
+                )),
+                Line::from(Span::styled(
+                    "file icons stay blank. Croft still runs; for the full UI use:",
+                    text,
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::raw("  macOS:  "),
+                    Span::styled("iTerm2", name),
+                    Span::raw("  or  "),
+                    Span::styled("Ghostty", name),
+                ]),
+                Line::from(vec![Span::raw("  Linux:  "), Span::styled("Ghostty", name)]),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("[any key]", key),
+                    Span::raw(" dismiss    "),
+                    Span::styled("[D]", key),
+                    Span::raw("on't show again"),
+                ]),
+            ]);
+            frame.render_widget(ratatui::widgets::Paragraph::new(body), inner);
+        });
     }
 
     /// Paint the update card in the bottom-LEFT corner (the port toast
@@ -449,7 +408,10 @@ impl App {
     /// promotion), so a sixel host is correctly treated as supported. No-op
     /// when the user has already silenced the nudge in their prefs.
     pub(super) fn arm_terminal_warning(&mut self) {
-        if crate::prefs::Prefs::load_or_default().suppress_terminal_warning {
+        if crate::prefs::Prefs::load_or_default().suppress_terminal_warning
+            || std::env::var_os(crate::devcontainer::config::DISMISS_ENV).as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
             return;
         }
         self.pending_terminal_warning = crate::iterm2_inline::terminal_warrants_switch_warning(
@@ -471,7 +433,7 @@ impl App {
     /// No-op unless `CROFT_REMOTE_AUTOUPDATE` is set (it is, by the remote
     /// launch command) and an install-stamp exists to compare against.
     pub(super) fn start_update_watch_if_remote(&mut self) {
-        if std::env::var_os("CROFT_REMOTE_AUTOUPDATE").is_none() {
+        if !self.session.remote_autoupdate {
             return;
         }
         let cache_dir = croft_cache_dir();
@@ -517,41 +479,48 @@ impl App {
     /// started (`true`) or ended (`false`). Split from the polling so tests
     /// drive it without a marker file or the 1 Hz gate.
     pub(super) fn apply_source_build_state(&mut self, building: bool) -> bool {
-        match (building, self.lsp_paused_for_build) {
+        match (building, self.lsp.paused_for_build) {
             (true, false) => {
                 // Nothing running is nothing to pause, and nothing to restart
                 // later either: a manager that failed to start stays down.
-                if self.lsp.is_none() {
+                if self.lsp.manager.is_none() {
                     return false;
                 }
                 // Dropping the manager shuts its servers down, which is what
                 // frees the memory. Its Drop waits up to 3 s for them, so it
                 // runs off the UI thread: nothing the user did asked for a
                 // freeze (the build script waits long enough for it).
-                if let Some(old) = self.lsp.take() {
+                if let Some(old) = self.lsp.manager.take() {
                     fs_watch::offload_drop(old);
                 }
-                self.lsp_paused_for_build = true;
+                self.lsp.paused_for_build = true;
                 // A format-on-save in flight dies with the manager, and its
                 // armed save would otherwise fire on some later, unrelated
-                // format reply. Save now, unformatted, as when a reply fails.
-                if self.format_request_id.take().is_some() {
+                // format reply. Save now, unformatted, as when a reply fails;
+                // its hold on the file's server text ends too (#1089).
+                if self.abandon_format_request() {
                     self.complete_pending_save();
                 }
                 // Re-open every tab against the servers that come back. The
                 // diagnostics are kept: they are still the best answer until
                 // the restarted servers publish fresh ones.
-                self.lsp_last_seen.clear();
-                self.lsp_progress.clear();
+                self.lsp.last_seen.clear();
+                self.lsp.last_seen_tab.clear();
+                self.lsp.progress.clear();
                 let msg = "Language servers stopped while croft builds its update on this host";
                 crate::output::push("Language Servers", crate::output::OutputLevel::Info, msg);
                 self.status = String::from(msg);
                 true
             }
             (false, true) => {
-                self.lsp_paused_for_build = false;
-                self.lsp = match crate::lsp::LspManager::new(self.workspace_root().to_path_buf()) {
+                self.lsp.paused_for_build = false;
+                self.lsp.manager = match crate::lsp::LspManager::new_with_disabled(
+                    self.workspace_root().to_path_buf(),
+                    &self.disabled_extensions,
+                    false,
+                ) {
                     Ok(m) => {
+                        m.configure(&self.scoped_lsp_settings());
                         m.set_extra_roots(
                             self.roots.iter().skip(1).map(Path::to_path_buf).collect(),
                         );
@@ -573,12 +542,13 @@ impl App {
                         None
                     }
                 };
-                self.lsp_last_seen.clear();
-                self.lsp_progress.clear();
+                self.lsp.last_seen.clear();
+                self.lsp.last_seen_tab.clear();
+                self.lsp.progress.clear();
                 // The new manager numbers semantic replies from 0 again; the
                 // old high-water marks would reject every reply for a file
                 // until the new count caught up with the old one.
-                self.semantic_generation_seen.clear();
+                self.lsp.semantic_generation_seen.clear();
                 // A tab closed during the pause was never in `lsp_last_seen`
                 // again, so nothing would drop its diagnostics: drop what no
                 // open buffer owns. That includes workspace-scope diagnostics
@@ -587,7 +557,7 @@ impl App {
                 // and until then keeping them would show findings nothing can
                 // retract.
                 let open = self.open_buffer_paths();
-                self.lsp_diagnostics.retain(|p, _| open.contains(p));
+                self.lsp.diagnostics.retain(|p, _| open.contains(p));
                 self.rebuild_problems();
                 true
             }
@@ -600,12 +570,12 @@ impl App {
     /// the launching machine on every connect, and its baked manifest dir
     /// points at a tree on another box anyway.
     pub(super) fn start_drift_probe_if_local(&mut self) {
-        if std::env::var_os("CROFT_REMOTE_AUTOUPDATE").is_some() {
+        if self.session.remote_autoupdate {
             return;
         }
         self.drift_probe = Some(crate::update_watch::DriftProbe::start(
             String::from(env!("CARGO_MANIFEST_DIR")),
-            String::from(env!("CROFT_GIT_HASH_FULL")),
+            String::from(crate::build_commit::git_hash_full()),
         ));
     }
 
@@ -613,9 +583,7 @@ impl App {
     /// croft. A remote-launched croft is shipped by its launcher; a build
     /// with `CROFT_NO_UPDATE_CHECK` set in the environment never asks.
     pub(super) fn start_update_check_if_local(&mut self) {
-        if std::env::var_os("CROFT_REMOTE_AUTOUPDATE").is_some()
-            || std::env::var_os("CROFT_NO_UPDATE_CHECK").is_some()
-        {
+        if self.session.remote_autoupdate || self.session.no_update_check {
             return;
         }
         self.update_check = Some(crate::update_check::UpdateCheck::start(
@@ -710,6 +678,29 @@ impl App {
             || self.staged_status == UpdateStatus::InProgress
     }
 
+    /// What a remote's own update is doing and for how long, for the pill:
+    /// `: sending it (3 min)`. A build on the machine it comes from takes
+    /// minutes, which looked like nothing at all (#3322).
+    pub(super) fn update_stage_label(&self) -> String {
+        if self.update_status != UpdateStatus::InProgress {
+            return String::new();
+        }
+        let Some(watch) = self.update_watch.as_ref() else {
+            return String::new();
+        };
+        let stage = match watch.stage() {
+            stage if stage.is_empty() => stage,
+            stage => format!(": {stage}"),
+        };
+        let minutes = self
+            .update_spinner_start
+            .map_or(0, |start| start.elapsed().as_secs() / 60);
+        match minutes {
+            0 => stage,
+            _ => format!("{stage} ({minutes} min)"),
+        }
+    }
+
     /// Arm the rebuild hint when the drift probe's verdict lands. The probe
     /// is dropped either way — it only ever answers once.
     pub(super) fn poll_drift_probe(&mut self) -> bool {
@@ -725,7 +716,7 @@ impl App {
         };
         self.status = format!(
             "This croft was built at {}, but its repo is now at {current} - press {UPDATE_CROFT_CHORD} to rebuild & reinstall in the background",
-            env!("CROFT_GIT_HASH"),
+            crate::build_commit::git_hash(),
         );
         self.local_drift = Some(current);
         true
@@ -745,6 +736,7 @@ impl App {
         #[cfg(not(test))]
         match crate::update_watch::SelfInstall::start(
             String::from(env!("CARGO_MANIFEST_DIR")),
+            env!("CARGO_PKG_NAME"),
             self_install_log_path(),
         ) {
             Ok(install) => self.self_install = Some(install),
@@ -795,8 +787,8 @@ impl App {
         } else if self.manual_update_check.is_some() {
             self.status = String::from("Already checking for croft updates");
         } else if let Some(why) = manual_update_check_refusal(
-            std::env::var_os("CROFT_REMOTE_AUTOUPDATE").is_some(),
-            std::env::var_os("CROFT_NO_UPDATE_CHECK").is_some(),
+            self.session.remote_autoupdate,
+            self.session.no_update_check,
         ) {
             self.status = String::from(why);
         } else {
@@ -1002,7 +994,7 @@ impl App {
         } else {
             crate::session_state::handoff_path()
         };
-        if let Err(e) = self.capture_session_state().save(&path) {
+        if let Err(e) = self.capture_handoff().save(&path) {
             self.status = format!("Relaunch cancelled: could not save the session ({e:#})");
             return;
         }
@@ -1239,6 +1231,8 @@ impl App {
                 self.sync_open_file_poll_mtime();
                 self.status = if crate::rebase_todo::is_todo(path) {
                     String::from(crate::rebase_todo::HINT)
+                } else if let Some(status) = self.editor.fallback_open_status(path.display()) {
+                    status
                 } else {
                     format!("Opened {}", path.display())
                 };
@@ -1311,23 +1305,115 @@ impl App {
         true
     }
 
+    /// Canonicalize `path` for `edit --wait` return-focus tracking (#1039).
+    fn edit_wait_key(path: &Path) -> PathBuf {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    /// Remember that a terminal pane is waiting on `path` via `croft edit --wait`
+    /// so closing the tab returns focus to that pane (#1039).
+    pub(super) fn record_edit_wait_return_pane(&mut self, path: &Path, pane_uid: Option<u64>) {
+        let key = Self::edit_wait_key(path);
+        match self.edit_wait_return_pane.get_mut(&key) {
+            Some(existing) => {
+                if pane_uid.is_some() {
+                    *existing = pane_uid;
+                }
+            }
+            None => {
+                self.edit_wait_return_pane.insert(key, pane_uid);
+            }
+        }
+    }
+
+    /// Consume every `edit --wait` return-pane entry whose file no longer has
+    /// any open tab across any editor group, and if at least one finished,
+    /// reveal the waiting terminal pane, switch the bottom panel back to
+    /// Terminal, and return focus there (#1039).
+    ///
+    /// Shared by single-tab close (`close_tab_now`) and every bulk-close path
+    /// (`close_all_tabs`, `close_saved_tabs`, `close_other_tabs`,
+    /// `close_tabs_to_right`) so bulk closes both restore terminal focus and
+    /// never leave stale entries behind for later ordinary edits.
+    pub(super) fn return_focus_for_closed_edit_waits(&mut self) {
+        if self.edit_wait_return_pane.is_empty() {
+            return;
+        }
+        let closed_keys: Vec<PathBuf> = self
+            .edit_wait_return_pane
+            .keys()
+            .filter(|path| !self.is_view_path_open(path))
+            .cloned()
+            .collect();
+        if closed_keys.is_empty() {
+            return;
+        }
+        let mut live_pane_idx: Option<usize> = None;
+        let mut fallback_active = false;
+        for key in closed_keys {
+            match self.edit_wait_return_pane.remove(&key) {
+                Some(Some(uid)) => {
+                    if live_pane_idx.is_none() {
+                        live_pane_idx = self.terminals.iter().position(|t| t.uid() == uid);
+                    }
+                }
+                Some(None) => {
+                    fallback_active = true;
+                }
+                None => {}
+            }
+        }
+        let pane_idx = live_pane_idx.or_else(|| {
+            (fallback_active && !self.terminals.is_empty()).then_some(self.active_terminal)
+        });
+        if let Some(pane_idx) = pane_idx {
+            self.show_terminal = true;
+            self.reveal_terminal_pane(pane_idx);
+            self.set_bottom_panel_tab(BottomPanelTab::Terminal);
+            self.focus_pane(Pane::Terminal);
+        }
+    }
+
+    /// Handle a `croft edit --wait` poll request: refresh return-pane tracking
+    /// while the path is still open, and consume any now-closed tracking
+    /// entries when the probe reports closure (e.g. after Save As moves the
+    /// tab to another path without closing it) (#1039).
+    pub(super) fn handle_probe_view_request(
+        &mut self,
+        path: &Path,
+        pane_uid: Option<u64>,
+    ) -> crate::view_ipc::ViewReply {
+        let reply = self.probe_view_path(path);
+        match &reply {
+            crate::view_ipc::ViewReply::Err { message }
+                if message == crate::view_ipc::PROBE_OPEN =>
+            {
+                self.record_edit_wait_return_pane(path, pane_uid);
+            }
+            crate::view_ipc::ViewReply::Err { message }
+                if message == crate::view_ipc::PROBE_CLOSED =>
+            {
+                self.return_focus_for_closed_edit_waits();
+            }
+            _ => {}
+        }
+        reply
+    }
+
+    /// Whether `path` is currently open in any tab of any editor group.
+    pub(super) fn is_view_path_open(&self, path: &Path) -> bool {
+        let canon = Self::edit_wait_key(path);
+        let is_it = |p: &Path| p == path || p.canonicalize().is_ok_and(|c| c == canon);
+        self.editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+            .any(|t| t.path.as_deref().is_some_and(is_it))
+    }
+
     /// Answer `croft edit --wait`'s poll (#620): whether `path` is still open
     /// in any tab of any group. Opens nothing.
     pub(super) fn probe_view_path(&self, path: &Path) -> crate::view_ipc::ViewReply {
-        let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let is_it = |p: &Path| p == path || p.canonicalize().is_ok_and(|c| c == canon);
-        let open = self
-            .editor
-            .editors
-            .iter()
-            .chain(
-                self.editor_layout
-                    .inactive_groups()
-                    .into_iter()
-                    .flat_map(|g| g.editors.iter()),
-            )
-            .any(|t| t.path.as_deref().is_some_and(is_it));
-        if open {
+        if self.is_view_path_open(path) {
             crate::view_ipc::ViewReply::Err {
                 message: String::from(crate::view_ipc::PROBE_OPEN),
             }
@@ -1438,6 +1524,48 @@ impl App {
     }
 }
 
+/// Pinentry reads GPG_TTY directly. Stop both mouse reports and event
+/// polling before allowing the signer to start, then repaint on the alternate
+/// screen even when the signing program failed or the user cancelled.
+pub(super) fn yield_to_pinentry(
+    app: &mut App,
+    terminal: &mut CroftTerminal,
+    request: crate::git::signing::Request,
+) -> Result<()> {
+    use std::io::Write;
+    if app.kitty_keys {
+        execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags)?;
+    }
+    execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        DisableFocusChange,
+        crossterm::cursor::SetCursorStyle::DefaultUserShape,
+        LeaveAlternateScreen,
+    )?;
+    terminal.show_cursor()?;
+    let interrupts = crate::git::signing::Interrupts::catch();
+    disable_raw_mode()?;
+    request.grant_and_wait(&interrupts);
+    enable_raw_mode()?;
+    drop(interrupts);
+    let out = terminal.backend_mut();
+    out.write_all(&takeover_mode_seq())?;
+    if app.kitty_keys {
+        execute!(
+            out,
+            PushKeyboardEnhancementFlags(keyboard_enhancement_flags())
+        )?;
+    }
+    out.flush()?;
+    app.caret_style_sent = (false, false);
+    terminal.clear()?;
+    app.overlays.activity.mark_dirty();
+    app.overlays.welcome.mark_dirty();
+    Ok(())
+}
+
 /// Kitty keyboard-protocol flags croft requests on startup.
 ///
 /// `DISAMBIGUATE_ESCAPE_CODES` is the bit that makes terminals deliver
@@ -1525,12 +1653,6 @@ pub(super) fn set_session_bg_srgb_seq(rgb: (u8, u8, u8)) -> String {
     )
 }
 
-/// Revert the iTerm2 session bg to the user's profile default. Emitted on
-/// exit so the user's shell doesn't inherit croft's forced bg colour.
-pub(crate) fn reset_session_bg_seq() -> String {
-    String::from("\x1b]1337;SetColors=bg=default\x07")
-}
-
 /// Standard dynamic-color OSCs setting the HOST terminal's default
 /// background (OSC 11) and foreground (OSC 10) to the theme's. iTerm2 gets
 /// its proprietary sRGB variant on top, but this portable pair is what
@@ -1565,12 +1687,6 @@ pub(crate) fn reattach_reassert_seq(theme: crate::theme::Theme) -> Vec<u8> {
     let mut seq = mode_reassert_seq();
     seq.extend_from_slice(theme_host_colors_seq(theme).as_bytes());
     seq
-}
-
-/// Reset the host terminal's default foreground and background to its own
-/// configuration (OSC 110/111), undoing [`host_colors_seq`] on exit.
-pub(crate) fn reset_host_colors_seq() -> &'static str {
-    "\x1b]110\x07\x1b]111\x07"
 }
 
 pub(super) fn build_title(workspace: &std::path::Path) -> String {
@@ -1753,11 +1869,11 @@ pub(super) const STAGED_STDIN_RETENTION: std::time::Duration =
 /// so the pid baked into every staged name belongs to something that is always
 /// already dead. A liveness check therefore matched EVERY staged file,
 /// including one a running croft had open in a tab, and launching a second
-/// croft deleted it. That is not litter: `sqlite_view::table_page` re-opens the
+/// croft deleted it. That is not litter: an extension's program re-opens the
 /// file by path on every page turn, so the tab breaks on the next page.
 ///
 /// But age alone still deleted a file a croft was showing, once that session
-/// outlived the window: `sqlite_view::table_page` re-opens by path on every
+/// outlived the window: an extension's program re-opens by path on every
 /// page turn, so the tab breaks, and piped input cannot be regenerated by
 /// re-running anything. So the SERVER stamps its pid into the name when it
 /// opens the file ([`crate::view_ipc::claim_staged`]), which is the one point

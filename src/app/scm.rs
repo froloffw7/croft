@@ -3,6 +3,67 @@
 //! graph, its dialogs, change gutters and inline blame.
 
 use super::*;
+use crate::widgets::confirm_frame::{ConfirmFrame, Inset, draw_confirm, yes_no_keys};
+use crate::widgets::list_picker::TagAction;
+use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
+use crate::widgets::source_control::{CardButton, KeyStop};
+
+/// Both Git baselines for a file opened with a particular encoding.
+pub(super) struct GutterReply {
+    generation: u64,
+    path: PathBuf,
+    encoding: &'static str,
+    head: Option<crate::packed_lines::PackedLines>,
+    index: Option<crate::packed_lines::PackedLines>,
+    index_fingerprint: Option<[u8; 32]>,
+}
+
+/// The *Git: … Changes* commands that act on one file (#871).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GitFileCommand {
+    Open,
+    Stage,
+    Unstage,
+    Discard,
+}
+
+/// A *Git: … Changes* command run on the open file, waiting on its own
+/// read of the repository's changes (#871): Source Control's list is only
+/// kept fresh while the view is open, so the command never trusts it.
+pub(super) struct GitFileLookup {
+    command: GitFileCommand,
+    /// The open file, as the editor names it.
+    path: PathBuf,
+    /// The workspace folder whose repository was read: the reply is
+    /// dropped when Source Control has moved to another one meanwhile.
+    folder: PathBuf,
+    job: crate::jobs::Job<(crate::git::GitStatus, Vec<crate::git::ChangeEntry>)>,
+}
+
+impl GitFileCommand {
+    /// The change list's own key for it, which is its shortcut.
+    fn key(self) -> KeyCode {
+        match self {
+            GitFileCommand::Open => KeyCode::Enter,
+            GitFileCommand::Stage => KeyCode::Char('s'),
+            GitFileCommand::Unstage => KeyCode::Char('u'),
+            GitFileCommand::Discard => KeyCode::Char('d'),
+        }
+    }
+}
+
+/// Source Control's `⋯` menu laid out (#871): its rows and top column, and
+/// the open fly-out's rows and column.
+pub(super) struct ScmMenuLayout {
+    /// Which plain panel the top column is.
+    pub(super) panel: crate::widgets::scm_menu::Panel,
+    pub(super) rows: Vec<crate::widgets::scm_menu::Row>,
+    pub(super) top: crate::widgets::scm_menu::Column,
+    pub(super) fly_out: Option<(
+        Vec<crate::widgets::scm_menu::Row>,
+        crate::widgets::scm_menu::Column,
+    )>,
+}
 
 /// How many commits the history scrubber loads up front (#371).
 ///
@@ -47,6 +108,9 @@ pub(super) enum CommitAction {
 /// of the operation, applied to the app when it arrives.
 pub(super) type GitNetDone = Box<dyn FnOnce(&mut App) + Send>;
 
+/// What runs once a commit has landed, with the name the user knows it by.
+pub(super) type FollowUp = (&'static str, GitNetDone);
+
 /// A Source Control write that records the files on disk (#1438): a commit
 /// variant or a stash. Held while the unsaved-changes prompt is open, and
 /// across a format-on-save write, so the choice runs the request it
@@ -80,6 +144,21 @@ impl ScmWrite {
         )
     }
 
+    /// Whether this write takes the index as it is, so a file saved just
+    /// before it stays out (#3308). A plain commit with nothing staged takes
+    /// every tracked change instead.
+    pub(super) fn leaves_unstaged_out(self, any_staged: bool) -> bool {
+        match self {
+            Self::Commit | Self::CommitAndSync | Self::CommitAndPush => any_staged,
+            Self::CommitStaged | Self::Amend | Self::StashStaged => true,
+            Self::CommitAll
+            | Self::Stash
+            | Self::StashIncludeUntracked
+            | Self::StashAndSwitch
+            | Self::MigrateAndSwitch => false,
+        }
+    }
+
     /// The verb the prompt's buttons and status lines use.
     pub(super) fn verb(self) -> &'static str {
         if self.is_stash() { "Stash" } else { "Commit" }
@@ -100,14 +179,22 @@ pub enum BranchPurpose {
     Rebase,
 }
 
+impl BranchPurpose {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Checkout => "Checkout / Create Branch",
+            Self::CreateFrom => "Create Branch from",
+            Self::Delete => "Delete Branch",
+            Self::Merge => "Merge Branch",
+            Self::Rebase => "Rebase onto Branch",
+        }
+    }
+}
+
 /// A COMMITS graph reply: the root and revspec it answers, and the rows.
 /// Tagged rather than bare so a reply for a since-left root or a superseded
 /// view is discarded on drain (#348).
-pub(super) type GraphReply = (
-    PathBuf,
-    Option<String>,
-    Vec<crate::widgets::commit_graph::GraphRow>,
-);
+pub(super) type GraphReply = (PathBuf, Option<String>, Vec<crate::git::GraphRow>);
 
 impl App {
     /// Re-query git status, but no more than once every ~400ms to avoid
@@ -162,11 +249,10 @@ impl App {
         // focused file (#149): on a switch, seed the panel from that
         // worker's cached status and re-request its change list — the
         // non-active workers' lists are discarded at their drains below.
-        let follow = self.active_workspace_root();
-        if follow != self.scm_follow_root {
+        if self.active_workspace_root_path() != self.scm_follow_root {
             // The user moved focus across folders: the panel resumes
             // following, releasing any overview pin (#161).
-            self.scm_follow_root = follow.clone();
+            self.scm_follow_root = self.active_workspace_root();
             self.scm_pin = None;
         }
         // A pin naming a folder that has since left the workspace would
@@ -179,8 +265,9 @@ impl App {
         {
             self.scm_pin = None;
         }
-        let active = self.scm_pin.clone().unwrap_or_else(|| follow.clone());
-        if active != self.active_scm_root {
+        let active = self.scm_pin.as_ref().unwrap_or(&self.scm_follow_root);
+        if *active != self.active_scm_root {
+            let active = active.clone();
             self.seed_active_scm(active);
         }
         // Ship any refresh the debounce window coalesced once the gap clears,
@@ -189,9 +276,7 @@ impl App {
         // Worked out off this thread (#1973): the answer lands a tick or more
         // later, and a rebind then owes the Testing view a redraw.
         let mut test_rebound = false;
-        if let Some(test_root) = self.poll_followed_test_root(follow)
-            && test_root != self.active_test_root
-        {
+        if let Some(test_root) = self.poll_test_root_rebind() {
             self.rebind_test_root(test_root);
             test_rebound = true;
         }
@@ -201,25 +286,28 @@ impl App {
         // stamp-gated like any filesystem tick.
         let mut heads_moved: Vec<PathBuf> = Vec::new();
         let mut status_arrived = false;
-        let primary_root = self.roots.primary().to_path_buf();
-        let mut worker_roots: Vec<PathBuf> = vec![primary_root];
-        worker_roots.extend(self.git_extra.iter().map(|(r, _)| r.clone()));
-        for ws_root in worker_roots {
-            let is_active = ws_root == self.active_scm_root;
+        // The primary root's worker, then each added folder's, in order;
+        // a root is copied only for a worker with news.
+        for i in 0..=self.git_extra.len() {
             // Split the borrows: the panel is only handed to the active
             // repo's worker.
             let panel = &mut self.source_control;
-            let w = match self.git_extra.iter_mut().find(|(r, _)| *r == ws_root) {
-                Some((_, w)) => w,
-                None => &mut self.git,
+            let (ws_root, w) = match i.checked_sub(1) {
+                None => (self.roots.primary(), &mut self.git),
+                Some(extra) => {
+                    let (root, w) = &mut self.git_extra[extra];
+                    (root.as_path(), w)
+                }
             };
+            let is_active = ws_root == self.active_scm_root;
             w.flush_pending();
             let this_changed = w.drain_into(is_active.then_some(panel));
             // A completed refresh whose status came back identical is still
             // news to an open staged / branch / previous-commit diff (#471):
             // those read the index or a ref, which porcelain status does
             // not fully describe.
-            if w.take_status_arrival() {
+            let arrived = w.take_status_arrival();
+            if arrived {
                 status_arrived = true;
             }
             // Its worker crashed again soon after being started again, so
@@ -231,10 +319,48 @@ impl App {
                 );
                 claim_background_panic(git_worker::THREAD);
             }
+            // The index may have moved in THIS repo — a stage/unstage in
+            // croft or outside it, a commit, a stash — so the gutter's
+            // staged bars for ITS files are stale. ANY reply arrival
+            // invalidates, not only one that changed the summary: an
+            // external `git add` moves the porcelain from " M" to "M "
+            // while the summary stays equal (one change, a Modified
+            // decoration, both times), and the bar must still flip to its
+            // staged shade. Croft's own staging bypasses the status
+            // debounce, so its bars land a tick after the command.
+            // ponytail: any reply invalidates, not only ones that touch
+            // staged lines — telling those apart means parsing the
+            // porcelain per file, and the refetch is one `git show :0:`
+            // per repo tab on these event ticks. Nothing is requested on
+            // an idle tick, so nothing arrives and the idle sweep still
+            // shells out nothing.
+            if arrived {
+                let ws_root = ws_root.to_path_buf();
+                // Leave other workspaces' requests alone. A stale reply
+                // frees its slot before the next refresh starts.
+                for ((path, _), ticket) in &mut self.git_gutter_in_flight {
+                    if self.roots.owning_root(path).is_some_and(|r| r == ws_root) {
+                        *ticket = None;
+                    }
+                }
+                for group in self.editor_layout.all_groups_mut(&mut self.editor) {
+                    for ed in &mut group.editors {
+                        let owned = ed
+                            .path
+                            .as_deref()
+                            .and_then(|p| self.roots.owning_root(p))
+                            .is_some_and(|r| r == ws_root);
+                        if owned {
+                            ed.git_index_for = None;
+                        }
+                    }
+                }
+            }
             if !this_changed {
                 continue;
             }
             changed = true;
+            let ws_root = ws_root.to_path_buf();
             let status = w.status().clone();
             if is_active && status.in_repo && self.default_branch_label.is_none() {
                 self.ask_default_branch();
@@ -253,9 +379,7 @@ impl App {
                 if is_active {
                     self.refresh_commit_graph();
                 }
-                for group in std::iter::once(&mut self.editor)
-                    .chain(self.editor_layout.inactive_groups_mut())
-                {
+                for group in self.editor_layout.all_groups_mut(&mut self.editor) {
                     for ed in &mut group.editors {
                         let owned = ed
                             .path
@@ -268,10 +392,12 @@ impl App {
                     }
                 }
                 self.blame_fetched = None;
+                self.blame_fetched_seq = None;
+                self.blame_gen = self.blame_gen.wrapping_add(1);
             }
         }
         if changed {
-            self.refresh_scm_change_badge();
+            self.refresh_activity_badges();
             // The overview rows track the same drains that feed the badge
             // (#162 review: sync_focus_flags runs on focus TRANSITIONS,
             // not per tick, so background-repo updates lagged).
@@ -357,6 +483,12 @@ impl App {
     /// removed repo's panel on screen, since the switch-detect saw no
     /// difference).
     pub(super) fn seed_active_scm(&mut self, active: PathBuf) {
+        // The line under the commit box describes the repository shown, as
+        // a workspace switch keeps it (#2901).
+        if active != self.active_scm_root {
+            self.source_control.commit_feedback = None;
+            self.source_control.commit_feedback_is_error = false;
+        }
         self.active_scm_root = active.clone();
         self.default_branch_label = None;
         // A lane diff belongs to the root it was asked for. Carried into
@@ -368,7 +500,9 @@ impl App {
         let w = self.git_worker_for_root_mut(&active);
         w.bypass_debounce();
         w.request_status_and_changes();
-        let status = self.git_worker_for_root(&active).status().clone();
+        let worker = self.git_worker_for_root(&active);
+        let (status, known) = (worker.status().clone(), worker.reported());
+        self.source_control.status_known = known;
         self.source_control.set_status(status, Vec::new());
         self.refresh_scm_repositories();
         self.refresh_commit_graph();
@@ -430,7 +564,7 @@ impl App {
     /// the focus sync, and the seed (active-highlight moves with a row
     /// click). Empty — section hidden — with one folder.
     pub(super) fn refresh_scm_repositories(&mut self) {
-        self.source_control.repositories = if self.roots.is_multi() {
+        let rows = if self.roots.is_multi() {
             let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
             let labels = crate::workspace::root_display_labels(&roots);
             roots
@@ -453,6 +587,7 @@ impl App {
         } else {
             Vec::new()
         };
+        self.source_control.set_repositories(rows);
     }
 
     /// Let the ACTIVE repo's next debounced refresh through immediately —
@@ -462,108 +597,225 @@ impl App {
         self.git_worker_for_root_mut(&ws).bypass_debounce();
     }
 
-    /// Keep each text tab's git-gutter baseline current. The first time a tab
-    /// is seen (or after it switches files, or after HEAD moves), shell out
-    /// once for the committed version of the file and hand it to the editor;
-    /// the per-line diff is then recomputed in-buffer on every edit with no
-    /// further subprocess. Cheap no-op once every open tab has a baseline:
-    /// just a path compare per tab.
-    ///
-    /// `read_file_at_head` is a `git show` (~tens of ms) but runs at most once
-    /// per (file, HEAD) pair, never on the keystroke path. Baselines are shared
-    /// across groups within a sweep: a split usually holds the SAME file in two
-    /// panes, and a HEAD move invalidates every tab in every group at once, so
-    /// without the cache one tick would shell out once per tab per group.
-    /// ponytail: synchronous fetch on the tick. Move to the git worker thread
-    /// if opening a file in a huge repo ever visibly hitches.
-    pub(super) fn sync_git_gutters(&mut self) {
-        // `HEAD:<rel>` pathspecs resolve against the toplevel (#139), and
-        // each file resolves against the repo of ITS owning workspace
-        // root (#149). Precompute (workspace root → repo toplevel) so the
-        // editor loop below borrows nothing else off self.
-        // A root in no repo (or with no status reply yet) maps to `None`,
-        // and the file's own repo is asked instead: a workspace opened
-        // above its repo still gets gutters (#1227).
-        let repo_bases: Vec<(PathBuf, Option<PathBuf>)> = self
-            .roots
-            .iter()
-            .map(Path::to_path_buf)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|ws| {
-                let repo = self.git_worker_for_root(&ws).status().repo_root.clone();
-                (ws, repo)
-            })
-            .collect();
-        let repo_for = |path: &Path| -> Option<PathBuf> {
-            repo_bases
-                .iter()
-                .filter(|(ws, _)| path.starts_with(ws))
-                .max_by_key(|(ws, _)| ws.components().count())
-                .and_then(|(_, repo)| repo.clone())
-                .or_else(|| path.parent().and_then(crate::git::repo_toplevel))
-        };
-        // Keyed by encoding too: the same file open in two tabs under two
-        // encodings needs HEAD decoded each tab's way (#1242).
-        let mut fetched: std::collections::HashMap<
-            (PathBuf, &str),
-            Option<crate::packed_lines::PackedLines>,
-        > = std::collections::HashMap::new();
-        let groups =
-            std::iter::once(&mut self.editor).chain(self.editor_layout.inactive_groups_mut());
-        for ed in groups.flat_map(|g| g.editors.iter_mut()) {
-            let Some(path) = ed.path.clone() else {
-                continue;
-            };
-            if ed.git_baseline_for.as_deref() == Some(path.as_path()) {
+    fn drain_gutter_replies(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(reply) = self.git_gutter_rx.try_recv() {
+            let key = (reply.path.clone(), reply.encoding);
+            if self.git_gutter_in_flight.remove(&key) != Some(Some(reply.generation)) {
                 continue;
             }
-            // Untracked files / non-repo dirs yield Err here, so the gutter
-            // simply shows nothing; the baseline-for marker still updates so we
-            // don't re-shell every tick.
+            for ed in self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|g| g.editors.iter_mut())
+            {
+                if ed.path.as_deref() == Some(&reply.path) && ed.encoding.name() == reply.encoding {
+                    ed.set_git_head_lines(reply.path.clone(), reply.head.clone());
+                    ed.set_git_index_lines(reply.path.clone(), reply.index.clone());
+                    ed.git_index_fingerprint = reply.index_fingerprint;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Fetch HEAD and index baselines off the UI thread. A split showing the
+    /// same path with the same encoding shares the fetch, including while
+    /// the worker is running. The idle pass allocates nothing.
+    pub(super) fn sync_git_gutters(&mut self) -> bool {
+        use crate::idle_wait::SendToUi as _;
+        let changed = self.drain_gutter_replies();
+        #[cfg(not(test))]
+        if crate::startup_gate::first_frame_pending() {
+            return changed;
+        }
+        let generation = self.git_gutter_gen.wrapping_add(1);
+        let mut pending = Vec::new();
+        for ed in self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+        {
+            let Some(path) = ed.path.as_deref() else {
+                continue;
+            };
+            if ed.git_baseline_for.as_deref() == Some(path)
+                && ed.git_index_for.as_deref() == Some(path)
+            {
+                continue;
+            }
             let enc = ed.encoding;
-            let head = fetched
-                .entry((path.clone(), enc.name()))
-                .or_insert_with(|| {
-                    let root = repo_for(&path)?;
-                    path.strip_prefix(&root)
-                        .ok()
-                        .and_then(|rel| rel.to_str())
-                        .and_then(|rel| crate::git::read_bytes_at_head(&root, rel).ok())
-                        .and_then(|bytes| crate::widgets::editor::decode_blob(&bytes, enc))
+            if self
+                .git_gutter_in_flight
+                .keys()
+                .any(|(p, e)| p == path && *e == enc.name())
+            {
+                continue;
+            }
+            self.git_gutter_in_flight
+                .insert((path.to_path_buf(), enc.name()), Some(generation));
+            pending.push((path.to_path_buf(), enc));
+        }
+        if pending.is_empty() {
+            return changed;
+        }
+        let roots: Vec<_> = self
+            .roots
+            .iter()
+            .map(|ws| {
+                let repo = self.git_worker_for_root(ws).status().repo_root.clone();
+                (ws.to_path_buf(), repo)
+            })
+            .collect();
+        self.git_gutter_gen = generation;
+        let tx = self.git_gutter_tx.clone();
+        let fetch = move || {
+            for (path, enc) in pending {
+                let root = roots
+                    .iter()
+                    .filter(|(ws, _)| path.starts_with(ws))
+                    .max_by_key(|(ws, _)| ws.components().count())
+                    .and_then(|(_, repo)| repo.clone())
+                    .or_else(|| path.parent().and_then(crate::git::repo_toplevel));
+                let decode = |bytes: Vec<u8>| {
+                    crate::widgets::editor::decode_blob(&bytes, enc)
                         .map(|text| text.lines().collect())
-                })
-                .clone();
-            ed.set_git_head_lines(path, head);
+                };
+                let (head, index, index_fingerprint) = root
+                    .as_ref()
+                    .and_then(|root| {
+                        // Git may report the physical checkout path while a
+                        // tab was opened through a directory symlink (e.g.
+                        // /var vs /private/var on macOS). Keep the final
+                        // component intact, even for a tracked symlink.
+                        let physical;
+                        let rel = if let Ok(relative) = path.strip_prefix(root) {
+                            relative
+                        } else {
+                            physical = path.parent()?.canonicalize().ok()?.join(path.file_name()?);
+                            physical.strip_prefix(root).ok()?
+                        }
+                        .to_str()?;
+                        let raw = crate::git::read_bytes_at_index(root, rel).ok().flatten();
+                        let index_fingerprint = raw.as_deref().map(crate::git::index_fingerprint);
+                        let index = raw.and_then(decode);
+                        let head = match crate::git::read_bytes_at_head(root, rel) {
+                            Ok(bytes) => decode(bytes),
+                            Err(_) if index.is_some() && crate::git::absent_at_head(root, rel) => {
+                                Some(Default::default())
+                            }
+                            Err(_) => None,
+                        };
+                        Some((head, index, index_fingerprint))
+                    })
+                    .unwrap_or_default();
+                let _ = tx.send_to_ui(GutterReply {
+                    generation,
+                    path,
+                    encoding: enc.name(),
+                    index_fingerprint,
+                    head,
+                    index,
+                });
+            }
+        };
+        #[cfg(not(test))]
+        {
+            if std::thread::Builder::new()
+                .name("croft-git-gutter".into())
+                .spawn(fetch)
+                .is_err()
+            {
+                self.git_gutter_in_flight
+                    .retain(|_, ticket| *ticket != Some(generation));
+            }
+            changed
+        }
+        #[cfg(test)]
+        {
+            fetch();
+            self.drain_gutter_replies() || changed
         }
     }
 
-    /// Fetch per-line git blame for the active editor off-thread, once per
-    /// (file, HEAD). Mirrors the TIMELINE fetch: a marker gates the spawn so
-    /// it fires exactly once per active-file change, and a HEAD move resets
-    /// the marker (see the git-drain path) so blame refreshes after a commit.
-    /// Gated on the pref so a subprocess never runs when blame is off.
+    /// Drop the cached blame-fetch marker when `path` is the currently blamed
+    /// file so the next [`Self::sync_blame`] refetches immediately (#1079).
+    pub(super) fn invalidate_blame_for(&mut self, path: &Path) {
+        if self.blame_fetched.as_deref() == Some(path) {
+            self.blame_fetched = None;
+            self.blame_fetched_seq = None;
+            self.blame_gen = self.blame_gen.wrapping_add(1);
+        }
+    }
+
+    /// Fetch per-line git blame for the active editor off-thread: immediately
+    /// on active-file change, HEAD move, save, or external reload, and after a
+    /// short debounce following edits so insertions/deletions do not blank
+    /// blame across the rest of the file (#1079). Gated on the pref so a
+    /// subprocess never runs when blame is off.
     pub(super) fn sync_blame(&mut self) {
+        const LIVE_BLAME_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
+        const LIVE_BLAME_MAX_LINES: usize = 20_000;
+
         self.editor.blame_enabled = self.inline_blame_enabled;
         self.editor.provenance_overlay = self.provenance_overlay;
-        self.editor.auto_close_pairs = self.auto_close_pairs_for(editor_scope_id(&self.editor));
+        let scope = editor_scope_id(&self.editor);
+        self.editor.auto_close_pairs = self.auto_close_pairs_for(scope);
         self.editor.overwrite = self.overwrite_mode;
-        self.editor.whitespace_mode = whitespace_mode_in(
-            &self.language_prefs,
-            self.whitespace_mode,
-            editor_scope_id(&self.editor),
-        );
+        self.editor.whitespace_mode =
+            whitespace_mode_in(&self.language_prefs, self.whitespace_mode, scope);
+        self.editor.indent_prefs = indent_prefs_in(&self.language_prefs, self.indent_prefs, scope);
+        self.editor.save_cleanup = save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
+        let wrap = self
+            .language_prefs
+            .get(scope)
+            .and_then(|p| p.word_wrap)
+            .unwrap_or(self.word_wrap);
+        self.editor.set_wrap_default(wrap);
         if !self.inline_blame_enabled {
+            self.blame_refetch_queued = false;
             return;
         }
-        let Some(path) = self.editor.path.clone() else {
+        if self.editor.path.is_none() {
             self.blame_fetched = None;
+            self.blame_fetched_seq = None;
+            self.blame_refetch_queued = false;
+            return;
+        }
+        let seq = self.editor.edit_seq;
+        let same_path = self.blame_fetched.as_deref() == self.editor.path.as_deref();
+        if same_path {
+            if self.blame_fetched_seq == Some(seq) {
+                return;
+            }
+            if self
+                .editor
+                .last_edit_at
+                .is_some_and(|t| t.elapsed() < LIVE_BLAME_DEBOUNCE)
+            {
+                return;
+            }
+        }
+        let Some(path) = self.editor.path.clone() else {
             return;
         };
-        if self.blame_fetched.as_deref() == Some(path.as_path()) {
+        let dirty_live = self.editor.dirty && !self.editor.has_non_text_view();
+        if same_path && dirty_live && self.editor.lines.len() > LIVE_BLAME_MAX_LINES {
+            // Very large dirty buffers skip per-edit stdin piping; saving
+            // still resets `blame_fetched` and refreshes from disk.
+            self.blame_fetched_seq = Some(seq);
+            return;
+        }
+        // Keep at most one `git blame` running at a time: if an earlier fetch
+        // is still in flight on a slow repo, queue a single follow-up refresh
+        // once it finishes instead of piling up overlapping git processes (#1079).
+        if self.blame_in_flight.is_some() {
+            self.blame_refetch_queued = true;
             return;
         }
         self.blame_fetched = Some(path.clone());
+        self.blame_fetched_seq = Some(seq);
         // Pair `-C` and the pathspec with the OWNING workspace root
         // (#149): a secondary root's file blames within its own repo;
         // the cwd-relative pathspec stays consistent by construction.
@@ -583,24 +835,43 @@ impl App {
             self.editor.set_blame(path, None);
             return;
         };
+        let contents = (dirty_live && self.editor.lines.len() <= LIVE_BLAME_MAX_LINES)
+            .then(|| self.editor.disk_bytes_for_blame());
+        self.blame_gen = self.blame_gen.wrapping_add(1);
+        let generation = self.blame_gen;
+        self.blame_in_flight = Some(generation);
+        self.blame_refetch_queued = false;
         let tx = self.blame_tx.clone();
         std::thread::spawn(move || {
-            let blame = crate::git::blame(&root, &rel);
-            let _ = tx.send((path, blame));
+            use crate::idle_wait::SendToUi as _;
+            let blame = match contents {
+                Some(bytes) => crate::git::blame_contents(&root, &rel, &bytes),
+                None => crate::git::blame(&root, &rel),
+            };
+            let _ = tx.send_to_ui((generation, path, blame));
         });
     }
 
-    /// Install any blame reply whose file is still the active editor. An
-    /// empty result (untracked file, git unavailable) clears the annotation.
-    /// Returns true when a reply landed so the frame redraws with it.
+    /// Install any blame reply whose generation is current and whose file is
+    /// still the active editor. An empty result (untracked file, git
+    /// unavailable) clears the annotation. Returns true when a reply landed so
+    /// the frame redraws with it.
     pub(super) fn drain_blame(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((path, blame)) = self.blame_rx.try_recv() {
-            if self.editor.path.as_deref() == Some(path.as_path()) {
+        let mut finished_in_flight = false;
+        while let Ok((generation, path, blame)) = self.blame_rx.try_recv() {
+            if self.blame_in_flight == Some(generation) {
+                self.blame_in_flight = None;
+                finished_in_flight = true;
+            }
+            if generation == self.blame_gen && self.editor.path.as_deref() == Some(path.as_path()) {
                 let data = if blame.is_empty() { None } else { Some(blame) };
                 self.editor.set_blame(path, data);
                 changed = true;
             }
+        }
+        if finished_in_flight && std::mem::take(&mut self.blame_refetch_queued) {
+            self.sync_blame();
         }
         changed
     }
@@ -637,7 +908,7 @@ impl App {
     /// The pointer rested on the inline blame naming `hash` (#1556): fetch
     /// the commit's card off the UI thread, for [`Self::drain_blame_hover`].
     pub(super) fn hover_blame_card(&mut self, col: u16, row: u16, hash: String) {
-        let shown = self.hover_popup.is_some();
+        let shown = self.hover.popup.is_some();
         if shown && self.blame_hover.as_ref().is_some_and(|(h, _)| *h == hash) {
             return;
         }
@@ -652,9 +923,9 @@ impl App {
             let _ = tx.send(crate::git::commit_card(&dir, &job));
         });
         // A word's hover still in flight must not land over the card.
-        self.hover_request_id = None;
-        self.hover_word = None;
-        self.hover_anchor = Some((col, row));
+        self.hover.request_id = None;
+        self.hover.word = None;
+        self.hover.anchor = Some((col, row));
         self.blame_hover = Some((hash, rx));
     }
 
@@ -672,6 +943,7 @@ impl App {
         };
         let under = self
             .hover
+            .dwell
             .cell()
             .and_then(|(c, r)| self.editor.blame_commit_at(c, r));
         if under != Some(hash.as_str()) {
@@ -679,155 +951,11 @@ impl App {
             return false;
         }
         let card = card.unwrap_or_else(|e| format!("Could not read the commit: {e}"));
-        self.hover_popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+        self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
             format!("{card}\n\nClick to open its changes (Git: Open Commit for Line)"),
-            self.hover_anchor.unwrap_or((0, 0)),
+            self.hover.anchor.unwrap_or((0, 0)),
         ));
         true
-    }
-
-    pub(super) fn render_commit_dropdown(&mut self, frame: &mut ratatui::Frame) {
-        use crate::widgets::source_control::CommitMenuItem;
-        // The dropdown belongs to the Source Control view only. Gate on it
-        // so a stale `commit_menu_open` flag can never paint the menu over
-        // another sidebar view (e.g. Run-Debug) after a view switch.
-        if !self.commit_menu_open || self.sidebar_view != SidebarView::SourceControl {
-            self.source_control.commit_menu_item_areas.clear();
-            return;
-        }
-        let caret = self.source_control.last_commit_caret_area;
-        let main = self.source_control.last_button_area;
-        if caret.width == 0 || main.width == 0 {
-            return;
-        }
-        let default_branch = self
-            .default_branch_label
-            .clone()
-            .unwrap_or_else(|| "default".to_string());
-        let items: Vec<(CommitMenuItem, String)> = CommitMenuItem::ALL
-            .iter()
-            .map(|item| (*item, item.label(&default_branch)))
-            .collect();
-        // Row layout: [pad][icon][gap][label][pad]. The icon occupies one
-        // cell at item_x+1; the label starts two cells later at item_x+3.
-        const ICON_PAD: u16 = 3;
-        let label_w = items
-            .iter()
-            .map(|(_, l)| l.chars().count() as u16 + ICON_PAD + 1)
-            .max()
-            .unwrap_or(0);
-        let item_w: u16 = label_w.max(caret.width);
-        let item_x = (caret.x + caret.width).saturating_sub(item_w).max(main.x);
-        let item_y_top = caret.y + caret.height;
-        self.source_control.commit_menu_item_areas.clear();
-        if let Some(t) = crate::widgets::surface::tones(self.theme) {
-            // A raised card with the accent lip, one row taller above and
-            // below than the rows, whose rim falls on the rows' pad cells:
-            // each hit rect is still the row drawn. Icons rest muted; the
-            // row under the pointer lifts, its icon and label with it.
-            let card = Rect {
-                x: item_x,
-                y: item_y_top,
-                width: item_w,
-                height: items.len() as u16 + 2,
-            }
-            .intersection(frame.area());
-            if card.width < 3 || card.height < 3 {
-                return;
-            }
-            let pointer = self.pointer_cell;
-            let buf = frame.buffer_mut();
-            ratatui::widgets::Widget::render(ratatui::widgets::Clear, card, buf);
-            buf.set_style(card, Style::default().bg(t.raised()));
-            crate::widgets::surface::paint_overlay_frame(buf, card, self.theme);
-            for (i, (item, label)) in items.into_iter().enumerate() {
-                let row_y = card.y + 1 + i as u16;
-                if row_y + 1 >= card.bottom() {
-                    break;
-                }
-                let row_rect = Rect::new(card.x, row_y, card.width, 1);
-                let lit = crate::widgets::hover::contains(row_rect, pointer);
-                if lit {
-                    let inner = Rect::new(card.x + 1, row_y, card.width - 2, 1);
-                    buf.set_style(inner, Style::default().bg(t.hover_on(t.raised)));
-                }
-                let (icon_fg, ink) = if lit {
-                    (t.text(), t.strong())
-                } else {
-                    (t.muted(), t.text())
-                };
-                buf.set_string(
-                    card.x + 1,
-                    row_y,
-                    item.icon().to_string(),
-                    Style::default().fg(icon_fg),
-                );
-                buf.set_stringn(
-                    card.x + 3,
-                    row_y,
-                    &label,
-                    usize::from(card.width.saturating_sub(4)),
-                    Style::default().fg(ink),
-                );
-                self.source_control
-                    .commit_menu_item_areas
-                    .push((row_rect, item));
-            }
-            return;
-        }
-        let menu_rect = Rect {
-            x: item_x,
-            y: item_y_top,
-            width: item_w,
-            height: items.len() as u16,
-        };
-        let bg = self.theme.ui(Color::Rgb(0x25, 0x2b, 0x37));
-        let fg = self.theme.ui(Color::White);
-        let style = Style::default().fg(fg).bg(bg);
-        frame.render_widget(ratatui::widgets::Clear, menu_rect);
-        for (i, (item, label)) in items.into_iter().enumerate() {
-            let row_y = item_y_top + i as u16;
-            let row_rect = Rect {
-                x: item_x,
-                y: row_y,
-                width: item_w,
-                height: 1,
-            };
-            for rx in 0..row_rect.width {
-                frame.buffer_mut()[(row_rect.x + rx, row_rect.y)]
-                    .set_symbol(" ")
-                    .set_style(style);
-            }
-            // Leading codicon, colored per action: push glyphs in blue,
-            // diff/compare glyphs in purple, mirroring VS Code's SCM accents.
-            let icon_color = match item {
-                CommitMenuItem::CommitAndPush => self.theme.ui(Color::Rgb(0x9a, 0xa4, 0xb2)),
-                CommitMenuItem::Push | CommitMenuItem::Pull | CommitMenuItem::Sync => {
-                    self.theme.ui(Color::Rgb(0x6c, 0xb6, 0xff))
-                }
-                CommitMenuItem::CheckoutBranch => self.theme.ui(Color::Rgb(0x88, 0xc0, 0xd0)),
-                CommitMenuItem::Stash | CommitMenuItem::StashPop => {
-                    self.theme.ui(Color::Rgb(0xeb, 0xcb, 0x8b))
-                }
-                CommitMenuItem::ViewStagedDiff
-                | CommitMenuItem::ViewPreviousCommitDiff
-                | CommitMenuItem::ViewDefaultBranchDiff => {
-                    self.theme.ui(Color::Rgb(0xc0, 0xa4, 0xf5))
-                }
-            };
-            frame.buffer_mut().set_string(
-                row_rect.x + 1,
-                row_rect.y,
-                item.icon().to_string(),
-                Style::default().fg(icon_color).bg(bg),
-            );
-            frame
-                .buffer_mut()
-                .set_string(row_rect.x + 3, row_rect.y, &label, style);
-            self.source_control
-                .commit_menu_item_areas
-                .push((row_rect, item));
-        }
     }
 
     pub(super) fn dispatch_commit_menu_item(
@@ -855,78 +983,35 @@ impl App {
         let Some(pd) = self.pending_discard.as_ref() else {
             return;
         };
-        let area = frame.area();
-        let width = area.width.saturating_sub(8).clamp(50, 96).min(area.width);
-        let height: u16 = 8;
-        let x = (area.width.saturating_sub(width)) / 2 + area.x;
-        let y = (area.height.saturating_sub(height)) / 2 + area.y;
-        let rect = Rect {
-            x,
-            y,
-            width,
-            height,
+        let title = format!(" {} ", crate::i18n::tr("DISCARD CHANGES?"));
+        let frame_spec = ConfirmFrame {
+            title: &title,
+            accent: self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70)),
+            title_fg: Color::White,
+            height: 8,
+            inset: Inset::Wide,
         };
-        // Clipped to the frame: a terminal narrower or shorter than the
-        // dialog's minimum made a rect outside the buffer, which panics.
-        let rect = rect.intersection(area);
-        let warn = self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70));
-        let block = ratatui::widgets::Block::default()
-            .borders(ratatui::widgets::Borders::ALL)
-            .border_style(Style::default().fg(warn))
-            .style(Style::default().bg(self.theme.ui(Color::Rgb(0x1e, 0x1e, 0x1e))))
-            .title(ratatui::text::Span::styled(
-                format!(" {} ", crate::i18n::tr("DISCARD CHANGES?")),
-                Style::default()
-                    .fg(Color::White)
-                    .bg(warn)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        frame.render_widget(ratatui::widgets::Clear, rect);
-        frame.render_widget(block, rect);
-        let inner = Rect {
-            x: rect.x + 2,
-            y: rect.y + 1,
-            width: rect.width.saturating_sub(4),
-            height: rect.height.saturating_sub(2),
-        };
-        let warn_text = if pd.untracked {
-            crate::i18n::tr("This will permanently delete the file from disk.")
-        } else {
-            crate::i18n::tr("This will overwrite your local changes from HEAD.")
-        };
-        let body = ratatui::text::Text::from(vec![
-            ratatui::text::Line::from(ratatui::text::Span::styled(
-                warn_text,
-                Style::default().fg(self.theme.ui(Color::White)),
-            )),
-            ratatui::text::Line::from(""),
-            ratatui::text::Line::from(ratatui::text::Span::styled(
-                truncate_for_display(&pd.rel_path, inner.width as usize),
-                Style::default().fg(self.theme.ui(Color::Rgb(0xeb, 0xcb, 0x8b))),
-            )),
-            ratatui::text::Line::from(""),
-            ratatui::text::Line::from(vec![
-                ratatui::text::Span::styled(
-                    "[Y]",
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                ),
-                ratatui::text::Span::raw("es, discard   "),
-                ratatui::text::Span::styled(
-                    "[N]",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                ratatui::text::Span::raw("o / Esc"),
-            ]),
-        ]);
-        frame.render_widget(ratatui::widgets::Paragraph::new(body), inner);
-        crate::widgets::approval_popup::paint_warning_card(
-            frame.buffer_mut(),
-            rect,
-            self.theme,
-            warn,
-        );
+        draw_confirm(frame, self.theme, frame_spec, |frame, inner| {
+            let warn_text = if pd.untracked {
+                crate::i18n::tr("This will permanently delete the file from disk.")
+            } else {
+                crate::i18n::tr("This will overwrite your local changes from HEAD.")
+            };
+            let body = ratatui::text::Text::from(vec![
+                ratatui::text::Line::from(ratatui::text::Span::styled(
+                    warn_text,
+                    Style::default().fg(self.theme.ui(Color::White)),
+                )),
+                ratatui::text::Line::from(""),
+                ratatui::text::Line::from(ratatui::text::Span::styled(
+                    truncate_for_display(&pd.rel_path, inner.width as usize),
+                    Style::default().fg(self.theme.ui(Color::Rgb(0xeb, 0xcb, 0x8b))),
+                )),
+                ratatui::text::Line::from(""),
+                yes_no_keys("es, discard"),
+            ]);
+            frame.render_widget(ratatui::widgets::Paragraph::new(body), inner);
+        });
     }
 
     /// Confirmation modal for Revert Hunk: destroys the uncommitted edit
@@ -935,71 +1020,29 @@ impl App {
         let Some(pr) = self.pending_revert_hunk.as_ref() else {
             return;
         };
-        let area = frame.area();
-        let width = area.width.saturating_sub(8).clamp(50, 96).min(area.width);
-        let height: u16 = 8;
-        let x = (area.width.saturating_sub(width)) / 2 + area.x;
-        let y = (area.height.saturating_sub(height)) / 2 + area.y;
-        let rect = Rect {
-            x,
-            y,
-            width,
-            height,
+        let frame_spec = ConfirmFrame {
+            title: " REVERT HUNK? ",
+            accent: self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70)),
+            title_fg: Color::White,
+            height: 8,
+            inset: Inset::Wide,
         };
-        let rect = rect.intersection(area);
-        let warn = self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70));
-        let block = ratatui::widgets::Block::default()
-            .borders(ratatui::widgets::Borders::ALL)
-            .border_style(Style::default().fg(warn))
-            .style(Style::default().bg(self.theme.ui(Color::Rgb(0x1e, 0x1e, 0x1e))))
-            .title(ratatui::text::Span::styled(
-                " REVERT HUNK? ",
-                Style::default()
-                    .fg(Color::White)
-                    .bg(warn)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        frame.render_widget(ratatui::widgets::Clear, rect);
-        frame.render_widget(block, rect);
-        let inner = Rect {
-            x: rect.x + 2,
-            y: rect.y + 1,
-            width: rect.width.saturating_sub(4),
-            height: rect.height.saturating_sub(2),
-        };
-        let body = ratatui::text::Text::from(vec![
-            ratatui::text::Line::from(ratatui::text::Span::styled(
-                "This will undo the change hunk under the cursor on disk.",
-                Style::default().fg(self.theme.ui(Color::White)),
-            )),
-            ratatui::text::Line::from(""),
-            ratatui::text::Line::from(ratatui::text::Span::styled(
-                truncate_for_display(&pr.rel_path, inner.width as usize),
-                Style::default().fg(self.theme.ui(Color::Rgb(0xeb, 0xcb, 0x8b))),
-            )),
-            ratatui::text::Line::from(""),
-            ratatui::text::Line::from(vec![
-                ratatui::text::Span::styled(
-                    "[Y]",
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                ),
-                ratatui::text::Span::raw("es, revert   "),
-                ratatui::text::Span::styled(
-                    "[N]",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                ratatui::text::Span::raw("o / Esc"),
-            ]),
-        ]);
-        frame.render_widget(ratatui::widgets::Paragraph::new(body), inner);
-        crate::widgets::approval_popup::paint_warning_card(
-            frame.buffer_mut(),
-            rect,
-            self.theme,
-            warn,
-        );
+        draw_confirm(frame, self.theme, frame_spec, |frame, inner| {
+            let body = ratatui::text::Text::from(vec![
+                ratatui::text::Line::from(ratatui::text::Span::styled(
+                    "This will undo the change hunk under the cursor on disk.",
+                    Style::default().fg(self.theme.ui(Color::White)),
+                )),
+                ratatui::text::Line::from(""),
+                ratatui::text::Line::from(ratatui::text::Span::styled(
+                    truncate_for_display(&pr.rel_path, inner.width as usize),
+                    Style::default().fg(self.theme.ui(Color::Rgb(0xeb, 0xcb, 0x8b))),
+                )),
+                ratatui::text::Line::from(""),
+                yes_no_keys("es, revert"),
+            ]);
+            frame.render_widget(ratatui::widgets::Paragraph::new(body), inner);
+        });
     }
 
     /// The unsaved-changes prompt in front of a commit or stash (#1438):
@@ -1009,85 +1052,69 @@ impl App {
         let Some(pending) = self.pending_unsaved_scm.as_ref() else {
             return;
         };
-        let area = frame.area();
-        let width = area.width.saturating_sub(8).clamp(50, 96).min(area.width);
-        let height: u16 = 8;
-        let rect = Rect {
-            x: (area.width.saturating_sub(width)) / 2 + area.x,
-            y: (area.height.saturating_sub(height)) / 2 + area.y,
-            width,
-            height,
-        };
-        let rect = rect.intersection(area);
         let accent = self.theme.ui(Color::Rgb(0xe5, 0xc0, 0x7b));
-        let verb = pending.op.verb();
-        let block = ratatui::widgets::Block::default()
-            .borders(ratatui::widgets::Borders::ALL)
-            .border_style(Style::default().fg(accent))
-            .style(Style::default().bg(self.theme.ui(Color::Rgb(0x1e, 0x1e, 0x1e))))
-            .title(ratatui::text::Span::styled(
-                format!(" {} ", crate::i18n::tr("UNSAVED CHANGES")),
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(accent)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        frame.render_widget(ratatui::widgets::Clear, rect);
-        frame.render_widget(block, rect);
-        let inner = Rect {
-            x: rect.x + 2,
-            y: rect.y + 1,
-            width: rect.width.saturating_sub(4),
-            height: rect.height.saturating_sub(2),
-        };
-        let n = pending.files.len();
-        let names: Vec<String> = pending
-            .files
-            .iter()
-            .map(|p| {
-                p.strip_prefix(&pending.root)
-                    .unwrap_or(p)
-                    .display()
-                    .to_string()
-            })
-            .collect();
-        let white = Style::default().fg(self.theme.ui(Color::White));
-        let dim = Style::default().fg(self.theme.ui(Color::Rgb(0x9a, 0xa4, 0xb8)));
-        let key = Style::default().fg(accent).add_modifier(Modifier::BOLD);
-        let body = ratatui::text::Text::from(vec![
-            ratatui::text::Line::from(ratatui::text::Span::styled(
-                format!(
-                    "{n} file{} {} unsaved changes: {}",
-                    if n == 1 { "" } else { "s" },
-                    if n == 1 { "has" } else { "have" },
-                    names.join(", ")
-                ),
-                white,
-            )),
-            ratatui::text::Line::from(ratatui::text::Span::styled(
-                format!("{verb} records the files on disk, without these edits."),
-                dim,
-            )),
-            ratatui::text::Line::from(""),
-            ratatui::text::Line::from(vec![
-                ratatui::text::Span::styled("[S]", key),
-                ratatui::text::Span::raw(format!(" Save All & {verb}   ")),
-                ratatui::text::Span::styled("[C]", key),
-                ratatui::text::Span::raw(format!(" {verb} Anyway   ")),
-                ratatui::text::Span::styled("[Esc]", key),
-                ratatui::text::Span::raw(" Cancel"),
-            ]),
-        ]);
-        frame.render_widget(
-            ratatui::widgets::Paragraph::new(body).wrap(ratatui::widgets::Wrap { trim: false }),
-            inner,
-        );
-        crate::widgets::approval_popup::paint_warning_card(
-            frame.buffer_mut(),
-            rect,
-            self.theme,
+        let title = format!(" {} ", crate::i18n::tr("UNSAVED CHANGES"));
+        let frame_spec = ConfirmFrame {
+            title: &title,
             accent,
-        );
+            title_fg: Color::Black,
+            height: if pending.staged_only { 10 } else { 8 },
+            inset: Inset::Wide,
+        };
+        let verb = pending.op.verb();
+        draw_confirm(frame, self.theme, frame_spec, |frame, inner| {
+            let n = pending.files.len();
+            let names: Vec<String> = pending
+                .files
+                .iter()
+                .map(|p| {
+                    p.strip_prefix(&pending.root)
+                        .unwrap_or(p)
+                        .display()
+                        .to_string()
+                })
+                .collect();
+            let white = Style::default().fg(self.theme.ui(Color::White));
+            let dim = Style::default().fg(self.theme.ui(Color::Rgb(0x9a, 0xa4, 0xb8)));
+            let key = Style::default().fg(accent).add_modifier(Modifier::BOLD);
+            let body = ratatui::text::Text::from(vec![
+                ratatui::text::Line::from(ratatui::text::Span::styled(
+                    format!(
+                        "{n} file{} {} unsaved changes: {}",
+                        if n == 1 { "" } else { "s" },
+                        if n == 1 { "has" } else { "have" },
+                        names.join(", ")
+                    ),
+                    white,
+                )),
+                ratatui::text::Line::from(ratatui::text::Span::styled(
+                    // Read from the last status poll, and the commit reads the
+                    // index itself, so this says what holds either way.
+                    if pending.staged_only {
+                        format!(
+                            "Saving does not stage. While anything is staged, {verb} takes only \
+                             that, and these edits stay in Changes."
+                        )
+                    } else {
+                        format!("{verb} records the files on disk, without these edits.")
+                    },
+                    dim,
+                )),
+                ratatui::text::Line::from(""),
+                ratatui::text::Line::from(vec![
+                    ratatui::text::Span::styled("[S]", key),
+                    ratatui::text::Span::raw(format!(" Save All & {verb}   ")),
+                    ratatui::text::Span::styled("[C]", key),
+                    ratatui::text::Span::raw(format!(" {verb} Anyway   ")),
+                    ratatui::text::Span::styled("[Esc]", key),
+                    ratatui::text::Span::raw(" Cancel"),
+                ]),
+            ]);
+            frame.render_widget(
+                ratatui::widgets::Paragraph::new(body).wrap(ratatui::widgets::Wrap { trim: false }),
+                inner,
+            );
+        });
     }
 
     /// Confirmation modal for "Discard All Changes" — reverts every tracked
@@ -1096,64 +1123,24 @@ impl App {
         if !self.pending_discard_all {
             return;
         }
-        let area = frame.area();
-        let width = area.width.saturating_sub(8).clamp(50, 96).min(area.width);
-        let height: u16 = 7;
-        let rect = Rect {
-            x: (area.width.saturating_sub(width)) / 2 + area.x,
-            y: (area.height.saturating_sub(height)) / 2 + area.y,
-            width,
-            height,
+        let frame_spec = ConfirmFrame {
+            title: " DISCARD ALL CHANGES? ",
+            accent: self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70)),
+            title_fg: Color::White,
+            height: 7,
+            inset: Inset::Wide,
         };
-        let rect = rect.intersection(area);
-        let warn = self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70));
-        let block = ratatui::widgets::Block::default()
-            .borders(ratatui::widgets::Borders::ALL)
-            .border_style(Style::default().fg(warn))
-            .style(Style::default().bg(self.theme.ui(Color::Rgb(0x1e, 0x1e, 0x1e))))
-            .title(ratatui::text::Span::styled(
-                " DISCARD ALL CHANGES? ",
-                Style::default()
-                    .fg(Color::White)
-                    .bg(warn)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        frame.render_widget(ratatui::widgets::Clear, rect);
-        frame.render_widget(block, rect);
-        let inner = Rect {
-            x: rect.x + 2,
-            y: rect.y + 1,
-            width: rect.width.saturating_sub(4),
-            height: rect.height.saturating_sub(2),
-        };
-        let body = ratatui::text::Text::from(vec![
-            ratatui::text::Line::from(ratatui::text::Span::styled(
-                "This reverts every tracked file to HEAD. Untracked files are kept.",
-                Style::default().fg(self.theme.ui(Color::White)),
-            )),
-            ratatui::text::Line::from(""),
-            ratatui::text::Line::from(vec![
-                ratatui::text::Span::styled(
-                    "[Y]",
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                ),
-                ratatui::text::Span::raw("es, discard all   "),
-                ratatui::text::Span::styled(
-                    "[N]",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                ratatui::text::Span::raw("o / Esc"),
-            ]),
-        ]);
-        frame.render_widget(ratatui::widgets::Paragraph::new(body), inner);
-        crate::widgets::approval_popup::paint_warning_card(
-            frame.buffer_mut(),
-            rect,
-            self.theme,
-            warn,
-        );
+        draw_confirm(frame, self.theme, frame_spec, |frame, inner| {
+            let body = ratatui::text::Text::from(vec![
+                ratatui::text::Line::from(ratatui::text::Span::styled(
+                    "This reverts every tracked file to HEAD. Untracked files are kept.",
+                    Style::default().fg(self.theme.ui(Color::White)),
+                )),
+                ratatui::text::Line::from(""),
+                yes_no_keys("es, discard all"),
+            ]);
+            frame.render_widget(ratatui::widgets::Paragraph::new(body), inner);
+        });
     }
 
     /// Confirmation modal for Drop Stash (#1128), in the Discard All style.
@@ -1163,69 +1150,29 @@ impl App {
         let Some(pending) = &self.pending_stash_drop else {
             return;
         };
-        let area = frame.area();
-        let width = area.width.saturating_sub(8).clamp(50, 96).min(area.width);
-        let height: u16 = 8;
-        let rect = Rect {
-            x: (area.width.saturating_sub(width)) / 2 + area.x,
-            y: (area.height.saturating_sub(height)) / 2 + area.y,
-            width,
-            height,
+        let frame_spec = ConfirmFrame {
+            title: " DROP STASH? ",
+            accent: self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70)),
+            title_fg: Color::White,
+            height: 8,
+            inset: Inset::Wide,
         };
-        let rect = rect.intersection(area);
-        let warn = self.theme.ui(Color::Rgb(0xe7, 0x70, 0x70));
-        let block = ratatui::widgets::Block::default()
-            .borders(ratatui::widgets::Borders::ALL)
-            .border_style(Style::default().fg(warn))
-            .style(Style::default().bg(self.theme.ui(Color::Rgb(0x1e, 0x1e, 0x1e))))
-            .title(ratatui::text::Span::styled(
-                " DROP STASH? ",
-                Style::default()
-                    .fg(Color::White)
-                    .bg(warn)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        frame.render_widget(ratatui::widgets::Clear, rect);
-        frame.render_widget(block, rect);
-        let inner = Rect {
-            x: rect.x + 2,
-            y: rect.y + 1,
-            width: rect.width.saturating_sub(4),
-            height: rect.height.saturating_sub(2),
-        };
-        let white = Style::default().fg(self.theme.ui(Color::White));
-        let body = ratatui::text::Text::from(vec![
-            ratatui::text::Line::from(ratatui::text::Span::styled(
-                pending.label.as_str(),
-                white.add_modifier(Modifier::BOLD),
-            )),
-            ratatui::text::Line::from(ratatui::text::Span::styled(
-                "This permanently deletes the stash.",
-                white,
-            )),
-            ratatui::text::Line::from(""),
-            ratatui::text::Line::from(vec![
-                ratatui::text::Span::styled(
-                    "[Y]",
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                ),
-                ratatui::text::Span::raw("es, drop it   "),
-                ratatui::text::Span::styled(
-                    "[N]",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                ratatui::text::Span::raw("o / Esc"),
-            ]),
-        ]);
-        frame.render_widget(ratatui::widgets::Paragraph::new(body), inner);
-        crate::widgets::approval_popup::paint_warning_card(
-            frame.buffer_mut(),
-            rect,
-            self.theme,
-            warn,
-        );
+        draw_confirm(frame, self.theme, frame_spec, |frame, inner| {
+            let white = Style::default().fg(self.theme.ui(Color::White));
+            let body = ratatui::text::Text::from(vec![
+                ratatui::text::Line::from(ratatui::text::Span::styled(
+                    pending.label.as_str(),
+                    white.add_modifier(Modifier::BOLD),
+                )),
+                ratatui::text::Line::from(ratatui::text::Span::styled(
+                    "This permanently deletes the stash.",
+                    white,
+                )),
+                ratatui::text::Line::from(""),
+                yes_no_keys("es, drop it"),
+            ]);
+            frame.render_widget(ratatui::widgets::Paragraph::new(body), inner);
+        });
     }
 
     pub(super) fn handle_source_control_key(&mut self, key: KeyEvent) {
@@ -1260,9 +1207,13 @@ impl App {
             self.stage_selected_source_control_entries();
             return;
         }
-        if self.source_control.list_focused {
-            self.handle_source_control_list_key(key);
-            return;
+        self.source_control.settle_keys();
+        match self.source_control.keys {
+            KeyStop::Repositories => return self.handle_repositories_key(key),
+            KeyStop::Commits => return self.handle_commit_graph_key(key),
+            KeyStop::List => return self.handle_source_control_list_key(key),
+            KeyStop::Card => return self.handle_card_key(key),
+            KeyStop::Message => {}
         }
         if is_clipboard_paste_key(key) {
             if let Some(text) = self.clipboard_text() {
@@ -1323,9 +1274,11 @@ impl App {
                     self.source_control.scroll_down(1);
                 }
             }
-            KeyCode::Tab => {
-                self.source_control.focus_list();
-            }
+            // Tab steps to the change list, or past an empty one to COMMITS
+            // (#871), so a clean repository still reaches its history;
+            // Shift+Tab goes back up to REPOSITORIES, or round to COMMITS.
+            KeyCode::Tab => self.step_source_control_keys(true),
+            KeyCode::BackTab => self.step_source_control_keys(false),
             // Shift/Alt+Enter start a new message line (the commit body),
             // VS Code's multi-line SCM input; plain Enter commits.
             KeyCode::Enter
@@ -1367,8 +1320,29 @@ impl App {
             .is_some_and(|e| e.kind.section() == crate::git::ChangeSection::Staged);
         let sc = &mut self.source_control;
         match (key.code, selected) {
-            (KeyCode::Tab | KeyCode::BackTab, _) => sc.list_focused = false,
-            (KeyCode::Up, _) => sc.list_focused = sc.move_selection(true),
+            // Source Control's Tab stops, in VS Code's order (#871): the
+            // message box, the change list, COMMITS, and round again.
+            (KeyCode::BackTab, _) => self.step_source_control_keys(false),
+            (KeyCode::Tab, _) => self.step_source_control_keys(true),
+            (KeyCode::Char('r'), _) => self.refresh_source_control_from_key(),
+            (KeyCode::Up | KeyCode::Down, _) if key.modifiers == KeyModifiers::SHIFT => {
+                let n = sc.extend_selection(key.code == KeyCode::Up);
+                self.say_changes_selected(n);
+            }
+            // S and U take every selected row (#3280): each acts on the ones
+            // it can, so a selection across both sections stages or unstages
+            // its own part.
+            (KeyCode::Char(' ' | 's'), Some(idx)) if sc.acts_on_selection(idx) => {
+                self.stage_selected_source_control_entries()
+            }
+            (KeyCode::Char('u'), Some(idx)) if sc.acts_on_selection(idx) => {
+                self.unstage_selected_source_control_entries()
+            }
+            (KeyCode::Up, _) => {
+                if !sc.move_selection(true) {
+                    sc.keys = KeyStop::Message;
+                }
+            }
             (KeyCode::Down, _) => {
                 sc.move_selection(false);
             }
@@ -1382,6 +1356,395 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// *Git: Open Changes*, *Stage Changes*, *Unstage Changes* and *Discard
+    /// Changes* (#871). While Source Control's change list has the keys they
+    /// do what its own `Enter`, `S`, `U` and `D` do to the selected row,
+    /// which are their shortcuts; anywhere else they act on the open file
+    /// (a diff tab's file), as VS Code's do, once a fresh read of the
+    /// repository's changes lands ([`Self::drain_git_file_lookup`]). A file
+    /// with a row in each section gives Unstage its Staged row and the
+    /// others its Changes row.
+    pub(super) fn git_file_command(&mut self, command: GitFileCommand) {
+        if self.focus == Pane::Tree
+            && self.sidebar_view == SidebarView::SourceControl
+            && self.source_control.keys == KeyStop::List
+        {
+            let key = KeyEvent::new(command.key(), KeyModifiers::NONE);
+            self.handle_source_control_list_key(key);
+            return;
+        }
+        let Some(path) = self.open_file_path() else {
+            self.status = String::from("No file is open");
+            return;
+        };
+        let folder = self.active_scm_root.clone();
+        // One at a time, in the order they were run: each reads the changes
+        // after the one before it has acted, so Stage then Unstage sees
+        // what Stage staged. Every command joins the back of the line, and
+        // the line starts its head, so a command run while an earlier one
+        // waits (behind a discard's question, say) never jumps ahead of it.
+        self.git_file_queue.push_back((command, path, folder));
+        self.start_next_git_file_command();
+    }
+
+    /// Read `folder`'s repository's changes off the UI thread for
+    /// `command` on `path`; [`Self::drain_git_file_lookup`] finishes it.
+    fn start_git_file_lookup(&mut self, command: GitFileCommand, path: PathBuf, folder: PathBuf) {
+        let root = self
+            .git_worker_for_root(&folder)
+            .status()
+            .repo_root
+            .clone()
+            .unwrap_or_else(|| folder.clone());
+        let job = crate::jobs::Job::spawn("git-file-command", crate::jobs::Start::Now, move || {
+            (crate::git::query(&root), crate::git::query_changes(&root))
+        });
+        match job {
+            Ok(job) => {
+                self.status = String::from("Git: reading changes\u{2026}");
+                self.git_file_lookup = Some(GitFileLookup {
+                    command,
+                    path,
+                    folder,
+                    job,
+                });
+            }
+            Err(e) => self.status = format!("Could not read the changes: {e}"),
+        }
+    }
+
+    /// The file the open tab shows: a diff tab's file, the old side of a
+    /// deletion (whose new side is `/dev/null`), else the editor's file. A
+    /// deletion's view names its file relative to the repository.
+    fn open_file_path(&self) -> Option<PathBuf> {
+        let diff_file = self.editor.diff.as_ref().map(|d| {
+            if d.right_path == Path::new("/dev/null") {
+                d.left_path.clone()
+            } else {
+                d.right_path.clone()
+            }
+        });
+        let path = diff_file.or_else(|| self.editor.path.clone())?;
+        Some(if path.is_relative() {
+            self.scm_root().join(path)
+        } else {
+            path
+        })
+    }
+
+    /// Finish a *Git: … Changes* command once its read of the changes has
+    /// landed: show the fresh list and act on the open file's row. True
+    /// when something changed on screen.
+    pub(super) fn drain_git_file_lookup(&mut self) -> bool {
+        // A discard asking first holds every command: one whose read is in
+        // flight goes back to the front of the line and reads again once
+        // the question is answered, so it neither replaces the file the
+        // question is about nor acts behind it on what the read saw before
+        // the answer.
+        if self.pending_discard.is_some() {
+            if let Some(lookup) = self.git_file_lookup.take() {
+                self.git_file_queue
+                    .push_front((lookup.command, lookup.path, lookup.folder));
+            }
+            return false;
+        }
+        let started = self.start_next_git_file_command();
+        let reply = match self.git_file_lookup.as_ref().map(|l| l.job.poll()) {
+            None | Some(crate::jobs::Poll::Pending) => return started,
+            Some(crate::jobs::Poll::Done(reply)) => Some(reply),
+            // Its thread crashed, and the crash notice said so.
+            Some(crate::jobs::Poll::Died) => None,
+        };
+        let Some(lookup) = self.git_file_lookup.take() else {
+            return started;
+        };
+        self.finish_git_file_lookup(lookup, reply);
+        self.start_next_git_file_command();
+        true
+    }
+
+    /// Start the next waiting *Git: … Changes* command, unless one is still
+    /// reading or a discard is asking first: a command that ran meanwhile
+    /// would act behind the question, and a second Discard would replace
+    /// the file the open question is about. The queue moves on once the
+    /// question is answered either way. True when one started.
+    fn start_next_git_file_command(&mut self) -> bool {
+        if self.git_file_lookup.is_some() || self.pending_discard.is_some() {
+            return false;
+        }
+        let Some((command, path, folder)) = self.git_file_queue.pop_front() else {
+            return false;
+        };
+        self.start_git_file_lookup(command, path, folder);
+        true
+    }
+
+    /// Act on the open file's row in the changes `reply` read, against the
+    /// repository root that read found: before git's first status lands the
+    /// app's own idea of the root is the workspace folder, which for a
+    /// folder inside a repository is not where git's paths start.
+    fn finish_git_file_lookup(
+        &mut self,
+        lookup: GitFileLookup,
+        reply: Option<(crate::git::GitStatus, Vec<crate::git::ChangeEntry>)>,
+    ) {
+        let Some((status, entries)) = reply else {
+            self.status = String::from("Could not read the changes");
+            return;
+        };
+        if lookup.folder != self.active_scm_root {
+            self.status =
+                String::from("Git: cancelled: Source Control moved to another repository");
+            return;
+        }
+        let root = status.repo_root.clone().unwrap_or(lookup.folder);
+        let Some(rel) = relative_to_repo(&lookup.path, &root) else {
+            self.status = format!("{} is outside the repository", lookup.path.display());
+            return;
+        };
+        self.source_control.set_status(status, entries);
+        let Some(idx) = self.change_row_for(lookup.command, &rel) else {
+            return;
+        };
+        match lookup.command {
+            GitFileCommand::Open => self.open_source_control_entry_in(&root, idx),
+            GitFileCommand::Stage => self.stage_source_control_entry_in(&root, idx),
+            GitFileCommand::Unstage => self.unstage_source_control_entry_in(&root, idx),
+            GitFileCommand::Discard => self.request_discard_source_control_entry_in(&root, idx),
+        }
+    }
+
+    /// The change list's row for `rel` that `command` acts on, or `None`
+    /// with the status line saying why.
+    fn change_row_for(&mut self, command: GitFileCommand, rel: &str) -> Option<usize> {
+        use crate::git::ChangeSection;
+        let rows: Vec<(usize, bool)> = self
+            .source_control
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.path == rel)
+            .map(|(i, e)| (i, e.kind.section() == ChangeSection::Staged))
+            .collect();
+        let staged = rows.iter().find(|(_, staged)| *staged).map(|(i, _)| *i);
+        let changed = rows.iter().find(|(_, staged)| !*staged).map(|(i, _)| *i);
+        let row = match command {
+            GitFileCommand::Unstage => staged,
+            GitFileCommand::Stage => changed,
+            GitFileCommand::Open | GitFileCommand::Discard => changed.or(staged),
+        };
+        if row.is_none() {
+            self.status = match (command, rows.is_empty()) {
+                (_, true) => format!("No changes in {rel}"),
+                (GitFileCommand::Unstage, false) => format!("No staged changes in {rel}"),
+                _ => format!("No unstaged changes in {rel}"),
+            };
+        }
+        row
+    }
+
+    /// Tab (`forward`) or Shift+Tab in Source Control (#871): the keys go
+    /// to the next of the view's stops on screen, in VS Code's order
+    /// (REPOSITORIES, the message box, the change list, COMMITS; or with no
+    /// repository, REPOSITORIES and the card's buttons), round again past
+    /// either end.
+    pub(super) fn step_source_control_keys(&mut self, forward: bool) {
+        match self.source_control.next_stop(forward) {
+            KeyStop::Repositories => self.source_control.focus_repositories(),
+            KeyStop::Message => self.source_control.keys = KeyStop::Message,
+            KeyStop::List => {
+                self.source_control.focus_list();
+            }
+            KeyStop::Commits => self.focus_commit_graph(),
+            KeyStop::Card => self.source_control.focus_card(forward),
+        }
+    }
+
+    /// Show the repository of workspace folder `root` in Source Control,
+    /// pinned there (#161) until the focus next crosses folders: what a
+    /// click on its REPOSITORIES row, or Enter on it, does.
+    pub(super) fn pin_scm_repository(&mut self, root: PathBuf) {
+        self.scm_pin = Some(root.clone());
+        self.seed_active_scm(root);
+    }
+
+    /// A key while REPOSITORIES has the keys (#871): the arrows, Home and
+    /// End move its keyboard row, Enter or Space shows that row's
+    /// repository, R refreshes, and Tab / Shift+Tab go on to the message
+    /// box (or the card) / back round to COMMITS.
+    pub(super) fn handle_repositories_key(&mut self, key: KeyEvent) {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            return;
+        }
+        let sc = &mut self.source_control;
+        match key.code {
+            KeyCode::Tab => self.step_source_control_keys(true),
+            KeyCode::BackTab => self.step_source_control_keys(false),
+            KeyCode::Up => sc.move_repo_cursor(-1),
+            KeyCode::Down => sc.move_repo_cursor(1),
+            KeyCode::Home => sc.repo_cursor = 0,
+            KeyCode::End => sc.move_repo_cursor(isize::MAX),
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(root) = sc.repo_under_cursor().map(|r| r.workspace_root.clone()) {
+                    self.pin_scm_repository(root);
+                }
+            }
+            KeyCode::Char('r' | 'R') => self.refresh_source_control_from_key(),
+            _ => {}
+        }
+    }
+
+    /// A key while the no-repository card has the keys (#871): Tab and
+    /// Shift+Tab walk its buttons and then go on round the view, Up and
+    /// Down walk the buttons, Enter or Space presses the one with the
+    /// keys, and R refreshes.
+    pub(super) fn handle_card_key(&mut self, key: KeyEvent) {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            return;
+        }
+        let sc = &mut self.source_control;
+        match key.code {
+            KeyCode::Tab => {
+                if !sc.move_card_button(true) {
+                    self.step_source_control_keys(true);
+                }
+            }
+            KeyCode::BackTab => {
+                if !sc.move_card_button(false) {
+                    self.step_source_control_keys(false);
+                }
+            }
+            KeyCode::Up => {
+                sc.move_card_button(false);
+            }
+            KeyCode::Down => {
+                sc.move_card_button(true);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => match sc.keyed_card_button() {
+                Some(CardButton::Initialize) => self.initialize_repository(),
+                Some(CardButton::Open(repo)) => self.change_workspace_root(repo),
+                None => {}
+            },
+            KeyCode::Char('r' | 'R') => self.refresh_source_control_from_key(),
+            _ => {}
+        }
+    }
+
+    /// Git: Initialize Repository from the Command Palette (#871): what the
+    /// no-repository card's button does, which itself refuses a folder
+    /// inside a repository. In one whose subfolders are repositories (where
+    /// the card offers only their Open, as `git init` would wrap them), a
+    /// line says why not.
+    pub(super) fn initialize_repository_command(&mut self) {
+        let folder = self.active_scm_root.clone();
+        if !crate::git::child_repos(&folder).is_empty() {
+            self.status = format!(
+                "{} holds repositories in its subfolders: open one from Source Control",
+                folder.display()
+            );
+            return;
+        }
+        self.initialize_repository();
+    }
+
+    /// COMMITS takes the keys (#871), its first row picked when none is.
+    pub(super) fn focus_commit_graph(&mut self) {
+        self.source_control.keys = KeyStop::Commits;
+        if self.commit_graph.selected_commit().is_none() {
+            self.commit_graph.select(0);
+        }
+    }
+
+    /// Git: Refresh (`R` in Source Control's lists, #871): what the header's
+    /// refresh button does.
+    pub(super) fn refresh_source_control_from_key(&mut self) {
+        self.source_control.commit_feedback = None;
+        self.source_control.commit_feedback_is_error = false;
+        self.refresh_source_control();
+        self.status = String::from("Refreshed Source Control");
+    }
+
+    /// A key while COMMITS has the keys (#871): the arrows, Home / End and
+    /// PageUp / PageDown pick a commit, Enter opens its changes, Left and
+    /// Right collapse and expand the section, R refreshes, and Tab /
+    /// Shift+Tab go on to the message box / back to the change list.
+    pub(super) fn handle_commit_graph_key(&mut self, key: KeyEvent) {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            return;
+        }
+        let graph = &mut self.commit_graph;
+        let open = !graph.collapsed;
+        match key.code {
+            // On round to REPOSITORIES or the message box; back to the
+            // change list, or past an empty one to the message box.
+            KeyCode::Tab => self.step_source_control_keys(true),
+            KeyCode::BackTab => self.step_source_control_keys(false),
+            KeyCode::Up if open => graph.move_selection(-1),
+            KeyCode::Down if open => graph.move_selection(1),
+            KeyCode::PageUp if open => {
+                let page = graph.page() as isize;
+                graph.move_selection(-page);
+            }
+            KeyCode::PageDown if open => {
+                let page = graph.page() as isize;
+                graph.move_selection(page);
+            }
+            KeyCode::Home if open => graph.select(0),
+            KeyCode::End if open => {
+                let last = graph.last_row();
+                graph.select(last);
+            }
+            KeyCode::Left if open => graph.toggle_collapse(),
+            KeyCode::Right if !open => graph.toggle_collapse(),
+            KeyCode::Enter if open => {
+                if let Some((hash, short)) = graph
+                    .selected_commit()
+                    .map(|c| (c.hash.clone(), c.short_hash.clone()))
+                {
+                    self.open_commit_patch(&hash, &short);
+                }
+            }
+            KeyCode::Char('r' | 'R') => self.refresh_source_control_from_key(),
+            _ => {}
+        }
+    }
+
+    /// A workspace switch's part for Source Control: the git side
+    /// collapses to the new primary root (#149). The secondary workers go
+    /// with their roots, the active repository is `root`, and the
+    /// per-repository HEAD markers start over. The worker is rebound before
+    /// any query, or the next status request ran against the root captured
+    /// at start and the panel kept reporting the old repository's state, or
+    /// "no repo", after a Make Root into a real git tree. Until the new
+    /// root's status lands, the card the old one may have left does not
+    /// take the keys (#871), and the line under the commit box, which told
+    /// the old repository's last commit, push or pull, is empty (#2901). The
+    /// old repository's graph goes before the refresh refetches it for
+    /// `root`; a reply still in flight for the old root is dropped by the
+    /// drain's root tag.
+    pub(super) fn rebind_source_control(&mut self, root: &Path) {
+        self.git_extra.clear();
+        self.active_scm_root = root.to_path_buf();
+        self.git_head_oids.clear();
+        self.git.bypass_debounce();
+        self.git.set_root(root.to_path_buf());
+        self.source_control.status_known = false;
+        self.source_control.commit_feedback = None;
+        self.source_control.commit_feedback_is_error = false;
+        self.refresh_git_status_debounced();
+        self.commit_graph.clear();
+        self.refresh_source_control();
     }
 
     pub(super) fn refresh_source_control(&mut self) {
@@ -1421,7 +1784,7 @@ impl App {
                 Some(spec) => crate::git::branch_history_range(&root, spec, 400),
                 None => crate::git::commit_graph(&root, 400),
             };
-            let rows = crate::widgets::commit_graph::layout_graph(commits);
+            let rows = crate::git::layout_graph(commits);
             (root, revspec, rows)
         });
         match job {
@@ -1464,8 +1827,13 @@ impl App {
             let result = crate::git::show_commit(&root, &hash);
             Box::new(move |app: &mut App| match result {
                 Ok(text) => {
+                    // The diff viewer, as every other git diff opens in: as
+                    // plain text the patch had no colour at all (#3264).
                     let label = format!("commit {short_hash}");
-                    match app.editor.open_text_buffer(Path::new(&label), &text) {
+                    match app
+                        .editor
+                        .open_git_diff_side_by_side(Path::new(&label), &text)
+                    {
                         Ok(()) => {
                             app.focus_pane(Pane::Editor);
                             app.sync_open_file_poll_mtime();
@@ -1487,6 +1855,47 @@ impl App {
     /// (Deleted). Selection state on the panel updates so the user can
     /// see which entry the editor is bound to.
     pub fn open_source_control_entry(&mut self, entry_idx: usize) {
+        let root = self.scm_root();
+        self.open_source_control_entry_in(&root, entry_idx);
+    }
+
+    /// The diff a Staged Changes row opens (#3307): `rel` in HEAD against
+    /// its staged version. Returns whether it opened.
+    fn open_staged_diff(&mut self, root: &Path, rel: &str, abs: &Path) -> bool {
+        let enc = self.open_tab_encoding(abs);
+        let texts = match head_and_index_texts(root, rel, enc) {
+            Ok(texts) => texts,
+            Err(e) => {
+                let why = self.git_error_line("show staged", &e);
+                self.status = format!("Could not read the staged version: {why}");
+                return false;
+            }
+        };
+        let label = PathBuf::from(format!("{rel} (HEAD)"));
+        match self
+            .editor
+            .open_head_diff_with_texts(label, &texts.0, &texts.1, abs, false, false)
+        {
+            Ok(()) => {
+                self.tag_open_diff(crate::widgets::diff::DiffSource::HeadVsIndex {
+                    root: root.to_path_buf(),
+                    rel: rel.to_string(),
+                });
+                if let Some(diff) = self.editor.diff.as_mut() {
+                    diff.text_encoding = enc;
+                }
+                true
+            }
+            Err(e) => {
+                self.status = format!("Diff failed: {e}");
+                false
+            }
+        }
+    }
+
+    /// [`Self::open_source_control_entry`] for the repository at
+    /// `scm_root`.
+    pub(super) fn open_source_control_entry_in(&mut self, scm_root: &Path, entry_idx: usize) {
         use crate::git::ChangeKind;
         let Some(entry) = self.source_control.entries.get(entry_idx).cloned() else {
             return;
@@ -1494,7 +1903,6 @@ impl App {
         self.source_control.selected_change = Some(entry_idx);
         // Porcelain paths are toplevel-relative (#139): join and HEAD-read
         // against the repo root, never the workspace root.
-        let scm_root = self.scm_root();
         let abs = scm_root.join(&entry.path);
         let opened = match entry.kind {
             // A conflicted entry opens the three-way MERGE EDITOR (#253)
@@ -1535,9 +1943,9 @@ impl App {
             // HEAD:lib` is "bad object"): show what moved in it, read-only,
             // the way a commit's patch opens (#1235).
             ChangeKind::Modified | ChangeKind::StagedModified
-                if crate::git::is_submodule(&scm_root, &entry.path) =>
+                if crate::git::is_submodule(scm_root, &entry.path) =>
             {
-                match crate::git::submodule_diff(&scm_root, &entry.path) {
+                match crate::git::submodule_diff(scm_root, &entry.path) {
                     Ok(text) => {
                         let label = format!("{} (submodule)", entry.path);
                         match self.editor.open_text_buffer(Path::new(&label), &text) {
@@ -1557,12 +1965,15 @@ impl App {
                     }
                 }
             }
-            ChangeKind::Modified | ChangeKind::StagedModified => {
+            // A staged row is what a commit takes: HEAD against the index, and
+            // not the file, which may hold later edits (#3307).
+            ChangeKind::StagedModified => self.open_staged_diff(scm_root, &entry.path, &abs),
+            ChangeKind::Modified => {
                 // Both sides decoded the way the file's open tab decodes it,
                 // so a windows-1252 or UTF-16 file diffs too (#1242).
                 let enc = self.open_tab_encoding(&abs);
                 let texts =
-                    crate::git::read_bytes_at_head(&scm_root, &entry.path).and_then(|head| {
+                    crate::git::read_bytes_at_head(scm_root, &entry.path).and_then(|head| {
                         let working = std::fs::read(&abs).map_err(|e| e.to_string())?;
                         let decode = |b: &[u8]| crate::widgets::editor::decode_blob(b, enc);
                         decode(&head)
@@ -1619,7 +2030,7 @@ impl App {
                 // blob as a one-sided unified diff so every removed
                 // line is visible in red, matching `git diff` output
                 // for a deletion.
-                match crate::git::read_file_at_head(&scm_root, &entry.path) {
+                match crate::git::read_file_at_head(scm_root, &entry.path) {
                     Ok(head_text) => {
                         let label = std::path::PathBuf::from(&entry.path);
                         match self.editor.open_deleted_diff_with_text(&label, &head_text) {
@@ -1657,18 +2068,32 @@ impl App {
         }
     }
 
+    /// The card's Initialize Repository: `git init` in the folder Source
+    /// Control shows, which with several folders open is the focused
+    /// file's, not the first (#2734).
     pub(super) fn initialize_repository(&mut self) {
-        match std::process::Command::new("git")
-            .arg("-C")
-            .arg(&self.tree.root)
+        let folder = self.active_scm_root.clone();
+        // Asked of git itself, right before acting: Source Control's own
+        // status may not have arrived yet, or be the last folder's, and
+        // `git init` inside a repository nests a new one in it (#871).
+        let inside = crate::git::Git::new()
+            .at(&folder)
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .into_command()
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if inside {
+            self.status = format!("{} is already in a Git repository", folder.display());
+            return;
+        }
+        match crate::git::Git::new()
+            .at(&folder)
             .arg("init")
+            .into_command()
             .output()
         {
             Ok(out) if out.status.success() => {
-                self.status = format!(
-                    "Initialized empty Git repository in {}",
-                    self.tree.root.display()
-                );
+                self.status = format!("Initialized empty Git repository in {}", folder.display());
                 self.active_git_bypass_debounce();
                 self.refresh_git_status_debounced();
                 self.refresh_source_control();
@@ -1682,6 +2107,48 @@ impl App {
                 self.status = format!("git init failed: {e}");
             }
         }
+    }
+
+    /// Say how many changes are selected, and what to press (#3280).
+    pub(super) fn say_changes_selected(&mut self, n: usize) {
+        self.status = match n {
+            0 => String::from("No change selected"),
+            1 => String::from("1 change selected"),
+            n => format!("{n} changes selected: S stages them, U unstages them"),
+        };
+    }
+
+    /// Unstage the staged rows of the selection, and leave its other rows
+    /// and every unselected file as they are (#3280).
+    pub(super) fn unstage_selected_source_control_entries(&mut self) {
+        if self.repo_git_busy() {
+            return;
+        }
+        let sc = &self.source_control;
+        let paths: Vec<String> = sc
+            .multi_selection
+            .iter()
+            .filter_map(|&i| sc.entries.get(i))
+            .filter(|e| e.kind.section() == crate::git::ChangeSection::Staged)
+            .map(|e| e.path.clone())
+            .collect();
+        if paths.is_empty() {
+            self.status = String::from("Nothing selected is staged");
+            return;
+        }
+        match crate::git::unstage_paths(&self.scm_root(), &paths) {
+            Ok(()) if paths.len() == 1 => self.status = format!("Unstaged {}", paths[0]),
+            Ok(()) => self.status = format!("Unstaged {} files", paths.len()),
+            Err(err) => {
+                let why = self.git_error_line("reset -q HEAD --", &err);
+                self.status = format!("Unstage failed: {why}");
+                self.source_control.commit_feedback = Some(why);
+                self.source_control.commit_feedback_is_error = true;
+            }
+        }
+        self.active_git_bypass_debounce();
+        self.refresh_git_status_debounced();
+        self.refresh_source_control();
     }
 
     pub fn stage_selected_source_control_entries(&mut self) {
@@ -1741,8 +2208,9 @@ impl App {
     /// having to type a no-op commit message first.
     pub fn push_source_control(&mut self) {
         let root = self.scm_root();
+        let follow_tags = self.applied_settings.push_follow_tags;
         self.spawn_git_net("push", move || {
-            let r = crate::git::push_or_publish(&root);
+            let r = crate::git::push_or_publish(&root, follow_tags);
             Box::new(move |app: &mut App| app.finish_push(r))
         });
     }
@@ -1828,13 +2296,16 @@ impl App {
     /// branch with no upstream has nothing to pull, so it is published.
     pub fn sync_source_control(&mut self) {
         let root = self.scm_root();
+        let follow_tags = self.applied_settings.push_follow_tags;
         self.spawn_git_net("sync", move || {
             let pull = match crate::git::unpublished_branch(&root) {
                 Some(_) => Ok(String::from("nothing, branch not published yet")),
                 None => crate::git::pull_current_branch(&root),
             };
             // Never push on top of a failed pull.
-            let push = pull.is_ok().then(|| crate::git::push_or_publish(&root));
+            let push = pull
+                .is_ok()
+                .then(|| crate::git::push_or_publish(&root, follow_tags));
             Box::new(move |app: &mut App| app.finish_sync(pull, push))
         });
     }
@@ -2020,13 +2491,19 @@ impl App {
     /// Unstage a single entry by index (the inline "−" icon on a staged
     /// row). Mirror of `stage_source_control_entry`.
     pub fn unstage_source_control_entry(&mut self, entry_idx: usize) {
+        let root = self.scm_root();
+        self.unstage_source_control_entry_in(&root, entry_idx);
+    }
+
+    /// [`Self::unstage_source_control_entry`] in the repository at `root`.
+    pub(super) fn unstage_source_control_entry_in(&mut self, root: &Path, entry_idx: usize) {
         if self.repo_git_busy() {
             return;
         }
         let Some(entry) = self.source_control.entries.get(entry_idx).cloned() else {
             return;
         };
-        match crate::git::unstage_path(&self.scm_root(), &entry.path) {
+        match crate::git::unstage_path(root, &entry.path) {
             Ok(()) => {
                 self.status = format!("Unstaged {}", entry.path);
                 self.active_git_bypass_debounce();
@@ -2108,8 +2585,8 @@ impl App {
         let Some(op) = self.git_operation_or_say() else {
             return;
         };
-        let r = crate::git::continue_operation(&self.scm_root(), op);
-        self.report_git_operation_step(op, r, "Continued");
+        let root = self.scm_root();
+        self.spawn_git_step(root, op, crate::git::continue_operation, "Continued", None);
     }
 
     /// Skip the commit the rebase, cherry-pick or revert stopped on
@@ -2121,8 +2598,14 @@ impl App {
         let Some(op) = self.git_operation_or_say() else {
             return;
         };
-        let r = crate::git::skip_operation(&self.scm_root(), op);
-        self.report_git_operation_step(op, r, "Skipped a commit of");
+        let root = self.scm_root();
+        self.spawn_git_step(
+            root,
+            op,
+            crate::git::skip_operation,
+            "Skipped a commit of",
+            None,
+        );
     }
 
     /// Mark the commit a bisect is on good or bad (#1356).
@@ -2139,15 +2622,17 @@ impl App {
         );
     }
 
-    /// Report a Continue or Skip, saying where the operation stands now:
+    /// Report a Continue or Skip in the repository at `root`, which the
+    /// panel may have left meanwhile, saying where the operation stands now:
     /// finished, or stopped again (the next conflict, with its step).
     pub(super) fn report_git_operation_step(
         &mut self,
+        root: &Path,
         op: crate::git::RepoOp,
         r: Result<String, String>,
         verb: &str,
     ) {
-        let now = crate::git::repo_operation(&self.scm_root());
+        let now = crate::git::repo_operation(root);
         let done = match now {
             None => format!("{verb} the {}, which is done", op.command()),
             Some(next) => format!("{verb} the {}, now {}", op.command(), next.label()),
@@ -2155,18 +2640,82 @@ impl App {
         self.run_scm_op(op.command(), r, &done, &format!("Git {}", op.command()));
     }
 
+    /// Continuing or skipping can sign the next commit. Keep the same
+    /// worker and terminal rules as a new commit.
+    fn spawn_git_step(
+        &mut self,
+        root: PathBuf,
+        op: crate::git::RepoOp,
+        step: fn(&std::path::Path, crate::git::RepoOp) -> Result<String, String>,
+        verb: &'static str,
+        follow_up: Option<FollowUp>,
+    ) {
+        self.spawn_git_net(op.command(), move || {
+            let result = step(&root, op);
+            Box::new(move |app| {
+                let success = result.is_ok();
+                app.report_git_operation_step(&root, op, result, verb);
+                if success {
+                    app.run_follow_up(&root, follow_up);
+                }
+            })
+        });
+    }
+
+    /// Run what was asked for after a commit in the repository at `root`.
+    /// Never push or sync a repository selected in the meantime: say that
+    /// it did not run, so the user can go back and do it there.
+    fn run_follow_up(&mut self, root: &Path, follow_up: Option<FollowUp>) {
+        let Some((what, then)) = follow_up else {
+            return;
+        };
+        if self.scm_root() == root {
+            then(self);
+        } else {
+            self.say_left_undone(root, &format!("{what} did not run"));
+        }
+    }
+
+    fn say_left_undone(&mut self, root: &Path, undone: &str) {
+        let line = format!(
+            "Committed in {}, but {undone}: Source Control moved to another repository",
+            self.status_path(root)
+        );
+        self.git_output_log.push(line.clone());
+        self.status = line;
+    }
+
     /// After a commit made from Source Control mid-rebase (#1356, the #989
     /// path): carry on with the rebase, as VS Code's Commit button does
     /// there, instead of leaving HEAD detached with the rest unapplied.
-    pub(super) fn continue_rebase_after_commit(&mut self) -> bool {
-        let root = self.scm_root();
+    /// `root` is the repository that committed. When the panel has moved to
+    /// another one since, nothing more runs in either.
+    pub(super) fn continue_rebase_after_commit(
+        &mut self,
+        root: PathBuf,
+        follow_up: Option<FollowUp>,
+    ) {
         let Some(op @ crate::git::RepoOp::Rebase { .. }) = crate::git::repo_operation(&root) else {
-            return true;
+            self.run_follow_up(&root, follow_up);
+            return;
         };
-        let r = crate::git::continue_operation(&root, op);
-        let continued = r.is_ok();
-        self.report_git_operation_step(op, r, "Committed and continued");
-        continued
+        if self.scm_root() != root {
+            let undone = match follow_up {
+                Some((what, _)) => {
+                    format!("the rebase was not continued and {what} did not run")
+                }
+                None => String::from("the rebase was not continued"),
+            };
+            self.say_left_undone(&root, &undone);
+            return;
+        }
+        self.spawn_git_step(
+            root,
+            op,
+            crate::git::continue_operation,
+            "Committed and continued",
+            follow_up,
+        );
     }
 
     /// Run an immediate git operation: log it, surface its summary or error
@@ -2190,6 +2739,12 @@ impl App {
                 let summary = crate::git::result_line(&summary);
                 let line = if summary.is_empty() {
                     ok_prefix.to_string()
+                } else if summary
+                    .strip_prefix(ok_prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+                {
+                    // Git already names some actions, e.g. "Deleted branch spike".
+                    summary.to_string()
                 } else {
                     format!("{ok_prefix}: {summary}")
                 };
@@ -2223,10 +2778,14 @@ impl App {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let signing = self.git_signing.clone();
         std::thread::spawn(move || {
+            if let Some(terminal) = signing {
+                terminal.install_for_worker();
+            }
             let _ = tx.send(job());
         });
-        self.git_net_job = Some((what.to_string(), rx));
+        self.git_net_job = Some((what.to_string(), self.active_scm_root.clone(), rx));
         self.status = format!("Git: {what}\u{2026}");
     }
 
@@ -2266,7 +2825,7 @@ impl App {
     /// branch). A clone writes into another directory and blocks nothing here.
     pub(super) fn repo_git_busy(&mut self) -> bool {
         match &self.git_net_job {
-            Some((running, _)) if running != "clone" => {
+            Some((running, _, _)) if running != "clone" => {
                 self.status = format!("Git: {running} is still running");
                 true
             }
@@ -2276,7 +2835,7 @@ impl App {
 
     /// Whether a network git operation is still running, saying so.
     pub(super) fn git_net_busy(&mut self) -> bool {
-        let Some((running, _)) = &self.git_net_job else {
+        let Some((running, _, _)) = &self.git_net_job else {
             return false;
         };
         self.status = format!("Git: {running} is still running");
@@ -2322,13 +2881,31 @@ impl App {
 
     /// Apply a finished network git operation. True when one landed.
     pub(super) fn drain_git_net(&mut self) -> bool {
-        let Some((what, rx)) = &self.git_net_job else {
+        let Some((what, _, rx)) = &self.git_net_job else {
             return false;
         };
         match rx.try_recv() {
             Ok(done) => {
-                self.git_net_job = None;
+                let Some((_, started_in, _)) = self.git_net_job.take() else {
+                    return false;
+                };
+                // Started for a repository Source Control no longer shows
+                // (the workspace was switched, or another folder's
+                // repository is shown): it still reports in the status bar
+                // and the Git output log, but the line under the commit box
+                // goes on describing the repository the panel shows (#2901).
+                let left = self.active_scm_root != started_in;
+                let feedback = (
+                    self.source_control.commit_feedback.clone(),
+                    self.source_control.commit_feedback_is_error,
+                );
                 done(self);
+                if left {
+                    (
+                        self.source_control.commit_feedback,
+                        self.source_control.commit_feedback_is_error,
+                    ) = feedback;
+                }
                 true
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
@@ -2406,7 +2983,7 @@ impl App {
     pub(super) fn unsaved_repo_files(&self) -> Vec<PathBuf> {
         let root = self.scm_root();
         let mut files: Vec<PathBuf> = Vec::new();
-        let groups = std::iter::once(&self.editor).chain(self.editor_layout.inactive_groups());
+        let groups = self.editor_layout.all_groups(&self.editor);
         let unsaved = |e: &&crate::widgets::editor::Editor| {
             // A scratch tab (#951) is no file of the repository's, though
             // a Git Output tab's label sits under its root.
@@ -2440,7 +3017,17 @@ impl App {
             return false;
         }
         let root = self.scm_root();
-        self.pending_unsaved_scm = Some(PendingUnsavedScm { op, root, files });
+        let any_staged = self
+            .source_control
+            .entries
+            .iter()
+            .any(|e| e.kind.section() == crate::git::ChangeSection::Staged);
+        self.pending_unsaved_scm = Some(PendingUnsavedScm {
+            staged_only: op.leaves_unstaged_out(any_staged),
+            op,
+            root,
+            files,
+        });
         true
     }
 
@@ -2495,16 +3082,9 @@ impl App {
         }
         // A cell still being typed into is part of the save, as Cmd+S
         // treats it (#1140): commit it so Save All writes it.
-        for group in
-            std::iter::once(&mut self.editor).chain(self.editor_layout.inactive_groups_mut())
-        {
+        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
             for ed in &mut group.editors {
-                if let Some(view) = ed.sheet.as_mut()
-                    && view.editable()
-                    && view.commit_edit().is_some()
-                {
-                    ed.mark_dirty();
-                }
+                ed.commit_cell();
             }
         }
         self.save_all();
@@ -2583,14 +3163,15 @@ impl App {
         }
         let root = self.scm_root();
         let committed = message.clone();
+        let committed_in = root.clone();
         self.spawn_commit(
             message,
             move || crate::git::commit_staged(&root, &committed),
-            |app, r| {
+            move |app, r| {
                 let committed = r.is_ok();
                 app.run_scm_op("commit -m", r, "Committed staged", "Commit staged");
                 if committed {
-                    app.continue_rebase_after_commit();
+                    app.continue_rebase_after_commit(committed_in, None);
                 }
             },
         );
@@ -2612,17 +3193,18 @@ impl App {
         }
         let root = self.scm_root();
         let committed = message.clone();
+        let committed_in = root.clone();
         self.spawn_commit(
             message,
             move || {
                 crate::git::stage_all(&root).map_err(|err| format!("stage all failed: {err}"))?;
                 crate::git::commit_staged(&root, &committed)
             },
-            |app, r| {
+            move |app, r| {
                 let committed = r.is_ok();
                 app.run_scm_op("commit (all)", r, "Committed all", "Commit all");
                 if committed {
-                    app.continue_rebase_after_commit();
+                    app.continue_rebase_after_commit(committed_in, None);
                 }
             },
         );
@@ -2699,20 +3281,21 @@ impl App {
         }
         let root = self.scm_root();
         let committed = message.clone();
+        let committed_in = root.clone();
         self.spawn_commit(
             message,
             move || crate::git::commit(&root, &committed),
-            |app, commit| {
+            move |app, commit| {
                 app.log_git("commit", &commit);
                 if let Err(err) = commit {
                     app.report_commit_failure(&err);
                     return;
                 }
                 // Mid-rebase, sync only once the rebase is back on its branch.
-                if !app.continue_rebase_after_commit() {
-                    return;
-                }
-                app.sync_source_control();
+                app.continue_rebase_after_commit(
+                    committed_in,
+                    Some(("Sync", Box::new(App::sync_source_control))),
+                );
             },
         );
     }
@@ -2724,8 +3307,9 @@ impl App {
             self.source_control.commit_feedback_is_error = true;
             return;
         };
+        let follow_tags = self.applied_settings.push_follow_tags;
         self.spawn_scm_op("push -u", "Published", "Publish branch", move |root| {
-            crate::git::publish_branch(root, &branch)
+            crate::git::publish_branch(root, &branch, follow_tags)
         });
     }
 
@@ -2758,7 +3342,7 @@ impl App {
         use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
         use crate::widgets::list_picker::ListPurpose;
         use crate::widgets::scm_menu::ScmAction;
-        self.scm_menu.close();
+        self.close_scm_menus();
         // Nothing else touches the repository while a push, pull or fetch
         // runs in the background: a commit or branch switch under it fights
         // over `index.lock`, and a pull would land on the switched branch.
@@ -2858,41 +3442,74 @@ impl App {
                 "Tag name (e.g. v1.0.0)",
             )),
             ScmAction::DeleteTag => self.open_tag_picker(),
-            ScmAction::PushTags => self.push_tags_source_control(),
-            ScmAction::DeleteRemoteTag => self.open_remote_tag_picker(),
+            ScmAction::PushTags => self.choose_tag_remote(TagAction::Push),
+            ScmAction::DeleteRemoteTag => self.choose_tag_remote(TagAction::Delete),
         }
     }
 
-    /// Source Control > Tags > Push Tags (#1582): every local tag to the
-    /// remote a new branch would be published to.
-    pub(super) fn push_tags_source_control(&mut self) {
-        let remote = match crate::git::tag_remote(&self.scm_root()) {
-            Ok(remote) => remote,
+    /// Source Control > Tags > Push Tags (#1582) and Delete Remote Tag.
+    /// A single remote needs no extra step. With several, preselect the one
+    /// a new branch would be published to, and let the user choose.
+    fn choose_tag_remote(&mut self, action: TagAction) {
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        let root = self.scm_root();
+        let remotes = match crate::git::list_remotes(&root) {
+            Ok(remotes) => remotes,
             Err(err) => {
-                self.status = format!("Push tags: {err}");
+                self.status = format!("Remotes: {err}");
                 return;
             }
         };
-        self.spawn_scm_op("push --tags", "Pushed tags", "Push tags", move |root| {
-            crate::git::push_tags(root, &remote)
-        });
+        match remotes.as_slice() {
+            [] => {
+                let name = match action {
+                    TagAction::Push => "Push tags",
+                    TagAction::Delete => "Delete remote tag",
+                };
+                self.status = format!("{name}: no remote to push tags to");
+                return;
+            }
+            [only] => return self.run_remote_tag_action(action, only.name.clone()),
+            _ => {}
+        }
+        let preferred = crate::git::tag_remote(&root);
+        let title = match action {
+            TagAction::Push => "Push Tags to Remote",
+            TagAction::Delete => "Delete Tag from Remote",
+        };
+        let selected = remotes
+            .iter()
+            .position(|r| preferred.as_ref().ok() == Some(&r.name));
+        let rows = remotes
+            .into_iter()
+            .map(|r| ListRow {
+                id: r.name.clone(),
+                label: r.name,
+            })
+            .collect();
+        let mut picker = ListPicker::new(ListPurpose::TagRemote(action), title, rows);
+        picker.selected = selected.unwrap_or(0);
+        self.remote_tag_root = Some(root);
+        self.open_list_picker(picker, "No remotes configured");
     }
 
-    /// Source Control > Tags > Delete Remote Tag (#1582): list the push
-    /// remote's tags off the UI thread, then pick one to delete there.
-    pub(super) fn open_remote_tag_picker(&mut self) {
-        let root = self.scm_root();
-        let remote = match crate::git::tag_remote(&root) {
-            Ok(remote) => remote,
-            Err(err) => {
-                self.status = format!("Delete remote tag: {err}");
-                return;
+    /// Push every local tag or list the chosen remote's tags off the UI
+    /// thread, then pick one to delete there.
+    pub(super) fn run_remote_tag_action(&mut self, action: TagAction, remote: String) {
+        match action {
+            TagAction::Push => {
+                self.spawn_scm_op("push --tags", "Pushed tags", "Push tags", move |root| {
+                    crate::git::push_tags(root, &remote)
+                });
             }
-        };
-        self.spawn_git_net("ls-remote --tags", move || {
-            let tags = crate::git::list_remote_tags(&root, &remote);
-            Box::new(move |app: &mut App| app.show_remote_tags(&root, &remote, tags))
-        });
+            TagAction::Delete => {
+                let root = self.scm_root();
+                self.spawn_git_net("ls-remote --tags", move || {
+                    let tags = crate::git::list_remote_tags(&root, &remote);
+                    Box::new(move |app: &mut App| app.show_remote_tags(&root, &remote, tags))
+                });
+            }
+        }
     }
 
     /// Whether Source Control now points at a repository other than
@@ -3040,6 +3657,14 @@ impl App {
         if self.repo_git_busy() {
             return;
         }
+        // These two wait for a running clone too. Keep the picked branch.
+        if matches!(
+            self.branch_purpose,
+            BranchPurpose::Merge | BranchPurpose::Rebase
+        ) && self.git_net_busy()
+        {
+            return;
+        }
         let Some(picker) = self.branch_picker.as_ref() else {
             return;
         };
@@ -3052,7 +3677,7 @@ impl App {
                 }
             }
             BranchPurpose::CreateFrom => {
-                let Some(base) = picker.selected_existing_branch() else {
+                let Some(base) = picker.selected_existing_ref() else {
                     return;
                 };
                 self.close_branch_picker();
@@ -3067,24 +3692,46 @@ impl App {
                     return;
                 };
                 self.close_branch_picker();
-                let r = crate::git::delete_branch(&self.scm_root(), &name);
+                let root = self.scm_root();
+                let r = crate::git::delete_branch(&root, &name);
+                if let Err(ref err) = r
+                    && crate::git::is_unmerged_branch_error(err)
+                    && let Some(tip) = crate::git::local_branch_tip(&root, &name)
+                {
+                    self.log_git("branch -d", &r);
+                    self.open_input_prompt(crate::widgets::input_prompt::InputPrompt::confirm(
+                        crate::widgets::input_prompt::InputPurpose::ForceDeleteBranch {
+                            root,
+                            tip,
+                            name: name.clone(),
+                        },
+                        format!("Branch '{name}' is not fully merged. Delete anyway?"),
+                        "Enter or Y to force delete · Esc or N to keep",
+                    ));
+                    self.status = format!(
+                        "Branch '{name}' is not fully merged — press Enter/Y to force delete or Esc to keep"
+                    );
+                    return;
+                }
                 self.run_scm_op("branch -d", r, "Deleted branch", "Delete branch");
             }
             BranchPurpose::Merge => {
-                let Some(name) = picker.selected_existing_branch() else {
+                let Some(branch_ref) = picker.selected_existing_ref() else {
                     return;
                 };
                 self.close_branch_picker();
-                let r = crate::git::merge_branch(&self.scm_root(), &name);
-                self.run_scm_op("merge", r, "Merged", "Merge");
+                self.spawn_scm_op("merge", "Merged", "Merge", move |root| {
+                    crate::git::merge_branch(root, &branch_ref)
+                });
             }
             BranchPurpose::Rebase => {
-                let Some(name) = picker.selected_existing_branch() else {
+                let Some(branch_ref) = picker.selected_existing_ref() else {
                     return;
                 };
                 self.close_branch_picker();
-                let r = crate::git::rebase_branch(&self.scm_root(), &name);
-                self.run_scm_op("rebase", r, "Rebased", "Rebase");
+                self.spawn_scm_op("rebase", "Rebased", "Rebase", move |root| {
+                    crate::git::rebase_branch(root, &branch_ref)
+                });
             }
         }
     }
@@ -3227,10 +3874,11 @@ impl App {
         }
         let root = self.scm_root();
         let committed = message.clone();
+        let committed_in = root.clone();
         self.spawn_commit(
             message,
             move || crate::git::commit(&root, &committed),
-            |app, r| {
+            move |app, r| {
                 app.log_git("commit", &r);
                 let commit_summary = match r {
                     Ok(s) => crate::git::headline(&s).to_string(),
@@ -3241,17 +3889,18 @@ impl App {
                 };
                 // Mid-rebase, push only once the rebase is back on its
                 // branch, never from the detached HEAD it works on.
-                if !app.continue_rebase_after_commit() {
-                    return;
-                }
-                let root = app.scm_root();
-                app.spawn_git_net("push", move || {
-                    let r = crate::git::push_or_publish(&root);
-                    Box::new(move |app: &mut App| app.finish_commit_and_push(commit_summary, r))
-                });
-                app.active_git_bypass_debounce();
-                app.refresh_git_status_debounced();
-                app.refresh_source_control();
+                let push = move |app: &mut App| {
+                    let root = app.scm_root();
+                    let follow_tags = app.applied_settings.push_follow_tags;
+                    app.spawn_git_net("push", move || {
+                        let r = crate::git::push_or_publish(&root, follow_tags);
+                        Box::new(move |app: &mut App| app.finish_commit_and_push(commit_summary, r))
+                    });
+                    app.active_git_bypass_debounce();
+                    app.refresh_git_status_debounced();
+                    app.refresh_source_control();
+                };
+                app.continue_rebase_after_commit(committed_in, Some(("Push", Box::new(push))));
             },
         );
     }
@@ -3292,13 +3941,19 @@ impl App {
     }
 
     pub fn stage_source_control_entry(&mut self, entry_idx: usize) {
+        let root = self.scm_root();
+        self.stage_source_control_entry_in(&root, entry_idx);
+    }
+
+    /// [`Self::stage_source_control_entry`] in the repository at `root`.
+    pub(super) fn stage_source_control_entry_in(&mut self, root: &Path, entry_idx: usize) {
         if self.repo_git_busy() {
             return;
         }
         let Some(entry) = self.source_control.entries.get(entry_idx).cloned() else {
             return;
         };
-        match crate::git::stage_path(&self.scm_root(), &entry.path) {
+        match crate::git::stage_path(root, &entry.path) {
             Ok(()) => {
                 self.status = format!("Staged {}", entry.path);
                 self.active_git_bypass_debounce();
@@ -3320,6 +3975,10 @@ impl App {
     pub(super) fn diff_hunk_patch_at_caret(&mut self) -> Option<(String, String)> {
         let built = match self.editor.diff.as_ref() {
             None => self.editor_hunk_patch_at_caret().map_err(str::to_string),
+            Some(diff) if diff.right_is_index() => Err(
+                "This is the staged version: open the file under Changes to revert a hunk"
+                    .to_string(),
+            ),
             Some(diff) if !diff.left_is_git_head => {
                 Err("Hunk actions need a working-tree diff from Source Control".to_string())
             }
@@ -3357,6 +4016,190 @@ impl App {
     /// against HEAD, the same pair the gutter's bars come from. Refused
     /// with unsaved edits, since the patch is applied to the saved file.
     pub(super) fn editor_hunk_patch_at_caret(&mut self) -> Result<(String, String), &'static str> {
+        let ctx = self.editor_hunk_context_at_caret(false)?;
+        Ok((ctx.rel.clone(), ctx.diff.hunk_patch(&ctx.rel, ctx.range)))
+    }
+
+    /// `path` relative to the repository top level, where `git apply` runs
+    /// (#139's convention). Relative to the WORKSPACE, a workspace opened on
+    /// `repo/sub` sent `x` for `sub/x`, and every hunk action failed or hit
+    /// a same-named file at the top level.
+    pub(super) fn repo_relative_path(&self, path: &Path) -> Option<String> {
+        relative_to_repo(path, &self.scm_root())
+    }
+
+    /// Stage only the hunk under the diff caret, or the selected lines (VS
+    /// Code's Stage Selected Ranges), into whatever the index already holds:
+    /// on a hunk staged in part it stages the rest (#1090).
+    pub fn stage_hunk_at_caret(&mut self) {
+        self.apply_index_hunk_action(crate::git::HunkAction::Stage);
+    }
+
+    /// Take only the hunk under the diff caret, or the selected lines, out of
+    /// the index again, whatever part of them is staged (#1090).
+    pub fn unstage_hunk_at_caret(&mut self) {
+        self.apply_index_hunk_action(crate::git::HunkAction::Unstage);
+    }
+
+    /// Shared body of [`Self::stage_hunk_at_caret`] and
+    /// [`Self::unstage_hunk_at_caret`]: the rows to act on, read off the open
+    /// Source Control diff (checked against the file and HEAD as they are
+    /// now) or the editor tab's change bars, applied to the live index by
+    /// [`crate::git::apply_hunk_to_index`] (#1090).
+    fn apply_index_hunk_action(&mut self, action: crate::git::HunkAction) {
+        use crate::git::{HunkAction, IndexEdit};
+        let target = match self.editor.diff.as_ref() {
+            None => self
+                .editor_hunk_context_at_caret(action == HunkAction::Stage)
+                .map_err(str::to_string)
+                .map(|mut ctx| HunkTarget {
+                    head: crate::git::FileLines::parse(&ctx.head_text),
+                    work: crate::git::FileLines::parse(&ctx.work_text),
+                    rows: std::mem::take(&mut ctx.diff.rows),
+                    picked: ctx.range,
+                    expected_index: ctx.expected_index,
+                    selected: false,
+                    rel: ctx.rel,
+                }),
+            Some(diff) => self.diff_tab_hunk_target(diff),
+        };
+        let target = match target {
+            Ok(target) => target,
+            Err(msg) => {
+                if msg == crate::git::REFUSE_STALE {
+                    self.redraw_open_head_diff();
+                }
+                self.status = msg;
+                return;
+            }
+        };
+        let rel = target.rel.as_str();
+        let what = if target.selected {
+            "selected lines"
+        } else {
+            "hunk"
+        };
+        let req = crate::git::HunkRequest {
+            rel,
+            head: &target.head,
+            work: &target.work,
+            rows: &target.rows,
+            picked: target.picked,
+            whole_hunks: !target.selected,
+            action,
+        };
+        let applied = match target.expected_index {
+            Some(id) => crate::git::apply_hunk_at_snapshot(&self.scm_root(), &req, Some(id)),
+            None => crate::git::apply_hunk_to_index(&self.scm_root(), &req),
+        };
+        match applied {
+            Ok(IndexEdit::Patch(_)) => {
+                self.status = match action {
+                    HunkAction::Stage => format!("Staged {what} in {rel}"),
+                    HunkAction::Unstage => format!("Unstaged {what} in {rel}"),
+                };
+                self.refresh_after_hunk_op();
+            }
+            Ok(IndexEdit::Unchanged) => {
+                self.status = match (action, target.selected) {
+                    (HunkAction::Stage, true) => {
+                        format!("Selected lines in {rel} are already staged")
+                    }
+                    (HunkAction::Stage, false) => format!("Hunk in {rel} is already staged"),
+                    (HunkAction::Unstage, true) => {
+                        format!("Selected lines in {rel} have no staged changes")
+                    }
+                    (HunkAction::Unstage, false) => format!("Hunk in {rel} has no staged changes"),
+                };
+            }
+            Err(err) => {
+                let flat = format_git_patch_error(&err);
+                self.status = match action {
+                    HunkAction::Stage => format!("Stage {what} failed: {flat}"),
+                    HunkAction::Unstage => format!("Unstage {what} failed: {flat}"),
+                };
+                if err == crate::git::REFUSE_STALE {
+                    self.redraw_open_head_diff();
+                } else if err == crate::git::REFUSE_INDEX {
+                    self.editor.git_index_for = None;
+                }
+            }
+        }
+    }
+
+    /// What a hunk action in the open diff `diff` works on: the reader's
+    /// selection when it spans a changed row (VS Code's Stage Selected
+    /// Ranges), else the hunk under the caret, with HEAD's and the file's
+    /// texts read again, which the view must still show (#1090).
+    fn diff_tab_hunk_target(
+        &self,
+        diff: &crate::widgets::diff::DiffData,
+    ) -> Result<HunkTarget, String> {
+        if !diff.left_is_git_head && !diff.right_is_index() {
+            return Err("Hunk actions need a working-tree diff from Source Control".into());
+        }
+        if diff.right_is_unsaved {
+            return Err("Save the file first: hunk actions apply to the file on disk".into());
+        }
+        // The patch is built from the decoded text, which would put UTF-8
+        // bytes into a blob stored in another encoding (#1242).
+        if diff.text_encoding != encoding_rs::UTF_8 {
+            return Err(format!(
+                "Hunk actions work on UTF-8 files only; this diff is {}: stage the whole file",
+                diff.text_encoding.name()
+            ));
+        }
+        let rel = self
+            .repo_relative_path(&diff.right_path)
+            .ok_or_else(|| String::from("File is outside the repository"))?;
+        let sel = if let Some(s) = diff.selection.filter(|s| s.has_area()) {
+            let (start, end) = s.normalized();
+            diff.raw_selection(start.0, end.0)?
+        } else {
+            None
+        };
+        let picked = sel
+            .or_else(|| diff.hunk_range_at(diff.action_row()))
+            .ok_or_else(|| String::from("No change hunk at the cursor"))?;
+        let (head, work) = current_view_texts(&self.scm_root(), &rel, diff)?;
+        Ok(HunkTarget {
+            rel,
+            head,
+            work,
+            rows: diff.rows.clone(),
+            picked,
+            selected: sel.is_some(),
+            expected_index: None,
+        })
+    }
+
+    /// Rebuild the open Source Control diff from the file and HEAD as they
+    /// are now, so a hunk action refused on a stale view leaves the current
+    /// one to pick from (#1090). Forced by the root the view is tagged with,
+    /// as a revert does, since a same-length write can keep its stamp.
+    fn redraw_open_head_diff(&mut self) {
+        let force_root = self
+            .editor
+            .diff
+            .as_ref()
+            .and_then(|d| match &d.source {
+                crate::widgets::diff::DiffSource::HeadVsWorking { root, .. }
+                | crate::widgets::diff::DiffSource::HeadVsIndex { root, .. } => Some(root.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.scm_root());
+        self.refresh_open_diff_views(
+            true,
+            std::slice::from_ref(&force_root),
+            &std::collections::BTreeSet::new(),
+        );
+    }
+
+    /// Context for an editor-tab hunk action.
+    fn editor_hunk_context_at_caret(
+        &mut self,
+        staging: bool,
+    ) -> Result<EditorHunkContext, &'static str> {
         let Some(path) = self.editor.path.clone() else {
             return Err("Hunk actions need a file in a git repository");
         };
@@ -3364,14 +4207,51 @@ impl App {
             return Err("Save the file first: hunk actions apply to the file on disk");
         }
         let row = self.editor.cursor_row;
+        self.editor.prepare_git_change()?;
         let Some(mark) = self.editor.current_git_mark_at(row) else {
             return Err("No change at the cursor");
         };
         let rel = self
             .repo_relative_path(&path)
             .ok_or("File is outside the repository")?;
-        let head = crate::git::read_file_at_head(&self.scm_root(), &rel)
-            .map_err(|_| "This file has no version in HEAD")?;
+        // Unstaged deletion bars are positioned against the index. Earlier
+        // staged deletions shift HEAD row numbers, so locate and stage the
+        // selected run against the same snapshot that produced the bar.
+        let unstaged_deletion = matches!(
+            mark,
+            crate::widgets::editor::GitMark::Deleted { staged: false }
+        );
+        let read_index = || {
+            crate::git::read_bytes_at_index(&self.scm_root(), &rel)
+                .ok()
+                .flatten()
+                .and_then(|b| String::from_utf8(b).ok())
+        };
+        let expected_index = if staging && unstaged_deletion {
+            let cached = self.editor.git_index_fingerprint.filter(|_| {
+                self.editor.git_index_for.as_deref() == Some(path.as_path())
+                    && self.editor.git_index_lines.is_some()
+            });
+            let Some(id) = cached else {
+                self.editor.git_index_for = None;
+                return Err(crate::git::REFUSE_INDEX);
+            };
+            Some(id)
+        } else {
+            None
+        };
+        let head = if let Some(id) = expected_index {
+            let Some(index) =
+                read_index().filter(|text| crate::git::index_fingerprint(text.as_bytes()) == id)
+            else {
+                self.editor.git_index_for = None;
+                return Err(crate::git::REFUSE_INDEX);
+            };
+            index
+        } else {
+            crate::git::read_file_at_head(&self.scm_root(), &rel)
+                .map_err(|_| "This file has no version in HEAD")?
+        };
         let disk = std::fs::read_to_string(&path).map_err(|_| "Could not read the file")?;
         let data = crate::widgets::diff::DiffData::build_with_byte_check(
             PathBuf::from(&rel),
@@ -3383,8 +4263,8 @@ impl App {
         );
         // The diff row showing this line; a deletion bar sits on the line
         // after the removed run, so its hunk is the row just above.
-        use crate::widgets::diff::DiffRow;
-        let at = data
+        use crate::diff::DiffRow;
+        let i = data
             .rows
             .iter()
             .position(|r| match *r {
@@ -3393,117 +4273,82 @@ impl App {
                 | DiffRow::Replaced { right, .. } => right == row,
                 DiffRow::Removed { .. } => false,
             })
-            .map(|i| {
-                if mark == crate::widgets::editor::GitMark::Deleted {
-                    i.saturating_sub(1)
-                } else {
-                    i
-                }
-            })
             .ok_or("No change at the cursor")?;
+        let del = matches!(mark, crate::widgets::editor::GitMark::Deleted { .. });
+        let mut at = if del { i.saturating_sub(1) } else { i };
+        // The marks are index-relative now: a bar at the caret can come
+        // from the staged pass, or from a deletion the INDEX made while
+        // HEAD and the disk still agree on the line. A patch of HEAD
+        // against the disk cannot express those, and hunk_range_at would
+        // quietly pick the NEXT change — staging or reverting a hunk the
+        // caret is not on. Refuse instead.
+        let actionable = if del {
+            // The bar sits on the line after the removed run, so the run
+            // is the row just above. Only a pure Removed run counts: a
+            // Replaced row there is a modification, not the caret's
+            // deletion, and acting on it would eat an edit the caret is
+            // not on.
+            if matches!(data.rows[at], DiffRow::Removed { .. }) {
+                true
+            } else if i + 1 < data.rows.len()
+                && data.rows[i + 1..]
+                    .iter()
+                    .all(|r| matches!(r, DiffRow::Removed { .. }))
+            {
+                // A deletion run at end of file: no line sits after it, so
+                // the bar (and the caret) lands on the file's last line and
+                // the run is just below the caret's row — accept when
+                // everything below the caret is that pure-Removed run, of
+                // any length, and anchor on the run itself so the hunk
+                // picked is the one under the bar, not an edit or
+                // replacement sitting in or above it.
+                at = i + 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            !matches!(data.rows[at], DiffRow::Equal { .. })
+        };
+        if !actionable {
+            return Err(
+                "No change against HEAD at the cursor: that bar marks a staged change or a neighbouring hunk",
+            );
+        }
+        if !staging && unstaged_deletion {
+            // A staged substitution can make two different deletions land at
+            // the same bar. Only apply a HEAD patch that also describes the
+            // index-relative hunk shown by the gutter, including its anchor.
+            let refusal = "The deletion against HEAD no longer matches the gutter";
+            let index = read_index().ok_or(refusal)?;
+            if index != head {
+                let expected = data.hunk_range_at(at).ok_or(refusal)?;
+                let shown = crate::widgets::diff::DiffData::build_with_byte_check(
+                    PathBuf::from(&rel),
+                    PathBuf::from(&rel),
+                    index.lines().map(str::to_owned).collect(),
+                    disk.lines().map(str::to_owned).collect(),
+                    Some(&index),
+                    Some(&disk),
+                );
+                if !matches!(shown.rows.get(at), Some(DiffRow::Removed { .. }))
+                    || shown.hunk_range_at(at).is_none_or(|r| {
+                        shown.hunk_patch(&rel, r) != data.hunk_patch(&rel, expected)
+                    })
+                {
+                    return Err(refusal);
+                }
+            }
+        }
         let range = data.hunk_range_at(at).ok_or("No change at the cursor")?;
-        Ok((rel.clone(), data.hunk_patch(&rel, range)))
-    }
-
-    /// The workspace-relative path + patch for the SELECTED lines of the
-    /// open working-tree diff (VS Code's "Stage Selected Ranges"), or
-    /// `None` when there is no selection spanning a changed row, so the
-    /// caller falls back to the whole-hunk action.
-    pub(super) fn diff_selected_lines_patch(&self) -> Option<(String, String)> {
-        let diff = self.editor.diff.as_ref()?;
-        // Not UTF-8: left to the hunk path, which refuses it with a reason.
-        if !diff.left_is_git_head
-            || diff.right_is_unsaved
-            || diff.text_encoding != encoding_rs::UTF_8
-        {
-            return None;
-        }
-        let sel = diff.selection?;
-        if !sel.has_area() {
-            return None;
-        }
-        let rel = self.repo_relative_path(&diff.right_path)?;
-        let (start, end) = sel.normalized();
-        let patch = diff.selected_lines_patch(&rel, (start.0, end.0))?;
-        Some((rel, patch))
-    }
-
-    /// `path` relative to the repository top level, where `git apply` runs
-    /// (#139's convention). Relative to the WORKSPACE, a workspace opened on
-    /// `repo/sub` sent `x` for `sub/x`, and every hunk action failed or hit
-    /// a same-named file at the top level.
-    pub(super) fn repo_relative_path(&self, path: &Path) -> Option<String> {
-        let root = self.scm_root();
-        let rel = match path.strip_prefix(&root) {
-            Ok(rel) => rel.to_path_buf(),
-            Err(_) => path
-                .canonicalize()
-                .ok()?
-                .strip_prefix(root.canonicalize().ok()?)
-                .ok()?
-                .to_path_buf(),
-        };
-        Some(
-            rel.components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/"),
-        )
-    }
-
-    /// Stage only the hunk under the diff caret (`git apply --cached`).
-    pub fn stage_hunk_at_caret(&mut self) {
-        // A selection spanning changed rows narrows the action to those
-        // lines (VS Code's "Stage Selected Ranges"); without one the whole
-        // hunk under the caret is staged, as before.
-        if let Some((rel, patch)) = self.diff_selected_lines_patch() {
-            match crate::git::apply_patch(&self.scm_root(), &patch, true, false) {
-                Ok(_) => {
-                    self.status = format!("Staged selected lines in {rel}");
-                    self.refresh_after_hunk_op();
-                }
-                Err(err) => self.status = format!("Stage selected lines failed: {err}"),
-            }
-            return;
-        }
-        let Some((rel, patch)) = self.diff_hunk_patch_at_caret() else {
-            return;
-        };
-        match crate::git::apply_patch(&self.scm_root(), &patch, true, false) {
-            Ok(_) => {
-                self.status = format!("Staged hunk in {rel}");
-                self.refresh_after_hunk_op();
-            }
-            Err(err) => self.status = format!("Stage hunk failed: {err}"),
-        }
-    }
-
-    /// Remove only the hunk under the diff caret from the index
-    /// (`git apply --cached -R`). Errors surface verbatim, e.g. when the
-    /// hunk was never staged.
-    pub fn unstage_hunk_at_caret(&mut self) {
-        // Same selection-first rule as staging: the reverse patch removes
-        // exactly the selected lines from the index.
-        if let Some((rel, patch)) = self.diff_selected_lines_patch() {
-            match crate::git::apply_patch(&self.scm_root(), &patch, true, true) {
-                Ok(_) => {
-                    self.status = format!("Unstaged selected lines in {rel}");
-                    self.refresh_after_hunk_op();
-                }
-                Err(err) => self.status = format!("Unstage selected lines failed: {err}"),
-            }
-            return;
-        }
-        let Some((rel, patch)) = self.diff_hunk_patch_at_caret() else {
-            return;
-        };
-        match crate::git::apply_patch(&self.scm_root(), &patch, true, true) {
-            Ok(_) => {
-                self.status = format!("Unstaged hunk in {rel}");
-                self.refresh_after_hunk_op();
-            }
-            Err(err) => self.status = format!("Unstage hunk failed: {err}"),
-        }
+        Ok(EditorHunkContext {
+            expected_index,
+            rel,
+            head_text: head,
+            work_text: disk,
+            diff: Box::new(data),
+            range,
+        })
     }
 
     /// Arm the revert-hunk confirm popup for the hunk under the caret.
@@ -3563,6 +4408,17 @@ impl App {
     }
 
     pub fn request_discard_source_control_entry(&mut self, entry_idx: usize) {
+        let root = self.scm_root();
+        self.request_discard_source_control_entry_in(&root, entry_idx);
+    }
+
+    /// [`Self::request_discard_source_control_entry`] in the repository at
+    /// `root`, which the confirmed discard then acts in.
+    pub(super) fn request_discard_source_control_entry_in(
+        &mut self,
+        root: &Path,
+        entry_idx: usize,
+    ) {
         use crate::git::ChangeKind;
         let Some(entry) = self.source_control.entries.get(entry_idx).cloned() else {
             return;
@@ -3576,6 +4432,7 @@ impl App {
                 | ChangeKind::StagedRenamed
         );
         self.pending_discard = Some(PendingDiscard {
+            root: root.to_path_buf(),
             rel_path: entry.path,
             untracked,
             staged,
@@ -3586,7 +4443,7 @@ impl App {
         let Some(pd) = self.pending_discard.take() else {
             return;
         };
-        match crate::git::discard_path(&self.scm_root(), &pd.rel_path, pd.untracked, pd.staged) {
+        match crate::git::discard_path(&pd.root, &pd.rel_path, pd.untracked, pd.staged) {
             Ok(()) => {
                 self.status = format!("Discarded {}", pd.rel_path);
                 self.active_git_bypass_debounce();
@@ -3621,10 +4478,11 @@ impl App {
         }
         let root = self.scm_root();
         let committed = message.clone();
+        let committed_in = root.clone();
         self.spawn_commit(
             message,
             move || crate::git::commit(&root, &committed),
-            |app, r| {
+            move |app, r| {
                 app.log_git("commit", &r);
                 match r {
                     Ok(summary) => {
@@ -3635,7 +4493,7 @@ impl App {
                         app.active_git_bypass_debounce();
                         app.refresh_git_status_debounced();
                         app.refresh_source_control();
-                        app.continue_rebase_after_commit();
+                        app.continue_rebase_after_commit(committed_in, None);
                     }
                     Err(err) => app.report_commit_failure(&err),
                 }
@@ -3683,10 +4541,6 @@ impl App {
         self.status = format!("Commit failed: {why}");
     }
 
-    pub fn consume_branch_picker_image_clear(&mut self) -> bool {
-        self.overlays.branch_picker_clear.consume()
-    }
-
     /// Open the Checkout / Create Branch picker, seeded with the repo's
     /// branches (most-recently-committed first). A one-shot `git
     /// for-each-ref` runs here, off the render path — same discipline as
@@ -3696,17 +4550,68 @@ impl App {
         if self.branch_picker.is_some() {
             return;
         }
-        self.commit_menu_open = false;
-        match crate::git::list_branches(&self.scm_root()) {
-            Ok(branches) => {
+        self.close_scm_menus();
+        let purpose = self.branch_purpose;
+        let root = self.scm_root();
+        let choices = match purpose {
+            BranchPurpose::Checkout | BranchPurpose::Delete => crate::git::list_branches(&root),
+            _ => crate::git::list_branch_bases(&root),
+        };
+        match choices {
+            Ok(mut branches) => {
+                let empty_msg = match purpose {
+                    BranchPurpose::Checkout => None,
+                    BranchPurpose::CreateFrom => Some("No branches to branch from"),
+                    BranchPurpose::Merge | BranchPurpose::Rebase => {
+                        branches.retain(|b| !b.is_current);
+                        Some(if purpose == BranchPurpose::Merge {
+                            "No other branches to merge"
+                        } else {
+                            "No other branches to rebase onto"
+                        })
+                    }
+                    BranchPurpose::Delete => {
+                        branches.retain(|b| !b.is_current && !b.is_remote);
+                        Some("No other local branches to delete")
+                    }
+                };
+                if branches.is_empty()
+                    && let Some(msg) = empty_msg
+                {
+                    self.branch_purpose = BranchPurpose::Checkout;
+                    self.status = String::from(msg);
+                    return;
+                }
                 let n = branches.len();
                 self.branch_picker =
-                    Some(crate::widgets::branch_picker::BranchPicker::new(branches));
-                self.overlays.branch_picker_clear.request();
-                self.status =
-                    format!("Branches: {n} — type to filter or name a new branch, Esc to close");
+                    Some(crate::widgets::branch_picker::BranchPicker::for_purpose(
+                        branches,
+                        purpose.title(),
+                        purpose == BranchPurpose::Checkout,
+                    ));
+                self.overlays.popup_clear.request();
+                self.status = match purpose {
+                    BranchPurpose::Checkout => {
+                        format!("Branches: {n} — type to filter or name a new branch, Esc to close")
+                    }
+                    BranchPurpose::CreateFrom => {
+                        format!("Create branch from: {n} — select a base branch, Esc to close")
+                    }
+                    BranchPurpose::Merge => {
+                        format!("Merge branch: {n} — select a branch to merge, Esc to close")
+                    }
+                    BranchPurpose::Rebase => {
+                        format!("Rebase onto: {n} — select a branch to rebase onto, Esc to close")
+                    }
+                    BranchPurpose::Delete => {
+                        format!(
+                            "Delete branch: {n} — select a local branch to delete, Esc to close"
+                        )
+                    }
+                };
             }
             Err(err) => {
+                self.branch_purpose = BranchPurpose::Checkout;
                 self.source_control.commit_feedback = Some(format!("branches: {err}"));
                 self.source_control.commit_feedback_is_error = true;
                 self.status = format!("Branch picker: {err}");
@@ -3716,7 +4621,8 @@ impl App {
 
     pub(super) fn close_branch_picker(&mut self) {
         if self.branch_picker.take().is_some() {
-            self.overlays.branch_picker_clear.request();
+            self.branch_purpose = BranchPurpose::Checkout;
+            self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
             self.overlays.welcome.mark_dirty();
             self.overlays.hero.mark_dirty();
@@ -3948,31 +4854,10 @@ impl App {
         let Some(picker) = self.branch_picker.as_mut() else {
             return;
         };
-        let inside = rect_contains(picker.last_rect, m.column, m.row);
-        match m.kind {
-            MouseEventKind::ScrollDown => {
-                for _ in 0..3 {
-                    picker.select_next();
-                }
-            }
-            MouseEventKind::ScrollUp => {
-                for _ in 0..3 {
-                    picker.select_prev();
-                }
-            }
-            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Down(MouseButton::Right)
-                if !inside =>
-            {
-                self.close_branch_picker();
-            }
-            // Click a row to act on it, the way VS Code's quick-pick behaves.
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(idx) = picker.row_index_at(m.row) {
-                    picker.selected = idx;
-                    self.apply_branch_picker_selection();
-                }
-            }
-            _ => {}
+        match answer_mouse(picker, m) {
+            PickerMouse::Close => self.close_branch_picker(),
+            PickerMouse::Accept => self.apply_branch_picker_selection(),
+            PickerMouse::Stay => {}
         }
     }
 
@@ -4009,25 +4894,275 @@ impl App {
         );
     }
 
-    /// Render the Source Control "⋯" actions menu under the header pill.
-    pub(super) fn render_scm_menu(&mut self, frame: &mut ratatui::Frame) {
-        if !self.scm_menu.open || self.sidebar_view != SidebarView::SourceControl {
-            self.scm_menu.close();
-            return;
+    /// Source Control's `⋯` actions menu (#871), opened on the shared menu
+    /// with its own look. A click opens it with no row highlighted, as it
+    /// always has; the keyboard (`keyed`) opens it with its first row
+    /// highlighted. The operation the repository is in leads it (#1356).
+    pub(super) fn open_scm_actions_menu(&mut self, keyed: bool) {
+        let op = crate::git::repo_operation(&self.scm_root());
+        self.open_scm_actions_menu_for(op, keyed);
+    }
+
+    /// Open Source Control's `⋯` menu for a repository in `op`, whose rows
+    /// lead it (#1356).
+    pub(super) fn open_scm_actions_menu_for(
+        &mut self,
+        op: Option<crate::git::RepoOp>,
+        keyed: bool,
+    ) {
+        use crate::widgets::scm_menu::{Node, menu_for};
+        let leaf = |l: &crate::widgets::scm_menu::Leaf| {
+            MenuEntry::item(l.label, MenuAction::Scm(l.action))
+        };
+        let items: Vec<MenuEntry> = menu_for(op)
+            .iter()
+            .map(|node| match node {
+                Node::Item(l) => leaf(l),
+                Node::Sep => MenuEntry::Separator,
+                Node::Sub { label, items, .. } => MenuEntry::Submenu {
+                    label: label.to_string(),
+                    items: items.iter().map(leaf).collect(),
+                },
+            })
+            .collect();
+        let selected = items.iter().position(MenuEntry::is_selectable).unwrap_or(0);
+        self.context_menu = Some(ContextMenu {
+            origin: (0, 0),
+            items,
+            selected,
+            open_submenu: None,
+            submenu_selected: 0,
+            target_dir: self.scm_root(),
+            crumb: None,
+            scroll: Default::default(),
+            submenu_scroll: Default::default(),
+            look: MenuLook::ScmActions { op },
+            keyed,
+        });
+    }
+
+    /// Close Source Control's `⋯` menu or Commit dropdown, when one is the
+    /// menu open: a prompt or picker one of its rows opened takes the keys
+    /// from here on, and neither outlives its view.
+    pub(super) fn close_scm_menus(&mut self) {
+        if self
+            .context_menu
+            .as_ref()
+            .is_some_and(|m| m.look != MenuLook::Panel)
+        {
+            self.context_menu = None;
         }
+    }
+
+    /// The Commit button's `▾` dropdown (#871), opened on the shared menu
+    /// with Source Control's look, under the `▾`. A click opens it with no
+    /// row highlighted; the keyboard (`keyed`) with its first row
+    /// highlighted.
+    pub(super) fn open_commit_actions_menu(&mut self, keyed: bool) {
+        use crate::widgets::source_control::CommitMenuItem;
+        let default_branch = self.default_branch_label.as_deref().unwrap_or("default");
+        let items = CommitMenuItem::ALL
+            .iter()
+            .map(|item| MenuEntry::item(item.label(default_branch), MenuAction::Commit(*item)))
+            .collect();
+        self.context_menu = Some(ContextMenu {
+            origin: (0, 0),
+            items,
+            selected: 0,
+            open_submenu: None,
+            submenu_selected: 0,
+            target_dir: self.scm_root(),
+            crumb: None,
+            scroll: Default::default(),
+            submenu_scroll: Default::default(),
+            look: MenuLook::CommitActions,
+            keyed,
+        });
+    }
+
+    /// Git: Show Commit Actions (Cmd+K Shift+C, #871): the Commit button's
+    /// dropdown from the keyboard, showing Source Control first when it is
+    /// not up.
+    pub(super) fn open_commit_actions_menu_from_keyboard(&mut self) {
+        if self.sidebar_view != SidebarView::SourceControl || !self.show_tree {
+            self.set_sidebar_view(SidebarView::SourceControl);
+        }
+        self.open_commit_actions_menu(true);
+    }
+
+    /// A left click while the Commit dropdown is open, answered as the
+    /// dropdown always answered it: a row runs its action, and a click on
+    /// the `▾` closes it; both are spent here (`true`). Anywhere else closes
+    /// the dropdown and the click goes on to what it lands on (`false`).
+    pub(super) fn click_commit_actions_menu(&mut self, x: u16, y: u16) -> bool {
+        let row = self.scm_menu_layout().and_then(|l| l.top.row_at(x, y));
+        let Some(menu) = self.context_menu.take() else {
+            return false;
+        };
+        if let Some(action) = row
+            .and_then(|i| menu.items.get(i))
+            .and_then(MenuEntry::action)
+            .cloned()
+        {
+            self.dispatch_menu_action(action, menu.target_dir);
+            return true;
+        }
+        self.source_control.click_commit_caret(x, y)
+    }
+
+    /// A left click while Source Control's `⋯` menu is open (#871), answered
+    /// as that menu always answered it: a row of the open fly-out runs its
+    /// action; a fly-out's row in the top column opens that fly-out, or
+    /// closes it when it is the one open; an action's row runs it; anywhere
+    /// else, a separator included, closes the menu.
+    pub(super) fn click_scm_actions_menu(&mut self, x: u16, y: u16) {
+        let Some(layout) = self.scm_menu_layout() else {
+            self.context_menu = None;
+            return;
+        };
+        let Some(menu) = self.context_menu.as_mut() else {
+            return;
+        };
+        let fly_out_hit = layout
+            .fly_out
+            .as_ref()
+            .and_then(|(_, col)| col.row_at(x, y))
+            .zip(menu.open_submenu);
+        let action = if let Some((child, parent)) = fly_out_hit {
+            match menu.items.get(parent) {
+                Some(MenuEntry::Submenu { items, .. }) => {
+                    items.get(child).and_then(MenuEntry::action).cloned()
+                }
+                _ => None,
+            }
+        } else if let Some(row) = layout.top.row_at(x, y) {
+            match menu.items.get(row) {
+                Some(MenuEntry::Item { action, .. }) => Some(action.clone()),
+                Some(MenuEntry::Submenu { .. }) => {
+                    let was_open = menu.open_submenu == Some(row);
+                    menu.close_submenu();
+                    if !was_open {
+                        menu.selected = row;
+                        menu.open_cursor_submenu();
+                    }
+                    return;
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let dir = menu.target_dir.clone();
+        self.context_menu = None;
+        if let Some(action) = action {
+            self.dispatch_menu_action(action, dir);
+        }
+    }
+
+    /// Git: Show Source Control Actions (Cmd+K Shift+A, #871): the `⋯` menu
+    /// from the keyboard, showing Source Control first when it is not up.
+    /// The view already up keeps its focus, in the message box or the list.
+    pub(super) fn open_scm_actions_menu_from_keyboard(&mut self) {
+        if self.sidebar_view != SidebarView::SourceControl || !self.show_tree {
+            self.set_sidebar_view(SidebarView::SourceControl);
+        }
+        self.open_scm_actions_menu(true);
+    }
+
+    /// Source Control's open menu as it is laid out now: the `⋯` menu's top
+    /// column under the header's `⋯` pill with its open fly-out beside its
+    /// row, or the Commit dropdown under the button's `▾`. `None` unless one
+    /// of them is open and what it hangs from is drawn.
+    pub(super) fn scm_menu_layout(&self) -> Option<ScmMenuLayout> {
+        use crate::widgets::scm_menu;
+        let menu = self.context_menu.as_ref()?;
+        let card = crate::theme::tones(self.theme).is_some();
+        let op = match menu.look {
+            MenuLook::Panel => return None,
+            MenuLook::CommitActions => {
+                let default_branch = self.default_branch_label.as_deref().unwrap_or("default");
+                let rows = scm_menu::commit_rows(default_branch);
+                let top = scm_menu::commit_column(
+                    &rows,
+                    self.source_control.last_commit_caret_area,
+                    self.source_control.last_button_area,
+                    self.last_frame_area,
+                    card,
+                )?;
+                let top = top.shown_from(menu.scroll_for(top.shown()));
+                return Some(ScmMenuLayout {
+                    panel: scm_menu::Panel::Commit,
+                    rows,
+                    top,
+                    fly_out: None,
+                });
+            }
+            MenuLook::ScmActions { op } => op,
+        };
         let anchor = self.source_control.header_more_btn;
         if anchor.width == 0 {
-            return;
+            return None;
         }
-        let screen = frame.area();
-        self.scm_menu.hover = self.pointer_cell;
-        crate::widgets::scm_menu::render(
-            &mut self.scm_menu,
-            anchor,
-            screen,
-            frame.buffer_mut(),
+        let screen = self.last_frame_area;
+        let nodes = scm_menu::menu_for(op);
+        let rows = scm_menu::rows(&nodes);
+        // On a terminal too short for every row, each column shows a window
+        // of them kept around the keyboard's row, as croft's other menus do.
+        let top = scm_menu::top_column(&rows, anchor, screen, card);
+        let top = top.shown_from(menu.scroll_for(top.shown()));
+        let fly_out = menu.open_submenu.and_then(|parent| {
+            let items = scm_menu::fly_out_rows(&nodes, parent)?;
+            let col = scm_menu::fly_out_column(top, parent, &items, screen, card);
+            let col = col.shown_from(menu.submenu_scroll_for(col.shown()));
+            Some((items, col))
+        });
+        Some(ScmMenuLayout {
+            panel: scm_menu::Panel::Top,
+            rows,
+            top,
+            fly_out,
+        })
+    }
+
+    /// Paint Source Control's open menu: the top column, then the open
+    /// fly-out. The keyboard's row shows once the keyboard drives the menu,
+    /// on the level it is on; a card lifts the row under the pointer too.
+    pub(super) fn render_scm_menu(&self, frame: &mut ratatui::Frame) {
+        use crate::widgets::scm_menu::{Marks, Panel, paint_column};
+        let (Some(menu), Some(layout)) = (self.context_menu.as_ref(), self.scm_menu_layout())
+        else {
+            return;
+        };
+        let cursor_colours = if self.popup_gradient() {
+            (rgb_color(POPUP_SEL_BG), Color::White)
+        } else {
+            (self.theme.ui(Color::Rgb(0x4e, 0x9a, 0xff)), Color::Black)
+        };
+        let in_fly_out = menu.open_submenu.is_some();
+        let top_marks = Marks {
+            open: menu.open_submenu,
+            cursor: (menu.keyed && !in_fly_out).then_some(menu.selected),
+            pointer: self.pointer_cell,
+            cursor_colours,
+        };
+        let buf = frame.buffer_mut();
+        paint_column(
+            buf,
+            layout.top,
+            &layout.rows,
+            layout.panel,
+            top_marks,
             self.theme,
         );
+        if let Some((items, col)) = &layout.fly_out {
+            let marks = Marks {
+                open: None,
+                cursor: (menu.keyed && in_fly_out).then_some(menu.submenu_selected),
+                pointer: self.pointer_cell,
+                cursor_colours,
+            };
+            paint_column(buf, *col, items, Panel::FlyOut, marks, self.theme);
+        }
     }
 
     pub(super) fn toggle_inline_blame(&mut self) {
@@ -4037,6 +5172,7 @@ impl App {
         // keeps the data so a later re-enable can be instant if unchanged.
         if self.inline_blame_enabled {
             self.blame_fetched = None;
+            self.blame_fetched_seq = None;
         }
         self.status = if self.inline_blame_enabled {
             String::from("Inline Blame: on")
@@ -4103,6 +5239,8 @@ impl App {
             crumb: None,
             scroll: Default::default(),
             submenu_scroll: Default::default(),
+            look: MenuLook::Panel,
+            keyed: true,
         }
     }
 
@@ -4253,10 +5391,117 @@ impl App {
     /// wins in `decode_blob`, and bytes that are not UTF-8 get the plain
     /// open rather than an editable diff of replacement characters.
     pub(super) fn open_tab_encoding(&self, path: &Path) -> &'static encoding_rs::Encoding {
-        std::iter::once(&self.editor)
-            .chain(self.editor_layout.inactive_groups())
+        self.editor_layout
+            .all_groups(&self.editor)
             .flat_map(|g| g.editors.iter())
             .find(|e| e.diff.is_none() && e.path.as_deref() == Some(path))
             .map_or(encoding_rs::UTF_8, |e| e.encoding)
+    }
+}
+
+/// `path` as git names it in the repository at `root`: relative, with `/`
+/// between parts. A workspace opened through a symlink (macOS's `/var` is
+/// `/private/var`) names the file one way and git's root the other, so a
+/// path outside `root` as spelled is retried with both resolved.
+pub(super) fn relative_to_repo(path: &Path, root: &Path) -> Option<String> {
+    let rel = match path.strip_prefix(root) {
+        Ok(rel) => rel.to_path_buf(),
+        Err(_) => path
+            .canonicalize()
+            .ok()?
+            .strip_prefix(root.canonicalize().ok()?)
+            .ok()?
+            .to_path_buf(),
+    };
+    Some(
+        rel.components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
+/// Flatten multi-line `git apply` errors with `"; "` for single-line status bar
+/// display so lines do not run together (`list.txt:1error:`) (#1090). The full
+/// multi-line error is already logged to `OUTPUT › Git`.
+fn format_git_patch_error(err: &str) -> String {
+    err.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The hunk under an editor tab's caret (#1352), with the HEAD and on-disk
+/// texts its diff was built from.
+struct EditorHunkContext {
+    expected_index: Option<[u8; 32]>,
+    rel: String,
+    head_text: String,
+    work_text: String,
+    diff: Box<crate::widgets::diff::DiffData>,
+    range: (usize, usize),
+}
+
+/// What a Stage or Unstage hunk action works on: the HEAD and working-tree
+/// texts, the diff rows between them, and the picked rows (#1090).
+struct HunkTarget {
+    expected_index: Option<[u8; 32]>,
+    rel: String,
+    head: crate::git::FileLines,
+    work: crate::git::FileLines,
+    rows: Vec<crate::diff::DiffRow>,
+    picked: (usize, usize),
+    /// The rows are the reader's selection rather than a whole hunk.
+    selected: bool,
+}
+
+/// `rel` in HEAD and in the index, decoded as `enc`.
+pub(super) fn head_and_index_texts(
+    root: &Path,
+    rel: &str,
+    enc: &'static encoding_rs::Encoding,
+) -> Result<(String, String), String> {
+    let head = crate::git::read_bytes_at_head(root, rel)?;
+    let index = crate::git::read_bytes_at_index(root, rel)?
+        .ok_or_else(|| format!("{rel} is not staged any more"))?;
+    let decode = |b: &[u8]| crate::widgets::editor::decode_blob(b, enc);
+    decode(&head)
+        .zip(decode(&index))
+        .ok_or_else(|| format!("{rel} is not {}", enc.name()))
+}
+
+/// HEAD's and the working tree's texts for `rel` as they are now, provided
+/// the open view `diff` still shows exactly them (the staged text in place of
+/// the working tree's when the view shows that): a view drawn from older
+/// text would put the reader's rows on other lines (#1090). Each comes back
+/// with its bytes as stored, byte-order mark included.
+fn current_view_texts(
+    root: &Path,
+    rel: &str,
+    diff: &crate::widgets::diff::DiffData,
+) -> Result<(crate::git::FileLines, crate::git::FileLines), String> {
+    let head = crate::git::read_bytes_at_head(root, rel)
+        .map_err(|_| String::from("This file has no version in HEAD"))?;
+    let work = if diff.right_is_index() {
+        crate::git::read_bytes_at_index(root, rel)?
+            .ok_or_else(|| String::from("This file has no staged version"))?
+    } else {
+        std::fs::read(&diff.right_path).map_err(|_| String::from("Could not read the file"))?
+    };
+    let decode = |b: &[u8]| crate::widgets::editor::decode_blob(b, diff.text_encoding);
+    let shown = match (decode(&head), decode(&work)) {
+        (Some(h), Some(w)) => diff.shows(&h, &w),
+        _ => false,
+    };
+    if !shown {
+        return Err(crate::git::REFUSE_STALE.to_string());
+    }
+    match (String::from_utf8(head), String::from_utf8(work)) {
+        (Ok(h), Ok(w)) => Ok((
+            crate::git::FileLines::parse(&h),
+            crate::git::FileLines::parse(&w),
+        )),
+        _ => Err(crate::git::REFUSE_STALE.to_string()),
     }
 }

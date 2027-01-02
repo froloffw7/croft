@@ -1,5 +1,12 @@
-use crate::release_notes::{ReleaseNote, release_notes};
+use crate::release_notes::{Inline, ReleaseNote, release_notes};
 use ratatui::layout::Rect;
+
+/// One cached release note's wrapped lines for a given card inner width: each
+/// wrapped line holds `(text, inline_kind)` runs, so steady-state welcome
+/// frames neither re-parse Markdown nor re-wrap (#2062).
+pub(super) struct CachedWelcomeNote {
+    pub lines: Vec<Vec<(String, Inline)>>,
+}
 
 /// An action on the welcome screen's Start list (Croft Loch): a palette
 /// command run as if picked from the palette, or the palette itself, which
@@ -8,6 +15,8 @@ use ratatui::layout::Rect;
 pub enum StartAction {
     Command(crate::widgets::command_palette::Command),
     CommandPalette,
+    /// The keyboard help (F1), from the note under the list (#3302).
+    Shortcuts,
 }
 
 /// Backing state for the welcome screen's "IN THIS RELEASE" panel. The
@@ -21,6 +30,10 @@ pub struct WelcomeState {
     /// action each runs. Cleared at the start of every welcome render, so a
     /// click resolves against what is on screen (#103's invariant).
     start_rows: Vec<(Rect, StartAction)>,
+    /// Cached wrapped + inline-styled note lines for the last card inner width.
+    wrapped_cache: Option<(u16, Vec<CachedWelcomeNote>)>,
+    /// Whether a terminal may take a shortcut first: not in croft's own window.
+    pub(super) in_a_terminal: bool,
 }
 
 impl WelcomeState {
@@ -28,6 +41,8 @@ impl WelcomeState {
         Self {
             notes: release_notes().to_vec(),
             start_rows: Vec::new(),
+            wrapped_cache: None,
+            in_a_terminal: !super::editor_tabs::in_own_window(),
         }
     }
 
@@ -37,6 +52,31 @@ impl WelcomeState {
 
     pub fn has_recent_panel(&self) -> bool {
         !self.notes.is_empty()
+    }
+
+    /// Cached wrapped and inline-parsed note lines for `block_w`, built once
+    /// per card width and reused without heap allocations on steady-state
+    /// redraws (#2062).
+    pub(super) fn wrapped_notes(
+        &mut self,
+        block_w: u16,
+        build: impl Fn(&ReleaseNote, u16) -> Vec<Vec<(String, Inline)>>,
+    ) -> &[CachedWelcomeNote] {
+        let hit = self
+            .wrapped_cache
+            .as_ref()
+            .is_some_and(|(w, _)| *w == block_w);
+        if !hit {
+            let built = self
+                .notes
+                .iter()
+                .map(|note| CachedWelcomeNote {
+                    lines: build(note, block_w),
+                })
+                .collect();
+            self.wrapped_cache = Some((block_w, built));
+        }
+        &self.wrapped_cache.as_ref().unwrap().1
     }
 
     /// Forget the Start rows, before a frame paints them again.
@@ -66,5 +106,6 @@ impl WelcomeState {
     #[cfg(test)]
     pub fn set_test_notes(&mut self, notes: Vec<ReleaseNote>) {
         self.notes = notes;
+        self.wrapped_cache = None;
     }
 }

@@ -3,12 +3,308 @@
 
 use super::*;
 
+/// Names known to exist before the agent worked, by canonical directory.
+pub(super) type AgentDirectories = std::sync::Arc<
+    std::sync::OnceLock<
+        std::collections::HashMap<PathBuf, std::collections::HashSet<std::ffi::OsString>>,
+    >,
+>;
+
 /// Why the single-host lock was last refused, for announcing each reason
-/// once (see `App::pair_lock_denied`).
+/// once (see `PairState::lock_denied`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum PairLockDenial {
     Busy,
     Io,
+}
+
+/// A multiplayer session's own state on this side (docs/MULTIPLAYER.md):
+/// the replicated session and the relay it reaches, the merge bases kept
+/// through an outage, the peers' carets and the one this croft last sent,
+/// and an AI pilot's stream into a shared file.
+pub(super) struct CollabState {
+    /// Phase D independent-viewport collab session (docs/MULTIPLAYER.md):
+    /// per-file replicated documents over the workspace's collab relay.
+    /// None until the lazy connect in `poll_collab` succeeds.
+    pub(super) session: Option<crate::collab::CollabSession>,
+    /// The collab socket and role the launch tail exported, read once at
+    /// startup. None when this croft is not a collab participant.
+    pub(super) config: Option<(PathBuf, crate::collab::CollabRole)>,
+    /// Throttle for the lazy relay connect (the owner starts before any
+    /// guest has spawned the relay, so the first attempts fail by design).
+    pub(super) last_connect: Option<std::time::Instant>,
+    /// Per-file merge base harvested when the relay link died: the last
+    /// replicated text every participant agreed on. A reconnect bootstrap
+    /// replays only this side's offline delta against it (three-way with the
+    /// owner's snapshot), so owner edits made during the outage survive.
+    pub(super) offline_base: std::collections::HashMap<String, String>,
+    /// Peers' last-known carets by site id. Painted as ghost carets in the
+    /// peer's color when their file is active, with a name tag while the
+    /// caret is inside its fade window.
+    pub(super) carets: std::collections::HashMap<u64, CollabCaret>,
+    /// The last caret this croft broadcast, so an unmoved cursor sends
+    /// nothing on the tick.
+    pub(super) caret_sent: Option<(String, usize, usize)>,
+    /// Whether any caret name tag was inside its fade window last tick;
+    /// flipping to false is the one redraw an expiring tag needs.
+    pub(super) labels_visible: bool,
+    /// Some while an AI pilot (`croft pair`) streams an edit into a shared
+    /// file: drives the status badge and the gutter stop button; cleared by
+    /// the pilot's StreamState(inactive) broadcast.
+    pub(super) stream: Option<CollabStreamInfo>,
+}
+
+impl CollabState {
+    /// Not connected; `config` is the socket and role the launch exported,
+    /// if this croft is a participant.
+    pub(super) fn new() -> Self {
+        Self {
+            config: crate::collab::CollabChannel::env_config(),
+            ..Self::detached()
+        }
+    }
+
+    /// No session, socket, merge base, caret or stream.
+    fn detached() -> Self {
+        Self {
+            session: None,
+            config: None,
+            last_connect: None,
+            offline_base: std::collections::HashMap::new(),
+            carets: std::collections::HashMap::new(),
+            caret_sent: None,
+            labels_visible: false,
+            stream: None,
+        }
+    }
+
+    /// Start this side over for a workspace switch. A session this window
+    /// started as the navigator's host (`session_ends`: the switch released
+    /// the old root's host lock) ends with that lock, with its socket and
+    /// any AI stream it carried; the stream comes back so the switch can
+    /// close its undo step, as the pilot's "stream ended" would have
+    /// (#2891). A session croft was launched into stays connected, with
+    /// its stream. Either way the old root's merge bases and the peers'
+    /// carets go: both are keyed by root-relative file, so a same-named
+    /// file under the new root must neither merge with nor wear them; a
+    /// live session repopulates its carets on the next poll. The connect
+    /// throttle, the last caret sent and whether a name tag shows carry
+    /// over.
+    pub(super) fn rebind(&mut self, session_ends: bool) -> Option<CollabStreamInfo> {
+        let Self {
+            session,
+            config,
+            last_connect,
+            offline_base: _,
+            carets: _,
+            caret_sent,
+            labels_visible,
+            stream,
+        } = std::mem::replace(self, Self::detached());
+        let (session, config, stream, ended) = if session_ends {
+            drop(session);
+            (None, None, None, stream)
+        } else {
+            (session, config, stream, None)
+        };
+        *self = Self {
+            session,
+            config,
+            last_connect,
+            caret_sent,
+            labels_visible,
+            stream,
+            ..Self::detached()
+        };
+        ended
+    }
+}
+
+/// A pair record's seat-defining fields: provider, server address, model and
+/// context window.
+pub(super) type SeatKey = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<usize>,
+);
+
+pub(super) fn seat_key(r: &crate::session::PairRecord) -> SeatKey {
+    (
+        r.provider.clone(),
+        r.base_url.clone(),
+        r.model.clone(),
+        r.context,
+    )
+}
+
+/// The AI navigator's own state (docs/MULTIPLAYER.md): its seat and the
+/// workspace's pair record, the single-host lock, the turn being streamed
+/// and the notes it left, and the proactive looks.
+pub(super) struct PairState {
+    /// The resident navigator (docs/MULTIPLAYER.md): the in-process pilot
+    /// host, seated while the workspace's pair record is enabled. Dropping
+    /// it tears the seat down (revert, hang up, grace-kill).
+    pub(super) host: Option<crate::pair_host::PairHost>,
+    /// What the seated host was built from (provider, server, model, window):
+    /// a record rewritten by ANOTHER window, or by `croft pair --context`,
+    /// changes it, and the window that hosts the navigator then replaces its
+    /// host.
+    pub(super) seated_for: Option<SeatKey>,
+    /// The record and endpoint that supplied the pending or displayed choices.
+    pub(super) models_source: Option<(PathBuf, SeatKey)>,
+    pub(super) model_endpoints: Vec<(String, String)>,
+    /// The model list a "Navigator: Choose Model" fetch is bringing back (the
+    /// request runs off the UI thread; the tick opens the picker).
+    pub(super) models_rx: Option<std::sync::mpsc::Receiver<Vec<ServerModels>>>,
+    /// Where the workspace's pair activation record lives. A field so tests
+    /// point it at a tempdir instead of the real sessions dir.
+    pub(super) record_path: PathBuf,
+    /// The collab socket the navigator (and a self-appointed owner seat)
+    /// uses. A field for the same test reason.
+    pub(super) socket: PathBuf,
+    /// Path of the single-host lock (see [`Self::host_lock`]). A field for the
+    /// same test reason.
+    pub(super) host_lock_path: PathBuf,
+    /// Cadence gate for the pair-record stat (1s, not every tick).
+    pub(super) last_check: Option<std::time::Instant>,
+    /// Per-file (0-based row, body) snapshots of the navigator's anchored
+    /// notes, refreshed each tick from the host; drives the gutter ◆ marks
+    /// and the note popup.
+    pub(super) navigator_notes: std::collections::HashMap<String, Vec<(u64, usize, String)>>,
+    /// The navigator's prose accumulated over the streaming turn; lands as
+    /// one comment box at the turn's origin when the turn ends (boxes are
+    /// the navigator's single voice — there is no OUTPUT channel for it).
+    pub(super) commentary_buf: String,
+    pub(super) visuals: super::web_preview::Visualizations,
+    /// The reasoning of the navigator's last turn (replaced each turn).
+    pub(super) thinking: String,
+    /// Where the current turn was invoked: (collab file key, 0-based row).
+    /// Anchors the turn's commentary box.
+    pub(super) turn_origin: Option<(String, usize)>,
+    /// The comment box a reply turn answers: the navigator's prose is
+    /// appended to it (one thread) rather than opening a second box.
+    pub(super) reply_note: Option<u64>,
+    /// Notes the navigator left since its turn started, so the TurnDone
+    /// status can surface them instead of overwriting the NoteAdded status.
+    pub(super) notes_this_turn: usize,
+    /// The file the turn's notes LAST landed in (anchors the turn's prose
+    /// when the invocation origin is unknown).
+    pub(super) last_noted_file: Option<String>,
+    /// Every file the turn's notes landed in: the TurnDone hint names the
+    /// file only when there is exactly one ("3 comments in b.rs" was a lie
+    /// when two of them sat in a.rs).
+    pub(super) noted_files: std::collections::BTreeSet<String>,
+    /// Held while this croft is the self-appointed navigator owner: exactly
+    /// one plain croft per workspace may host the pilot (and claim collab
+    /// owner site 1). Released by the OS on exit, so a crashed host hands off.
+    pub(super) host_lock: Option<crate::session::PairHostLock>,
+    /// Set when the pilot died or failed to seat: suppresses the 1s re-seat
+    /// so a broken claude (unauthenticated, missing, crashing) is not
+    /// respawned forever. Cleared when the record is deactivated OR
+    /// rewritten (any `croft pair` run re-arms seating, as the CLI
+    /// promises), so an explicit off/on (or toggle) re-activates. Matches
+    /// the LSP precedent: no auto-respawn within a session; a fresh croft
+    /// retries.
+    pub(super) navigator_down: bool,
+    /// The pair record's raw bytes at the last 1s check: changed bytes mean
+    /// someone ran `croft pair` (even enabled→enabled — every write stamps
+    /// the record, so no rewrite is byte-identical) and clear
+    /// [`Self::navigator_down`]. Content, not mtime: a same-grain rewrite on a
+    /// coarse-timestamp filesystem keeps its mtime.
+    pub(super) last_record_raw: Option<Vec<u8>>,
+    /// The record's bytes changed since inline suggestions last resolved
+    /// their model, so they resolve it again (#1045 review). Set from the
+    /// start, so a workspace's first check resolves against its own record.
+    pub(super) inline_recheck: bool,
+    /// Which host-lock refusal has already been announced: the losing
+    /// window keeps polling for takeover every second, and re-announcing
+    /// each poll clobbered its status line forever (and forced a 1 Hz
+    /// repaint). The KIND is latched, not just the fact, so a refusal that
+    /// changes reason (an fd limit clears and another window now holds the
+    /// lock, or the reverse) is announced again rather than leaving a
+    /// message that is no longer true (#337). Per kind, not per message: an
+    /// open failure whose errno changes keeps the first announcement.
+    pub(super) lock_denied: Option<PairLockDenial>,
+    /// Proactive navigator looks (docs/MULTIPLAYER.md): a completed new
+    /// construct plus a typing pause hands the seated navigator a
+    /// comment-only turn on its own. Opt-out via
+    /// `Prefs::disable_proactive_navigator` / the palette toggle.
+    pub(super) proactive_navigator_enabled: bool,
+    /// Per file, the edit_seq the proactive trigger last scanned: one
+    /// buffer state is parsed at most once, however long the pause lasts
+    /// and however often the driver switches tabs across visited files.
+    pub(super) proactive_scanned: std::collections::HashMap<PathBuf, u64>,
+    /// Test seam: builds the PairHost from the config (the real path spawns
+    /// the claude CLI, which a test must never do).
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(super) spawn_override:
+        Option<Box<dyn Fn(&crate::pair::PairConfig) -> anyhow::Result<crate::pair_host::PairHost>>>,
+}
+
+impl PairState {
+    /// Not seated, for the workspace at `root`; `proactive_navigator_enabled`
+    /// is the setting read at start.
+    pub(super) fn new(root: &Path, proactive_navigator_enabled: bool) -> Self {
+        Self {
+            host: None,
+            seated_for: None,
+            models_rx: None,
+            models_source: None,
+            model_endpoints: Vec::new(),
+            record_path: crate::session::pair_record_path(root),
+            socket: crate::session::collab_socket_path(root),
+            host_lock_path: crate::session::pair_host_lock_path(root),
+            last_check: None,
+            navigator_notes: std::collections::HashMap::new(),
+            commentary_buf: String::new(),
+            visuals: Default::default(),
+            thinking: String::new(),
+            turn_origin: None,
+            reply_note: None,
+            notes_this_turn: 0,
+            last_noted_file: None,
+            noted_files: std::collections::BTreeSet::new(),
+            host_lock: None,
+            navigator_down: false,
+            last_record_raw: None,
+            inline_recheck: true,
+            lock_denied: None,
+            proactive_navigator_enabled,
+            proactive_scanned: std::collections::HashMap::new(),
+            #[cfg(test)]
+            spawn_override: None,
+        }
+    }
+
+    /// Start over for the workspace at `root` (#2062): everything here
+    /// belongs to one workspace and is built afresh by [`Self::new`], so a
+    /// field added later is reset by a switch without anyone listing it.
+    /// Kept: the proactive-looks setting, which is not the workspace's;
+    /// which buffer states the proactive look has already scanned, which is
+    /// keyed by the file's full path and edit count, as before the switch;
+    /// and the test seam.
+    ///
+    /// Returns the old workspace's seat and host lock: their teardown
+    /// reaches outside the group (the seat's carets, the collab session the
+    /// lock appointed), so the caller does it.
+    pub(super) fn rebind(
+        &mut self,
+        root: &Path,
+    ) -> (
+        Option<crate::pair_host::PairHost>,
+        Option<crate::session::PairHostLock>,
+    ) {
+        let fresh = Self {
+            proactive_scanned: std::mem::take(&mut self.proactive_scanned),
+            #[cfg(test)]
+            spawn_override: self.spawn_override.take(),
+            ..Self::new(root, self.proactive_navigator_enabled)
+        };
+        let old = std::mem::replace(self, fresh);
+        (old.host, old.host_lock)
+    }
 }
 
 /// Canonicalise `path` even when it no longer exists.
@@ -40,9 +336,230 @@ pub(super) fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// What an Agent Lane row's `+n −m` was counted from (#345): the reviewed
-/// snapshot, the agent's last write, and the file's mtime on disk.
-pub(super) type LaneCountKey = (u64, u64, Option<std::time::SystemTime>);
+/// What an Agent Lane row's `+n −m` was counted from (#345, #1051): its
+/// baseline (the reviewed snapshot or the implicit pre-agent one), the
+/// agent's last write, the encoding both sides decode with, and the file's
+/// mtime on disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct LaneCountKey {
+    pub reviewed_millis: Option<u64>,
+    pub reviewed_hash: Option<u64>,
+    pub pre_agent: crate::agent_lane::PreAgentBaseline,
+    pub current_hash: u64,
+    pub encoding: Option<&'static encoding_rs::Encoding>,
+    pub mtime: Option<std::time::SystemTime>,
+}
+
+/// Cached `(count_key, line_counts)` stored per `(agent, path)` in
+/// `App::lane_change_counts` (#345, #1051).
+pub(super) type LaneChangeEntry = (LaneCountKey, Option<(usize, usize)>);
+
+/// Limit expensive diffs to one at a time. The key invalidates stale results.
+pub(super) struct LaneCountJob {
+    pub row: (String, PathBuf),
+    pub key: LaneCountKey,
+    pub job: crate::jobs::Job<Option<(usize, usize)>>,
+}
+
+/// Both sides of an agent-lane row's diff and `+n −m` (#345, #1051), decoded
+/// the way the file's tab decodes it.
+pub(super) struct AgentLaneTexts {
+    /// The baseline: what the user reviewed, or what the file held before
+    /// the agent first wrote it.
+    pub before: String,
+    /// The file on DISK, which is where the agent's writes are. An open
+    /// tab's unsaved text is the user's, not the agent's, and the count and
+    /// the diff must show the same thing.
+    pub after: String,
+    /// Anchored to a review (`(reviewed)`), not the implicit baseline
+    /// (`(before <agent>)`).
+    pub reviewed: bool,
+    /// The Local History snapshot `before` came from, `(millis, raw bytes)`,
+    /// when Restore Snapshot may write it back.
+    pub restore: Option<(u64, Vec<u8>)>,
+    pub encoding: &'static encoding_rs::Encoding,
+}
+
+/// One agent's first write to a file, whose implicit baseline is decided off
+/// the UI thread (#1051): reading Local History and the git index means file
+/// reads and a git process, which the frame loop never waits on.
+pub(super) struct PreAgentRead {
+    pub path: PathBuf,
+    /// Names the row's `Pending` baseline, so a late result never lands on a
+    /// row that was dropped and recreated since.
+    pub token: u64,
+    /// The hash the write was recorded at: a source that already holds it
+    /// is from after the write, not before.
+    pub written_hash: u64,
+    /// Another lane's last recorded write to the file, if one tracks it:
+    /// then the file held exactly that before this write, and a source that
+    /// holds anything else is out of date.
+    pub before_hash: Option<u64>,
+    pub prior_millis: Option<u64>,
+    /// An open tab's last-saved text, kept by the sweep just before the
+    /// reload that brought this write in.
+    pub buffer: Option<Vec<u8>>,
+    /// The watcher reported the file created.
+    pub created: bool,
+    /// When the write was attributed: Local History newer than this is not
+    /// from before it.
+    pub cutoff: std::time::SystemTime,
+}
+
+/// A batch of [`PreAgentRead`]s on a job, with the `(path, token)` of each so
+/// a job that dies can still settle its rows.
+pub(super) type PreAgentJob = (
+    String,
+    Vec<(PathBuf, u64)>,
+    crate::jobs::Job<Vec<(PathBuf, u64, crate::agent_lane::PreAgentBaseline)>>,
+);
+
+/// The key an open tab's pre-agent text is kept under until its write is
+/// attributed (#1051): the resolved path, since the sweep reads a tab's path
+/// and the drain the watcher's, which can spell one file two ways.
+pub(super) fn pre_agent_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Where the implicit baselines croft captures itself are kept (#1051): an
+/// open tab's text from before an agent's reload, a git blob. Apart from
+/// Local History, so the TIMELINE never lists them as the user's saves and
+/// never offers a re-encoded tab's text as a version to restore.
+pub(super) fn agent_baseline_store(history_root: &Path) -> PathBuf {
+    history_root.join("agent-baselines")
+}
+
+/// Decide one first write's implicit baseline (#1051), in the issue's order:
+/// the open tab's text from just before the reload, else the newest Local
+/// History snapshot from before the write, else the git index (a version the
+/// user staged before the agent ran) then `HEAD`, else empty for a file the
+/// agent created. Every candidate but the tab's text must not already hold
+/// the agent's write, and must match another lane's last write when one
+/// recorded it. Whatever cannot be vouched for is `Unavailable`, never an
+/// empty file or a guess.
+pub(super) fn read_pre_agent_baseline(
+    history_root: &Path,
+    store: &Path,
+    read: &PreAgentRead,
+) -> crate::agent_lane::PreAgentBaseline {
+    use crate::agent_lane::{MAX_HASH_BYTES, PreAgentBaseline, content_hash};
+    // Too large to hash is too large to diff: the write was recorded at a
+    // size-and-mtime stamp, so no candidate can be checked against it.
+    if std::fs::metadata(&read.path).map_or(true, |m| m.len() > MAX_HASH_BYTES) {
+        return PreAgentBaseline::Unavailable;
+    }
+    let fits = |bytes: &[u8]| {
+        let hash = content_hash(bytes);
+        bytes.len() as u64 <= MAX_HASH_BYTES
+            && hash != read.written_hash
+            && read.before_hash.is_none_or(|want| hash == want)
+    };
+    let capture = |bytes: &[u8]| {
+        App::record_agent_copy(store, &read.path, bytes)
+            .map_or(PreAgentBaseline::Unavailable, |millis| {
+                PreAgentBaseline::Captured { millis }
+            })
+    };
+    // The observer captured the editor's saved text before this agent's
+    // working interval. A user save can supersede another lane's last hash.
+    if let Some(bytes) = read
+        .buffer
+        .as_deref()
+        .filter(|b| content_hash(b) != read.written_hash)
+    {
+        return capture(bytes);
+    }
+    let cutoff = read
+        .cutoff
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let candidates = crate::history::candidates_in(history_root, &read.path);
+    let known = |file: &Path| {
+        read.before_hash
+            .is_some_and(|want| std::fs::read(file).is_ok_and(|bytes| content_hash(&bytes) == want))
+    };
+    for (i, snap) in candidates.iter().enumerate() {
+        let timely = u128::from(snap.millis) < cutoff.as_millis();
+        if !timely && read.before_hash.is_none() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&snap.file) else {
+            continue;
+        };
+        let hash = content_hash(&bytes);
+        // Of two from one time (a link's own store and its target's), the one
+        // known to be what the agent wrote over.
+        if read.before_hash.is_some_and(|want| want != hash)
+            && candidates[i + 1..]
+                .iter()
+                .take_while(|s| s.millis == snap.millis)
+                .any(|s| known(&s.file))
+        {
+            continue;
+        }
+        // A second edit can share a millisecond with the review of the
+        // first. An exact hash match independently verifies it.
+        let saved_after_prior = read.prior_millis.is_none_or(|t| t > 0 && snap.millis > t);
+        if bytes.len() as u64 <= MAX_HASH_BYTES
+            && hash != read.written_hash
+            && (read.before_hash == Some(hash) || (timely && saved_after_prior))
+        {
+            // A normal save can replace this timeline entry. Archive the
+            // exact bytes just checked before handing the row its anchor.
+            return App::record_agent_copy(store, &read.path, &bytes).map_or(
+                PreAgentBaseline::Unavailable,
+                |copy_millis| PreAgentBaseline::HistoryCopy {
+                    millis: snap.millis,
+                    copy_millis,
+                },
+            );
+        }
+    }
+    // The repository that owns the FILE, asked from its own folder: a
+    // nested repository or submodule is not in the workspace's index.
+    let repo = read
+        .path
+        .parent()
+        .and_then(crate::git::repo_toplevel)
+        .and_then(|repo| Some((super::scm::relative_to_repo(&read.path, &repo)?, repo)));
+    if let Some((rel, repo)) = repo {
+        // A later staging operation can replace the user's staged version
+        // before the worker runs. Never substitute HEAD for a rejected blob.
+        let Some(index) = crate::git::index_path(&repo) else {
+            return PreAgentBaseline::Unavailable;
+        };
+        let stamp = || {
+            let m = std::fs::metadata(&index).ok()?;
+            Some((m.modified().ok()?, m.len(), m.created().ok()))
+        };
+        let before = stamp();
+        let staged = crate::git::read_bytes_at_index(&repo, &rel);
+        match staged {
+            Ok(Some(bytes))
+                if before.is_some_and(|(modified, _, _)| {
+                    modified < read.cutoff
+                        || crate::git::index_entry_predates(&repo, &rel, read.cutoff)
+                }) && before == stamp()
+                    && fits(&bytes) =>
+            {
+                return capture(&bytes);
+            }
+            Ok(None)
+                if read.created
+                    && read.before_hash.is_none()
+                    && crate::git::absent_at_head(&repo, &rel) =>
+            {
+                return PreAgentBaseline::Empty;
+            }
+            _ => return PreAgentBaseline::Unavailable,
+        }
+    }
+    // Created, and no lane saw the file before: nothing was there.
+    if read.created && read.before_hash.is_none() {
+        return PreAgentBaseline::Empty;
+    }
+    PreAgentBaseline::Unavailable
+}
 
 impl App {
     /// Keep the language server's check in step with the proposal at the
@@ -65,15 +582,28 @@ impl App {
         if self.approval_check.is_some() {
             return;
         }
-        let Some(lsp) = self.lsp.as_ref() else {
+        let Some(lsp) = self.lsp.manager.as_ref() else {
             return;
         };
-        if crate::lsp::Language::from_path(&path).is_none() {
+        // An open file is checked under the mode picked for it, and not at
+        // all under one with no server, Plain Text (#1066).
+        let picked = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|group| group.editors.iter())
+            .find(|tab| {
+                tab.path.as_deref() == Some(path.as_path())
+                    && tab.language_picked_by_hand()
+                    && !tab.has_non_text_view()
+            })
+            .map(tab_lsp_language);
+        let language = picked.unwrap_or_else(|| crate::lsp::Language::from_path(&path));
+        if language.is_none() {
             return;
         }
-        let opened = !self.lsp_last_seen.contains_key(&path);
+        let opened = !self.lsp.last_seen.contains_key(&path);
         if opened {
-            lsp.open_doc(path.clone(), after);
+            lsp.open_doc_with_language(path.clone(), after, picked.flatten(), None);
         } else {
             lsp.change_doc(path.clone(), after);
         }
@@ -92,17 +622,19 @@ impl App {
         };
         // `sync_lsp` keeps a file open for a tab in any split group (#915).
         let tab_has_it = self.open_buffer_paths().contains(&check.path);
-        if tab_has_it && (!check.opened || !self.lsp_last_seen.contains_key(&check.path)) {
+        if tab_has_it && (!check.opened || !self.lsp.last_seen.contains_key(&check.path)) {
             // A seq no tab has makes `sync_lsp` send the buffer's text next
             // tick, over the proposal's. (A tab opened during a check of a
             // file the check had opened needs the same: the server has it
             // open already, with the proposal.)
-            self.lsp_last_seen.insert(check.path, u64::MAX);
+            self.lsp.last_seen_tab.remove(&check.path);
+            self.lsp.last_seen.insert(check.path, u64::MAX);
         } else if check.opened {
-            if let Some(lsp) = self.lsp.as_ref() {
+            if let Some(lsp) = self.lsp.manager.as_ref() {
                 lsp.close_doc(check.path.clone());
             }
-            self.lsp_last_seen.remove(&check.path);
+            self.lsp.last_seen.remove(&check.path);
+            self.lsp.last_seen_tab.remove(&check.path);
         }
     }
 
@@ -142,7 +674,7 @@ impl App {
     pub(super) fn dirty_tab_lines(&self, path: &Path) -> Option<Vec<String>> {
         let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let want = canon(path);
-        let groups = std::iter::once(&self.editor).chain(self.editor_layout.inactive_groups());
+        let groups = self.editor_layout.all_groups(&self.editor);
         groups
             .flat_map(|g| g.editors.iter())
             .find(|e| e.dirty && e.path.as_deref().is_some_and(|p| canon(p) == want))
@@ -378,7 +910,7 @@ impl App {
             );
             return true;
         }
-        let groups = std::iter::once(&self.editor).chain(self.editor_layout.inactive_groups());
+        let groups = self.editor_layout.all_groups(&self.editor);
         let open = groups
             .flat_map(|g| g.editors.iter())
             .any(|e| e.path.as_deref() == Some(file.as_path()));
@@ -457,10 +989,11 @@ impl App {
             let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
             let want = canon(&target);
             let lines: Vec<String> = text.lines().map(str::to_string).collect();
-            let mut groups = self.editor_layout.inactive_groups_mut();
-            groups.push(&mut self.editor);
+            let groups = self
+                .editor_layout
+                .inactive_groups_mut()
+                .chain(std::iter::once(&mut self.editor));
             for tab in groups
-                .into_iter()
                 .flat_map(|g| g.editors.iter_mut())
                 .filter(|e| e.path.as_deref().is_some_and(|p| canon(p) == want))
             {
@@ -600,12 +1133,14 @@ impl App {
         let ok = match verb {
             ParticipantVerb::Grant => channel.set_control(id, true),
             ParticipantVerb::Revoke => channel.set_control(id, false),
+            ParticipantVerb::Deny => channel.deny_control(id),
             ParticipantVerb::Kick => channel.kick(id),
         };
         self.status = if ok {
             match verb {
                 ParticipantVerb::Grant => format!("Granted write control to {name}"),
                 ParticipantVerb::Revoke => format!("Revoked write control from {name}"),
+                ParticipantVerb::Deny => format!("Denied write control request from {name}"),
                 ParticipantVerb::Kick => format!("Disconnected {name}"),
             }
         } else {
@@ -637,7 +1172,14 @@ impl App {
         let Some(channel) = self.session_channel.as_ref() else {
             return false;
         };
+        let socket_path = channel.socket.clone();
         self.last_session_presence_poll = std::time::Instant::now();
+        if !crate::startup_gate::first_frame_pending() {
+            self.refresh_session_instance_meta(&socket_path);
+        }
+        let Some(channel) = self.session_channel.as_ref() else {
+            return false;
+        };
         // #238: the serve wrapper normally re-execs itself into an updated
         // binary, carrying the session along - the marker appears only when
         // that handoff could not happen (exec failed, no handoff fds), so
@@ -645,8 +1187,10 @@ impl App {
         // fresh host, which a detach + reattach of the last participant
         // produces. Checked before the presence-mtime early-return: a
         // roster that never changes must not hide the hint.
+        let mut host_stale_raised = false;
         if !self.session_host_stale_seen && channel.stale_marker.exists() {
             self.session_host_stale_seen = true;
+            host_stale_raised = true;
             self.status = String::from(
                 "Session host runs a pre-update binary; detach and reattach (all participants) to pick up the update",
             );
@@ -654,7 +1198,7 @@ impl App {
         let path = channel.presence.clone();
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         if mtime == self.session_presence_mtime {
-            return false;
+            return host_stale_raised;
         }
         self.session_presence_mtime = mtime;
         let roster = crate::session_host::read_presence(&path).unwrap_or_default();
@@ -677,29 +1221,22 @@ impl App {
             &roster,
             reference,
         );
-        self.session_stale_notice = crate::session_host::stale_client_notice(&roster, reference);
+        let notice = crate::session_host::stale_client_notice(&roster, reference);
+        // Once no client is old, the line that says one is goes too (#3322).
+        if notice.is_none() && self.session_stale_notice.as_ref() == Some(&self.status) {
+            self.status.clear();
+            host_stale_raised = true;
+        }
+        self.session_stale_notice = notice;
         if roster == self.session_participants {
             // Unchanged roster: redraw only for a newly raised notice.
             let Some(notice) = stale else {
-                return false;
+                return host_stale_raised;
             };
             self.status = notice;
             return true;
         }
-        let before = self.session_participants.len();
-        let after = roster.len();
-        self.session_participants = roster;
-        // before == 0 is the initial self-only read; not worth announcing.
-        if after > before && before > 0 {
-            self.status = format!(
-                "A participant attached read-only ({after} attached). Manage via Session: Participants (Cmd+K A)"
-            );
-        } else if after < before {
-            self.status = format!("A participant detached ({after} attached)");
-        }
-        if let Some(notice) = stale {
-            self.status = notice;
-        }
+        self.apply_session_roster(roster, stale);
         // Keep an open participants picker live without wiping the user's
         // typed filter, highlight, or scroll (any client resizing churns the
         // roster within the poll window; a naive rebuild would reset it).
@@ -720,23 +1257,144 @@ impl App {
         true
     }
 
-    /// Drain typing attribution from the session host: when the typing
-    /// participant changes, hand the shared cursor over (stash the previous
-    /// typist's caret, restore the new one's).
+    /// Refresh the `<socket>.meta.json` sidecar beside this session's socket
+    /// whenever workspace metadata (branch, active file, terminals, agents,
+    /// pending approvals, or frame size) changed since the last write.
+    fn refresh_session_instance_meta(&mut self, socket: &Path) {
+        let root = self.workspace_root().to_path_buf();
+        let name = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("croft")
+            .to_string();
+        let active_file = self
+            .editor
+            .editors
+            .get(self.editor.active_index())
+            .and_then(|ed| ed.path.as_ref())
+            .map(|p| p.strip_prefix(&root).unwrap_or(p).display().to_string());
+        let agents = self
+            .terminals
+            .iter()
+            .filter_map(|t| t.agent())
+            .map(|a| crate::session_host::AgentBadge {
+                name: a.name.clone(),
+                status: match a.status {
+                    crate::agents::AgentStatus::Working => String::from("working"),
+                    crate::agents::AgentStatus::Waiting => String::from("waiting"),
+                    crate::agents::AgentStatus::Idle => String::from("idle"),
+                },
+            })
+            .collect();
+        let pending_approvals = self.approvals.len() + usize::from(self.approval_ui.is_some());
+        let comparable = crate::session_host::InstanceMeta {
+            workspace: root.display().to_string(),
+            name,
+            branch: self.source_control.status.branch.clone(),
+            active_file,
+            terminal_count: self.terminals.len(),
+            agents,
+            pending_approvals,
+            cols: self.last_frame_area.width,
+            rows: self.last_frame_area.height,
+            updated_unix: 0,
+            local_attached: false,
+            persistent: false,
+        };
+        if self.session_meta_written.as_ref() == Some(&comparable) {
+            return;
+        }
+        self.session_meta_written = Some(comparable.clone());
+        let mut to_write = comparable;
+        to_write.updated_unix = crate::session::now_unix();
+        crate::session_host::write_instance_meta(socket, &to_write);
+    }
+
+    /// Update `self.session_participants` and the status bar from a changed
+    /// presence roster (#977). Never posts `"A participant detached (0
+    /// attached)"` when the last client leaves (no one is attached to see it);
+    /// clears stale participant notices on empty and announces reattachment
+    /// when a client comes back.
+    pub(super) fn apply_session_roster(
+        &mut self,
+        roster: Vec<crate::session_host::Participant>,
+        stale: Option<String>,
+    ) {
+        let before = self.session_participants.len();
+        let after = roster.len();
+        let all_replaced = before > 0
+            && after > 0
+            && !roster
+                .iter()
+                .any(|p| self.session_participants.iter().any(|old| old.id == p.id));
+        self.session_participants = roster;
+        if after == 0 && before > 0 {
+            self.session_detached_empty = true;
+            if self.status.starts_with("A participant ") {
+                self.status = String::from("Ready");
+            }
+        } else if (before == 0 && after > 0 && std::mem::take(&mut self.session_detached_empty))
+            || all_replaced
+        {
+            self.session_detached_empty = false;
+            self.status = if after > 1 {
+                format!("Reattached to the session ({after} attached)")
+            } else {
+                String::from("Reattached to the session")
+            };
+        } else if after > before && before > 0 {
+            self.status = format!("A participant attached read-only ({after} attached)");
+        } else if after < before && after > 0 {
+            self.status = format!("A participant detached ({after} attached)");
+        }
+        if let Some(notice) = stale {
+            self.status = notice;
+        }
+    }
+
+    /// Drain typing attribution and write-control requests from the session
+    /// host: when the typing participant changes, hand the shared cursor over
+    /// (stash the previous typist's caret, restore the new one's); when a
+    /// read-only participant requests control, notify the holder and offer a
+    /// Grant / Deny picker (#1044).
     pub(super) fn poll_session_typing(&mut self) -> bool {
         let Some(channel) = self.session_channel.as_mut() else {
             return false;
         };
         let typists = channel.drain_typing();
-        if typists.is_empty() {
-            return false;
-        }
         let mut changed = false;
         for id in typists {
             if self.session_typist != Some(id) {
                 self.apply_typist_change(id);
                 changed = true;
             }
+        }
+        if !self.popup_open()
+            && let Some((id, name)) = self
+                .session_channel
+                .as_mut()
+                .and_then(|c| c.next_control_request())
+        {
+            use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+            let name: String = name.chars().filter(|c| !c.is_control()).take(48).collect();
+            // Enter may already be on its way to the editor when an unsolicited
+            // request arrives. Sharing write access needs a deliberate choice.
+            let picker = ListPicker::new(
+                ListPurpose::SessionParticipantAction,
+                format!("{name} wants write control"),
+                vec![
+                    ListRow {
+                        id: format!("deny:{id}"),
+                        label: String::from("Deny"),
+                    },
+                    ListRow {
+                        id: format!("grant:{id}"),
+                        label: String::from("Grant write control"),
+                    },
+                ],
+            );
+            self.open_list_picker(picker, "No actions");
+            changed = true;
         }
         changed
     }
@@ -769,6 +1427,273 @@ impl App {
         }
     }
 
+    /// Tear down a seated host and what hangs off it: its parked caret, the
+    /// comment boxes, the turn counters.
+    fn drop_navigator_host(&mut self, host: crate::pair_host::PairHost) {
+        // Drop tears the seat down; its parked caret goes with it.
+        let sites = host.caret_sites();
+        self.collab.carets.retain(|s, _| !sites.contains(s));
+        drop(host);
+        self.pair.navigator_notes.clear();
+        self.clear_navigator_visuals();
+        self.pair.commentary_buf.clear();
+        self.pair.turn_origin = None;
+        self.pair.thinking.clear();
+        self.thinking_popup = None;
+        // The turn counters die with the seat: leaking them made
+        // the NEXT seat's first TurnDone report a dead seat's notes.
+        self.pair.notes_this_turn = 0;
+        self.pair.last_noted_file = None;
+        self.pair.noted_files.clear();
+        self.pair.seated_for = None;
+        self.pair.reply_note = None;
+        self.reply_waiting = None;
+        self.editor.comment_focus = None;
+    }
+
+    /// Palette: choose the navigator's model from the model lists of every
+    /// server in `providers.toml` (or, without that file, of the seat's own
+    /// endpoint). The fetches run off the UI thread;
+    /// [`Self::poll_navigator_models`] opens the picker when they land.
+    pub(super) fn choose_navigator_model(&mut self) {
+        let record = crate::session::read_pair_record(&self.pair.record_path);
+        self.pair.models_source = record
+            .as_ref()
+            .map(|r| (self.pair.record_path.clone(), seat_key(r)));
+        let mut servers: Vec<(String, String)> = crate::pair::providers::load()
+            .into_iter()
+            .map(|p| (p.name, p.base_url))
+            .collect();
+        if servers.is_empty() {
+            let base = record
+                .as_ref()
+                .filter(|r| r.provider.as_deref() == Some("local"))
+                .and_then(|r| r.base_url.clone());
+            let Some(base) = base else {
+                self.status = String::from(
+                    "Navigator: choosing a model needs a local endpoint seat \
+                     (croft pair --provider local --base-url <url> --model <name>) \
+                     or a providers.toml",
+                );
+                return;
+            };
+            servers.push((String::new(), base));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let handles: Vec<_> = servers
+                .into_iter()
+                .map(|(name, base)| {
+                    std::thread::spawn(move || {
+                        let models = crate::pair::models::fetch(&base);
+                        // Later turns learn the wire and limits from the same
+                        // list; a list that failed earlier no longer stands.
+                        if let Ok(list) = &models {
+                            crate::pair::models::publish(&base, list);
+                        }
+                        ServerModels { name, base, models }
+                    })
+                })
+                .collect();
+            let all: Vec<_> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
+            let _ = tx.send(all);
+        });
+        self.pair.models_rx = Some(rx);
+        self.status = String::from("Navigator: fetching the model list...");
+    }
+
+    /// The model list fetches finished: open the picker (or say why not).
+    pub(super) fn poll_navigator_models(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let Some(rx) = &self.pair.models_rx else {
+            return false;
+        };
+        let servers = match rx.try_recv() {
+            Ok(servers) => servers,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Vec::new(),
+        };
+        self.pair.models_rx = None;
+        let current = crate::session::read_pair_record(&self.pair.record_path)
+            .map(|r| (self.pair.record_path.clone(), seat_key(&r)));
+        if current != self.pair.models_source {
+            self.status = String::from("Navigator: the endpoint changed, refresh the model list");
+            return true;
+        }
+        let failed: Vec<String> = servers
+            .iter()
+            .filter_map(|s| {
+                s.models
+                    .as_ref()
+                    .err()
+                    .map(|e| format!("{}: {e}", s.label()))
+            })
+            .collect();
+        if servers.iter().all(|s| s.models.is_err()) {
+            self.status = match failed.first() {
+                Some(e) if failed.len() == 1 => format!("Navigator: cannot list models: {e}"),
+                Some(_) => format!("Navigator: cannot list models: {}", failed.join("; ")),
+                None => String::from("Navigator: cannot list models: the request failed"),
+            };
+            if !failed.is_empty() {
+                self.show_error_card("Navigator: cannot list models", &failed.join("\n"));
+            }
+            return true;
+        }
+        self.open_navigator_model_picker(&servers);
+        if !failed.is_empty() {
+            self.status = format!("Navigator: not listed - {}", failed.join("; "));
+        }
+        true
+    }
+
+    /// The picker over every server's usable chat models, the seat's
+    /// current one marked and pre-selected. With a list of servers each row
+    /// starts with its server's name.
+    pub(super) fn open_navigator_model_picker(&mut self, servers: &[ServerModels]) {
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        let record = crate::session::read_pair_record(&self.pair.record_path);
+        if self.pair.models_source.is_none() {
+            self.pair.models_source = record
+                .as_ref()
+                .map(|r| (self.pair.record_path.clone(), seat_key(r)));
+        }
+        self.pair.model_endpoints = servers
+            .iter()
+            .map(|s| (s.name.clone(), s.base.clone()))
+            .collect();
+        let current_model = record.as_ref().and_then(|r| r.model.clone());
+        let current_base = record.as_ref().and_then(|r| r.base_url.clone());
+        let listed = crate::pair::providers::load();
+        let same_server = |base: &str| {
+            current_base.as_deref().is_some_and(|c| {
+                crate::pair::providers::for_base(&listed, c)
+                    == crate::pair::providers::for_base(&listed, base)
+                    && (c.trim_end_matches('/') == base.trim_end_matches('/')
+                        || crate::pair::providers::for_base(&listed, c).is_some())
+            })
+        };
+        let mut entries: Vec<(&ServerModels, &crate::pair::models::ModelInfo)> = Vec::new();
+        for s in servers {
+            if let Ok(models) = &s.models {
+                entries.extend(models.iter().filter(|m| m.usable()).map(|m| (s, m)));
+            }
+        }
+        let infos: Vec<&crate::pair::models::ModelInfo> = entries.iter().map(|(_, m)| *m).collect();
+        let labels = crate::pair::models::aligned_labels(&infos);
+        let name_w = servers
+            .iter()
+            .map(|s| s.name.chars().count())
+            .max()
+            .unwrap_or(0);
+        let mut selected = 0;
+        let rows: Vec<ListRow> = entries
+            .iter()
+            .zip(labels)
+            .enumerate()
+            .map(|(i, ((s, m), label))| {
+                let is_current =
+                    current_model.as_deref() == Some(m.id.as_str()) && same_server(&s.base);
+                if is_current {
+                    selected = i;
+                }
+                let server = if name_w > 0 {
+                    format!("{:<name_w$}  ", s.name)
+                } else {
+                    String::new()
+                };
+                ListRow {
+                    id: format!("{}\u{1}{}", s.name, m.id),
+                    label: format!("{}{server}{label}", if is_current { "● " } else { "  " }),
+                }
+            })
+            .collect();
+        let mut picker = ListPicker::new(ListPurpose::NavigatorModel, "Navigator Model", rows);
+        picker.selected = selected;
+        self.open_list_picker(picker, "Navigator: the servers list no usable chat models");
+    }
+
+    /// Record `model` as the navigator's and reseat it on the new one.
+    pub(super) fn set_navigator_model(&mut self, row_id: &str) {
+        // A picker row is "<server>\u{1}<model>"; the server is empty
+        // without a providers.toml.
+        let (server, model) = row_id.split_once('\u{1}').unwrap_or(("", row_id));
+        let existing = crate::session::read_pair_record(&self.pair.record_path);
+        let fresh = existing.is_none();
+        let Some(mut record) = existing.or_else(|| {
+            // No seat yet, but a server was chosen from providers.toml: the
+            // choice itself seats the navigator there, so `croft pair` is not
+            // needed first.
+            (!server.is_empty()).then(|| crate::session::PairRecord {
+                model: None,
+                name: server.to_string(),
+                enabled: true,
+                task: None,
+                provider: Some(String::from("local")),
+                base_url: None,
+                context: None,
+                tuning: Default::default(),
+            })
+        }) else {
+            self.status = String::from("Navigator: no seat is configured");
+            return;
+        };
+        // The list was fetched for this very seat; with no seat on file the
+        // list had none either (a pick from providers.toml seats a new one).
+        let expected = (!fresh).then(|| (self.pair.record_path.clone(), seat_key(&record)));
+        if self.pair.models_source != expected {
+            self.status = String::from("Navigator: the endpoint changed, refresh the model list");
+            return;
+        }
+        if !server.is_empty() {
+            let Some(p) = crate::pair::providers::find(server) else {
+                self.status = format!("Navigator: {server} is no longer in providers.toml");
+                return;
+            };
+            if !self
+                .pair
+                .model_endpoints
+                .iter()
+                .any(|(name, base)| name == server && base == &p.base_url)
+            {
+                self.status =
+                    String::from("Navigator: the endpoint changed, refresh the model list");
+                return;
+            }
+            // A server switch starts that server fresh: its address, limits
+            // and wire, never the previous one's.
+            // The caret wears the server's name, unless the user picked a
+            // name of their own (anything but a default or another server's).
+            let stock = matches!(record.name.as_str(), "" | "claude" | "local")
+                || crate::pair::providers::find(&record.name).is_some();
+            if stock {
+                record.name = server.to_string();
+            }
+            record.provider = Some(String::from("local"));
+            record.base_url = Some(p.base_url);
+            record.context = p.context;
+            record.tuning = p.tuning;
+        }
+        record.model = Some(model.to_string());
+        if fresh && let Some(dir) = self.pair.record_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = crate::session::write_pair_record(&self.pair.record_path, &record) {
+            self.status = format!("Navigator: cannot save the model: {e}");
+            return;
+        }
+        if let Some(host) = self.pair.host.take() {
+            self.drop_navigator_host(host);
+        }
+        self.pair.navigator_down = false;
+        self.pair.last_check = None; // reseat on the new model this tick
+        self.status = if record.enabled {
+            format!("Navigator model: {model}; reseating")
+        } else {
+            format!("Navigator model: {model} (the navigator is off)")
+        };
+    }
+
     /// The resident navigator's activation check (docs/MULTIPLAYER.md):
     /// stat the workspace's pair record on a 1s cadence, seat or unseat the
     /// pilot on `enabled` transitions, and — on a plain launch with no
@@ -776,67 +1701,94 @@ impl App {
     /// owner answers the pilot's snapshot requests. Solo guests never host:
     /// the owner's croft does.
     pub(super) fn maybe_seat_navigator(&mut self) -> bool {
+        // Seating reads the conversation history and spawns the CLI: none of
+        // it belongs before the first frame.
+        if crate::startup_gate::first_frame_pending() {
+            return false;
+        }
         let due = self
-            .last_pair_check
+            .pair
+            .last_check
             .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
         if !due {
             return false;
         }
-        self.last_pair_check = Some(std::time::Instant::now());
+        self.pair.last_check = Some(std::time::Instant::now());
         // A rewritten record re-arms seating: after a failed seat the user
         // re-runs `croft pair`, and the CLI promises "a running croft seats
         // it within a second" — but an enabled→enabled rewrite has no other
         // observable transition. The record's BYTES are the signal (every
         // write stamps them, and mtime misses a same-grain rewrite on a
         // coarse-timestamp filesystem).
-        let raw = std::fs::read(&self.pair_record_path).ok();
-        if self.last_pair_record_raw != raw {
-            if self.last_pair_record_raw.is_some() {
-                self.navigator_down = false;
+        // An older croft's record moves over here, before the first read:
+        // only a missing record is worth the extra look.
+        let raw = std::fs::read(&self.pair.record_path).ok().or_else(|| {
+            crate::session::migrate_legacy_pair_record(&self.pair.record_path);
+            std::fs::read(&self.pair.record_path).ok()
+        });
+        let record_changed = self.pair.last_record_raw != raw;
+        if record_changed {
+            if self.pair.last_record_raw.is_some() {
+                self.pair.navigator_down = false;
             }
-            self.last_pair_record_raw = raw.clone();
+            self.pair.last_record_raw = raw.clone();
+            self.pair.inline_recheck = true;
         }
         let record: Option<crate::session::PairRecord> = raw
             .as_deref()
             .and_then(|bytes| serde_json::from_slice(bytes).ok());
+        // The wire and reply cap travel with each turn. A different
+        // context window changes the seat itself.
+        if record_changed && let Some(r) = &record {
+            crate::pair::local::configure(&r.tuning);
+        }
         let want = record.as_ref().is_some_and(|r| r.enabled);
         if !want {
             // Deactivation clears the death latch, so `croft pair --off`
             // then `croft pair` (or a palette off/on) re-activates.
-            self.navigator_down = false;
-            self.pair_lock_denied = None;
+            self.pair.navigator_down = false;
+            self.pair.lock_denied = None;
             // A fix stream cannot outlive the seat: with the navigator
             // deactivated no TurnDone can arrive, and a marker left here
             // spun the row (and woke the renderer) forever (#374 review).
             self.clear_problem_fix();
-            if let Some(host) = self.pair_host.take() {
-                // Drop tears the seat down; its parked caret goes with it.
-                let sites = host.caret_sites();
-                self.collab_carets.retain(|s, _| !sites.contains(s));
-                self.navigator_notes.clear();
-                self.pair_commentary_buf.clear();
-                self.pair_turn_origin = None;
-                // The turn counters die with the seat: leaking them made
-                // the NEXT seat's first TurnDone report a dead seat's notes.
-                self.pair_notes_this_turn = 0;
-                self.pair_last_noted_file = None;
-                self.pair_noted_files.clear();
-                self.editor.comment_focus = None;
+            if let Some(host) = self.pair.host.take() {
+                self.drop_navigator_host(host);
                 self.status = String::from("Navigator unseated");
                 return true;
             }
             return false;
         }
-        if self.pair_host.is_some() {
-            return false;
+        if self.pair.host.is_some() {
+            // Another window may have chosen a different model or server in
+            // the shared record, or a new context window was saved: this one
+            // hosts the navigator, so it replaces its host (the single-host
+            // lock stays held).
+            let changed = record_changed
+                && record
+                    .as_ref()
+                    .is_some_and(|r| self.pair.seated_for.as_ref() != Some(&seat_key(r)));
+            if !changed {
+                return false;
+            }
+            if let Some(host) = self.pair.host.take() {
+                self.drop_navigator_host(host);
+            }
+            self.pair.navigator_down = false;
+        }
+        // A detached rollback may be blocked on the relay this very tick
+        // needs to drain. Leave the app responsive and retry on the next poll.
+        if crate::pair_host::retiring(&self.pair.socket) {
+            return record_changed;
         }
         // The pilot died or failed to seat: do not respawn it every second.
         // The user re-activates (off/on) to try again; a fresh croft retries.
-        if self.navigator_down {
+        if self.pair.navigator_down {
             return false;
         }
         if self
-            .collab_config
+            .collab
+            .config
             .as_ref()
             .is_some_and(|(_, role)| *role == crate::collab::CollabRole::Guest)
         {
@@ -844,16 +1796,16 @@ impl App {
         }
         let record = record.expect("want implies a record");
         let mut self_appointed_now = false;
-        if self.collab_config.is_none() {
+        if self.collab.config.is_none() {
             // Only one croft may self-appoint owner per workspace: two owners
             // would both claim site id 1 and corrupt the shared buffer. Claim
             // the single-host lock first; if another croft holds it, do not
             // host (keep checking — take over when that croft exits).
-            if self.pair_host_lock.is_none() {
-                match crate::session::try_acquire_pair_host_lock(&self.pair_host_lock_path) {
+            if self.pair.host_lock.is_none() {
+                match crate::session::try_acquire_pair_host_lock(&self.pair.host_lock_path) {
                     Ok(lock) => {
-                        self.pair_host_lock = Some(lock);
-                        self.pair_lock_denied = None;
+                        self.pair.host_lock = Some(lock);
+                        self.pair.lock_denied = None;
                     }
                     Err(e) => {
                         // Announced ONCE per reason: the takeover poll keeps
@@ -863,10 +1815,10 @@ impl App {
                             crate::session::PairHostLockError::Busy => PairLockDenial::Busy,
                             crate::session::PairHostLockError::Io(_) => PairLockDenial::Io,
                         };
-                        if self.pair_lock_denied == Some(denial) {
+                        if self.pair.lock_denied == Some(denial) {
                             return false;
                         }
-                        self.pair_lock_denied = Some(denial);
+                        self.pair.lock_denied = Some(denial);
                         // Busy and unopenable read the same from here (no
                         // host this tick, poll again) but not to the user:
                         // one has a window to close, the other has a path
@@ -879,28 +1831,28 @@ impl App {
                             crate::session::PairHostLockError::Io(e) => format!(
                                 "Navigator '{}': cannot open host lock {}: {e}",
                                 record.name,
-                                self.pair_host_lock_path.display()
+                                self.pair.host_lock_path.display()
                             ),
                         };
                         return true;
                     }
                 }
             }
-            if let Err(e) = crate::collab::ensure_relay(&self.pair_socket) {
+            if let Err(e) = crate::collab::ensure_relay(&self.pair.socket) {
                 self.status = format!("Navigator: relay failed: {e}");
                 // The spawn failure's sibling: this window holds the lock
                 // but cannot host without a relay. Release it so another
                 // window can try; this one retries next second and may
                 // re-acquire.
-                self.pair_host_lock = None;
+                self.pair.host_lock = None;
                 return true;
             }
-            self.collab_config = Some((self.pair_socket.clone(), crate::collab::CollabRole::Owner));
-            self.last_collab_connect = None; // connect this tick, not in 2s
+            self.collab.config = Some((self.pair.socket.clone(), crate::collab::CollabRole::Owner));
+            self.collab.last_connect = None; // connect this tick, not in 2s
             self_appointed_now = true;
         }
         let cfg = crate::pair::PairConfig {
-            socket: self.pair_socket.clone(),
+            socket: self.pair.socket.clone(),
             workspace: self.tree.root.clone(),
             name: record.name.clone(),
             model: record.model.clone(),
@@ -913,10 +1865,12 @@ impl App {
             provider: crate::pair::Provider::from_record(
                 record.provider.as_deref(),
                 record.base_url.as_deref(),
-            ),
+            )
+            .with_context(record.context),
         };
+        crate::pair::local::configure(&record.tuning);
         #[cfg(test)]
-        let spawned = match &self.pair_spawn_override {
+        let spawned = match &self.pair.spawn_override {
             Some(spawn) => spawn(&cfg),
             None => crate::pair_host::PairHost::spawn(cfg),
         };
@@ -928,11 +1882,12 @@ impl App {
                     "Navigator '{}' seated (Cmd+K Q asks, Cmd+K Y yields)",
                     host.title()
                 );
-                self.pair_host = Some(host);
+                self.pair.host = Some(host);
+                self.pair.seated_for = Some(seat_key(&record));
             }
             Err(e) => {
                 self.status = format!("Navigator failed to seat: {e}");
-                self.navigator_down = true; // no 1s retry storm
+                self.pair.navigator_down = true; // no 1s retry storm
                 if self_appointed_now {
                     // A window that cannot host must not block one that can:
                     // undo the self-appointment made moments ago (nothing
@@ -940,8 +1895,8 @@ impl App {
                     // the lock so another croft may claim the seat. A host
                     // whose PILOT died later keeps both — it is still the
                     // live collab owner and re-seats on re-activation.
-                    self.collab_config = None;
-                    self.pair_host_lock = None;
+                    self.collab.config = None;
+                    self.pair.host_lock = None;
                 }
             }
         }
@@ -952,7 +1907,7 @@ impl App {
     /// OUTPUT channel, note/turn/death news to the status line, and the
     /// active file's note snapshot for the gutter marks and popup.
     pub(super) fn poll_pair(&mut self) -> bool {
-        let Some(host) = self.pair_host.as_mut() else {
+        let Some(host) = self.pair.host.as_mut() else {
             return false;
         };
         let name = host.name().to_string();
@@ -961,29 +1916,40 @@ impl App {
         let mut died = false;
         for event in events {
             match event {
-                crate::pair_host::PairEvent::Commentary(text) => {
+                crate::pair::PairEvent::Commentary(text) => {
                     // The navigator's voice is its comment boxes: prose
                     // accumulates and lands as one box when the turn ends.
                     if !text.trim().is_empty() {
-                        if !self.pair_commentary_buf.is_empty() {
-                            self.pair_commentary_buf.push('\n');
+                        if !self.pair.commentary_buf.is_empty() {
+                            self.pair.commentary_buf.push('\n');
                         }
-                        self.pair_commentary_buf.push_str(text.trim_end());
+                        self.pair.commentary_buf.push_str(text.trim_end());
                     }
                 }
-                crate::pair_host::PairEvent::NoteAdded { file, row, body } => {
+                crate::pair::PairEvent::Thinking(text) => {
+                    if let Some(popup) = self.thinking_popup.as_mut() {
+                        popup.set_text(&text);
+                    }
+                    self.pair.thinking = text;
+                }
+                crate::pair::PairEvent::NoteAdded { file, row, body } => {
                     let snippet: String = body.chars().take(60).collect();
                     self.status = format!("{name} commented on {file}:{}: {snippet}", row + 1);
-                    self.pair_notes_this_turn += 1;
-                    self.pair_noted_files.insert(file.clone());
-                    self.pair_last_noted_file = Some(file);
+                    self.pair.notes_this_turn += 1;
+                    self.pair.noted_files.insert(file.clone());
+                    self.pair.last_noted_file = Some(file);
                 }
-                crate::pair_host::PairEvent::TurnDone { cancelled, failed } => {
-                    let mut notes = std::mem::take(&mut self.pair_notes_this_turn);
-                    let mut files = std::mem::take(&mut self.pair_noted_files);
-                    let file = self.pair_last_noted_file.take();
-                    let prose = std::mem::take(&mut self.pair_commentary_buf);
-                    let origin = self.pair_turn_origin.take();
+                crate::pair::PairEvent::TurnDone { cancelled, failed } => {
+                    let mut notes = std::mem::take(&mut self.pair.notes_this_turn);
+                    let mut files = std::mem::take(&mut self.pair.noted_files);
+                    let file = self.pair.last_noted_file.take();
+                    let prose = std::mem::take(&mut self.pair.commentary_buf);
+                    let origin = self.pair.turn_origin.take();
+                    if self.pair.thinking.is_empty() {
+                        self.thinking_popup = None;
+                    }
+                    let reply_note = self.pair.reply_note.take();
+                    self.reply_waiting = None;
                     // Whatever the outcome, the fix turn is over: the row's
                     // spinner stops, and the LSP's next publish decides
                     // whether the row itself goes (#374).
@@ -1014,12 +1980,31 @@ impl App {
                                 (f, row)
                             })
                         });
-                        let landed = anchor.as_ref().and_then(|(f, row)| {
-                            self.pair_host
-                                .as_ref()
-                                .and_then(|h| h.add_note_now(f, *row, prose.trim()))
-                        });
+                        // A reply's answer continues the thread it answers.
+                        // When the append fails (the shared lock stayed busy, or
+                        // the box was ignored meanwhile) the answer is not lost:
+                        // it falls through to OUTPUT below.
+                        let mut appended = false;
+                        let landed_id = match (reply_note, &self.pair.host) {
+                            (Some(id), Some(h)) if h.append_to_note(id, prose.trim()) => {
+                                appended = true;
+                                Some(id)
+                            }
+                            _ => anchor.as_ref().and_then(|(f, row)| {
+                                self.pair
+                                    .host
+                                    .as_ref()
+                                    .and_then(|h| h.add_note_now(f, *row, prose.trim()))
+                            }),
+                        };
+                        // Scroll the answer into view: it lands below the
+                        // caret and sat off screen until the caret moved.
+                        if landed_id.is_some() {
+                            self.reveal_box = landed_id;
+                        }
+                        let landed = landed_id;
                         match (landed, anchor) {
+                            (Some(_), None) if appended => {}
                             (Some(_), Some((f, _))) => {
                                 notes += 1;
                                 files.insert(f);
@@ -1035,11 +2020,19 @@ impl App {
                             }
                         }
                     }
+                    let visual =
+                        !cancelled && failed.is_none() && self.pair.visuals.receive(&prose);
                     self.status = if cancelled {
                         format!("{name}: turn cancelled")
                     } else if let Some(err) = failed {
-                        let err: String = err.chars().take(80).collect();
-                        format!("{name}: turn failed: {err}")
+                        let short: String = err.chars().take(80).collect();
+                        self.show_error_card(&format!("{name}: turn failed"), &err);
+                        format!("{name}: turn failed: {short}")
+                    } else if visual {
+                        let chord = crate::command_registry::platform_hint(
+                            crate::command_registry::Command::NavigatorVisualize.keybinding_hint(),
+                        );
+                        format!("{name} · visualization ready · {chord} to review")
                     } else if notes > 0 {
                         format!(
                             "{name} finished: {} · F4 to review",
@@ -1049,7 +2042,7 @@ impl App {
                         format!("{name} finished its turn")
                     };
                 }
-                crate::pair_host::PairEvent::Died(reason) => {
+                crate::pair::PairEvent::Died(reason) => {
                     self.status = format!("Navigator: {reason}");
                     died = true;
                 }
@@ -1057,21 +2050,27 @@ impl App {
         }
         if died {
             let sites = self
-                .pair_host
+                .pair
+                .host
                 .take()
                 .map(|h| h.caret_sites())
                 .unwrap_or_default();
-            self.collab_carets.retain(|s, _| !sites.contains(s));
-            self.navigator_notes.clear();
-            self.pair_commentary_buf.clear();
-            self.pair_turn_origin = None;
+            self.collab.carets.retain(|s, _| !sites.contains(s));
+            self.pair.navigator_notes.clear();
+            self.clear_navigator_visuals();
+            self.pair.commentary_buf.clear();
+            self.pair.turn_origin = None;
+            self.pair.thinking.clear();
+            self.thinking_popup = None;
+            self.pair.reply_note = None;
+            self.reply_waiting = None;
             self.clear_problem_fix();
             // The turn counters die with the seat (see the unseat twin).
-            self.pair_notes_this_turn = 0;
-            self.pair_last_noted_file = None;
-            self.pair_noted_files.clear();
+            self.pair.notes_this_turn = 0;
+            self.pair.last_noted_file = None;
+            self.pair.noted_files.clear();
             self.editor.comment_focus = None;
-            self.navigator_down = true; // no auto-respawn; re-activate to retry
+            self.pair.navigator_down = true; // no auto-respawn; re-activate to retry
             return true;
         }
         // Refresh the active file's snapshot every tick: rows move under
@@ -1081,11 +2080,11 @@ impl App {
             .path
             .as_ref()
             .and_then(|p| collab_file_key(&self.tree.root, p))
-            && let Some(host) = &self.pair_host
+            && let Some(host) = &self.pair.host
         {
             let snap = host.notes_snapshot(&file);
-            if self.navigator_notes.get(&file) != Some(&snap) {
-                self.navigator_notes.insert(file, snap);
+            if self.pair.navigator_notes.get(&file) != Some(&snap) {
+                self.pair.navigator_notes.insert(file, snap);
                 changed = true;
             }
         }
@@ -1097,7 +2096,7 @@ impl App {
     /// `selection` carrying selected text when the scope came from one.
     /// Cmd+K Q, the gutter menu, and the body menu all land here.
     pub(super) fn open_ask_navigator(&mut self, range: (usize, usize), selection: String) {
-        let Some(host) = &self.pair_host else {
+        let Some(host) = &self.pair.host else {
             self.status =
                 String::from("Navigator is not active (run croft pair in this workspace)");
             return;
@@ -1106,14 +2105,29 @@ impl App {
             self.status = format!("{} is mid-turn; wait for it to finish", host.name());
             return;
         }
-        let Some(file) = self
+        let key = self
             .editor
             .path
             .as_ref()
-            .and_then(|p| collab_file_key(&self.tree.root, p))
-        else {
-            self.status = String::from("Ask Navigator: no active workspace file");
-            return;
+            .and_then(|p| collab_file_key(&self.tree.root, p));
+        let file = match key {
+            Some(f) => f,
+            // Outside the workspace (a system header, a dependency): only a
+            // selection can be asked about; it goes out read-only under its
+            // absolute path, which no workspace key can be.
+            None if !selection.is_empty() => match self.editor.path.as_ref() {
+                Some(p) => p.to_string_lossy().into_owned(),
+                None => {
+                    self.status = String::from("Ask Navigator: no active file");
+                    return;
+                }
+            },
+            None => {
+                self.status = String::from(
+                    "Ask Navigator: this file is outside the workspace; select a fragment to ask about it",
+                );
+                return;
+            }
         };
         let scope = if range.0 == range.1 {
             format!("line {}", range.0 + 1)
@@ -1135,7 +2149,7 @@ impl App {
     /// is comment-only (host-enforced): its say lands as anchored notes and
     /// commentary, and it must ask before editing.
     pub(super) fn yield_to_navigator(&mut self) {
-        let Some(host) = &self.pair_host else {
+        let Some(host) = &self.pair.host else {
             self.status =
                 String::from("Navigator is not active (run croft pair in this workspace)");
             return;
@@ -1158,7 +2172,7 @@ impl App {
             Ok(()) => {
                 self.status = format!("Yielded {file} to {} (comment-only turn)", host.name());
                 // Anchor the turn's prose commentary at the caret.
-                self.pair_turn_origin = Some((file, self.editor.cursor_row));
+                self.begin_navigator_turn(file, self.editor.cursor_row);
             }
             Err(e) => self.status = format!("Yield failed: {e}"),
         }
@@ -1172,10 +2186,10 @@ impl App {
     /// re-engage it (this is RE-engagement, not ambush), and a buffer state
     /// is scanned at most once. Runs once per frame tick; true = turn sent.
     pub(super) fn tick_proactive_navigator(&mut self) -> bool {
-        if !self.proactive_navigator_enabled {
+        if !self.pair.proactive_navigator_enabled {
             return false;
         }
-        let Some(host) = &self.pair_host else {
+        let Some(host) = &self.pair.host else {
             return false;
         };
         if host.is_busy() || self.editor.comment_focus.is_some() {
@@ -1198,10 +2212,10 @@ impl App {
             return false;
         };
         let seq = self.editor.edit_seq;
-        if self.proactive_scanned.get(&path) == Some(&seq) {
+        if self.pair.proactive_scanned.get(&path) == Some(&seq) {
             return false;
         }
-        self.proactive_scanned.insert(path.clone(), seq);
+        self.pair.proactive_scanned.insert(path.clone(), seq);
         let Some(file) = collab_file_key(&self.tree.root, &path) else {
             return false;
         };
@@ -1218,7 +2232,7 @@ impl App {
         match host.send_yield_turn(&file, &content) {
             Ok(()) => {
                 self.status = format!("{} is taking a look at {file}:{}", host.name(), row + 1);
-                self.pair_turn_origin = Some((file, row));
+                self.begin_navigator_turn(file, row);
                 true
             }
             Err(_) => false,
@@ -1228,23 +2242,31 @@ impl App {
     /// Palette toggle for the proactive looks, persisted like the inline
     /// blame preference.
     pub(super) fn toggle_proactive_navigator(&mut self) {
-        self.proactive_navigator_enabled = !self.proactive_navigator_enabled;
-        self.status = if self.proactive_navigator_enabled {
+        self.pair.proactive_navigator_enabled = !self.pair.proactive_navigator_enabled;
+        self.status = if self.pair.proactive_navigator_enabled {
             String::from("Navigator proactive comments: on")
         } else {
             String::from("Navigator proactive comments: off")
         };
-        if !cfg!(test) {
-            self.report_unsaved_setting(crate::prefs::save_proactive_navigator(
-                self.proactive_navigator_enabled,
-            ));
-        }
+        let on = self.pair.proactive_navigator_enabled;
+        let saved = if cfg!(test) {
+            Ok(())
+        } else {
+            crate::prefs::save_proactive_navigator(on)
+        };
+        self.note_saved_setting(saved, |s| s.disable_proactive_navigator = !on);
     }
 
     /// Palette toggle: flip the workspace's pair record and let the next
     /// activation check seat or unseat the pilot (within a second).
     pub(super) fn toggle_navigator(&mut self) {
-        let current = crate::session::read_pair_record(&self.pair_record_path);
+        let current = crate::session::read_pair_record(&self.pair.record_path);
+        // With servers in providers.toml and no seat yet, "on" means choosing
+        // where: the picker seats the navigator on the pick.
+        if current.is_none() && !crate::pair::providers::load().is_empty() {
+            self.choose_navigator_model();
+            return;
+        }
         let enabled = !current.as_ref().is_some_and(|r| r.enabled);
         let record = crate::session::PairRecord {
             model: current.as_ref().and_then(|r| r.model.clone()),
@@ -1259,13 +2281,20 @@ impl App {
             // CLI - with a model name claude does not even have.
             provider: current.as_ref().and_then(|r| r.provider.clone()),
             base_url: current.as_ref().and_then(|r| r.base_url.clone()),
+            // The declared window survives too: without it a toggled seat
+            // stops trimming and refusing oversized turns.
+            context: current.as_ref().and_then(|r| r.context),
+            tuning: current
+                .as_ref()
+                .map(|r| r.tuning.clone())
+                .unwrap_or_default(),
         };
-        if let Some(dir) = self.pair_record_path.parent() {
+        if let Some(dir) = self.pair.record_path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        match crate::session::write_pair_record(&self.pair_record_path, &record) {
+        match crate::session::write_pair_record(&self.pair.record_path, &record) {
             Ok(()) => {
-                self.last_pair_check = None; // act on this tick, not in 1s
+                self.pair.last_check = None; // act on this tick, not in 1s
                 self.status = if enabled {
                     format!("Navigator '{}' activated; seating", record.name)
                 } else {
@@ -1279,13 +2308,116 @@ impl App {
     /// Palette: drop every navigator comment — the pilot's anchors, the
     /// per-file snapshots, and the boxes they feed.
     pub(super) fn clear_navigator_notes(&mut self) {
-        if let Some(host) = &self.pair_host {
+        if let Some(host) = &self.pair.host {
             host.clear_notes();
         }
-        self.navigator_notes.clear();
+        self.pair.navigator_notes.clear();
+        self.clear_navigator_visuals();
         self.editor.comment_boxes.clear();
         self.editor.comment_focus = None;
         self.status = String::from("Navigator comments cleared");
+    }
+
+    /// An accepted turn replaces the previous display before the first
+    /// event arrives, including when the new model sends no reasoning.
+    pub(super) fn begin_navigator_turn(&mut self, file: String, row: usize) {
+        self.pair.turn_origin = Some((file, row));
+        self.pair.thinking.clear();
+        if let Some(popup) = &mut self.thinking_popup {
+            popup.set_text("Waiting for the model's reasoning...");
+            popup.follow_tail();
+        }
+    }
+
+    /// **Navigator: Show Thinking**: the last turn's reasoning in its own
+    /// popup (not the OUTPUT channel, which truncates long lines).
+    pub(super) fn show_navigator_thinking(&mut self) {
+        if self.thinking_popup.take().is_some() {
+            return;
+        }
+        if self.pair.thinking.trim().is_empty() && self.pair.turn_origin.is_none() {
+            self.status = String::from("Navigator: no reasoning from the last turn");
+            return;
+        }
+        let area = self.editor.last_full_area;
+        let anchor = (area.x + 2, area.y + 1);
+        let mut popup =
+            crate::widgets::hover_popup::HoverPopup::new(self.pair.thinking.clone(), anchor);
+        if self.pair.thinking.trim().is_empty() {
+            popup.set_text("Waiting for the model's reasoning...");
+        }
+        popup.scroll = u16::MAX;
+        self.thinking_popup = Some(popup);
+    }
+
+    /// Palette: start the navigator's conversation over. The saved history
+    /// goes (the local conversation, the claude session id), so do the
+    /// comments, and the seat is replaced: its worker keeps the old
+    /// conversation in memory until it is.
+    pub(super) fn new_navigator_conversation(&mut self) {
+        let Some(record) = crate::session::read_pair_record(&self.pair.record_path) else {
+            self.status = String::from("Navigator: no seat is configured");
+            return;
+        };
+        if self
+            .collab
+            .config
+            .as_ref()
+            .is_some_and(|(_, role)| *role == crate::collab::CollabRole::Guest)
+        {
+            self.status =
+                String::from("Start a new conversation in the window hosting the navigator");
+            return;
+        }
+        // If a different window owns the worker, deleting its files here
+        // cannot clear its in-memory history. Hold ownership through reset.
+        let _owner = if self.pair.host.is_none() && self.pair.host_lock.is_none() {
+            if let Some(dir) = self.pair.host_lock_path.parent()
+                && let Err(e) = std::fs::create_dir_all(dir)
+            {
+                self.status = format!("Navigator: cannot open the host directory ({e})");
+                return;
+            }
+            match crate::session::try_acquire_pair_host_lock(&self.pair.host_lock_path) {
+                Ok(lock) => Some(lock),
+                Err(crate::session::PairHostLockError::Busy) => {
+                    self.status = String::from(
+                        "Start a new conversation in the window hosting the navigator",
+                    );
+                    return;
+                }
+                Err(crate::session::PairHostLockError::Io(e)) => {
+                    self.status = format!("Navigator: cannot lock the workspace ({e})");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        // Dropping the host signals stop before the worker can commit
+        // another turn. Forgetting also waits out any write already underway.
+        if let Some(host) = self.pair.host.take() {
+            self.drop_navigator_host(host);
+        }
+        let provider = crate::pair::Provider::from_record(
+            record.provider.as_deref(),
+            record.base_url.as_deref(),
+        );
+        let base = match &provider {
+            crate::pair::Provider::Local { base_url, .. } => Some(base_url.as_str()),
+            crate::pair::Provider::Claude => None,
+        };
+        if let Err(e) = crate::pair::forget_conversation(&self.tree.root, &record.name, base) {
+            self.status = format!("Navigator: could not clear the saved conversation ({e})");
+            return;
+        }
+        self.pair.seated_for = None;
+        self.pair.navigator_down = false;
+        self.pair.last_check = None;
+        self.pair.thinking.clear();
+        self.thinking_popup = None;
+        self.clear_navigator_notes();
+        self.status = String::from("Navigator: new conversation");
     }
 
     /// Phase D per-tick collab pump (docs/MULTIPLAYER.md): connect lazily,
@@ -1293,9 +2425,18 @@ impl App {
     /// edits into ops BEFORE applying inbound ones (the echo-storm
     /// invariant), then resolve inbound events against the open buffers.
     pub(super) fn poll_collab(&mut self) -> bool {
+        if self.collab.session.is_none() && self.collab.config.is_none() {
+            return false;
+        }
+        self.poll_collab_active()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn poll_collab_active(&mut self) -> bool {
         use crate::collab::{CollabChannel, CollabEvent, CollabRole, CollabSession};
-        if self.collab.is_none() {
-            let Some((socket, role)) = self.collab_config.clone() else {
+        if self.collab.session.is_none() {
+            let Some((socket, role)) = self.collab.config.clone() else {
                 return false;
             };
             // While the link is down there is no doc to converge panes of a
@@ -1305,25 +2446,36 @@ impl App {
             // exactly ONE divergent text per file, and a second divergent
             // pane would be silently replaced by the attach pass.
             let mirrored = self.mirror_offline_siblings();
+            if role == CollabRole::Guest {
+                match crate::collab::solo_relay_ready() {
+                    Ok(true) => {}
+                    Ok(false) => return mirrored,
+                    Err(e) => {
+                        self.status = format!("Could not start the collaboration relay: {e}");
+                        return true;
+                    }
+                }
+            }
             let due = self
-                .last_collab_connect
+                .collab
+                .last_connect
                 .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2));
             if !due {
                 return mirrored;
             }
-            self.last_collab_connect = Some(std::time::Instant::now());
+            self.collab.last_connect = Some(std::time::Instant::now());
             match CollabChannel::connect(&socket, role) {
                 Some(ch) => {
                     let mut session = CollabSession::new(ch, collab_display_name());
                     if session.role == CollabRole::Guest {
                         session.send_notes_request();
                     }
-                    self.collab = Some(session);
+                    self.collab.session = Some(session);
                 }
                 None => return mirrored,
             }
         }
-        let mut session = self.collab.take().expect("connected above");
+        let mut session = self.collab.session.take().expect("connected above");
         let root = self.tree.root.clone();
         let mut changed = false;
 
@@ -1341,8 +2493,7 @@ impl App {
                     }
                 }
             };
-            collect(&self.editor.editors);
-            for group in self.editor_layout.inactive_groups() {
+            for group in self.editor_layout.all_groups(&self.editor) {
                 collect(&group.editors);
             }
             for file in files {
@@ -1361,6 +2512,7 @@ impl App {
         // (guests never write shared files). Diffing it against the doc
         // would broadcast a delete-everything/reinsert-the-old-file op set
         // and revert every peer; the attach pass below seeds it instead.
+        let is_owner = !self.is_collab_guest();
         let mut extract = |editors: &mut [crate::widgets::editor::Editor]| {
             for ed in editors.iter_mut() {
                 if ed.has_non_text_view() {
@@ -1369,19 +2521,21 @@ impl App {
                 let Some(file) = ed.path.as_ref().and_then(|p| collab_file_key(&root, p)) else {
                     continue;
                 };
-                if ed.collab_doc_gen == 0
-                    || ed.edit_seq == ed.collab_synced_seq
-                    || !session.is_live(&file)
-                {
+                if ed.collab_doc_gen == 0 || !session.is_live(&file) {
                     continue;
+                }
+                if ed.edit_seq == ed.collab_synced_seq {
+                    continue;
+                }
+                if is_owner {
+                    session.set_doc_final_newline(&file, ed.has_final_newline());
                 }
                 session.local_change(&file, &ed.lines.join("\n"));
                 ed.collab_synced_seq = ed.edit_seq;
                 ed.collab_doc_gen = session.doc_gen(&file).unwrap_or(0);
             }
         };
-        extract(&mut self.editor.editors);
-        for group in self.editor_layout.inactive_groups_mut() {
+        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
             extract(&mut group.editors);
         }
 
@@ -1389,7 +2543,7 @@ impl App {
         // requested file as a background tab when needed, so guest edits
         // land in a real buffer that saves, auto-saves, and reloads through
         // the one code path.
-        let events = session.poll(|file| self.owner_buffer_text(&root, file));
+        let events = session.poll_with_meta(|file| self.owner_buffer_doc(&root, file));
         for event in events {
             changed = true;
             match event {
@@ -1400,7 +2554,8 @@ impl App {
                     // the driver can still reject it (#1207). Any other
                     // peer's edit opens none (#919).
                     let group = self
-                        .collab_stream
+                        .collab
+                        .stream
                         .as_ref()
                         .filter(|st| st.file == file && st.site == site)
                         .map(|st| st.undo_group);
@@ -1409,7 +2564,7 @@ impl App {
                 CollabEvent::Bootstrapped { file, text } => {
                     let doc_gen = session.doc_gen(&file).unwrap_or(0);
                     let owner_text = text.clone();
-                    let base = self.collab_offline_base.remove(&file);
+                    let base = self.collab.offline_base.remove(&file);
                     if let Some(kept) = self.finish_collab_bootstrap(&root, &file, text, doc_gen) {
                         // A buffer diverged while the link was down: replay
                         // the divergence as local edits so the offline work
@@ -1444,11 +2599,12 @@ impl App {
                             .and_then(|p| std::fs::read_to_string(p).ok())
                         {
                             Some(disk) => {
-                                self.collab_offline_base
+                                self.collab
+                                    .offline_base
                                     .insert(file, disk.replace("\r\n", "\n"));
                             }
                             None => {
-                                self.collab_offline_base.remove(&file);
+                                self.collab.offline_base.remove(&file);
                             }
                         }
                     }
@@ -1466,11 +2622,11 @@ impl App {
                     // (a re-broadcast of a parked caret keeps its old tag
                     // age, or the tag would never fade).
                     let name: String = name.chars().take(24).collect();
-                    let moved = self.collab_carets.get(&site).is_none_or(|c| {
+                    let moved = self.collab.carets.get(&site).is_none_or(|c| {
                         c.file != file || c.row != row || c.col != col || c.name != name
                     });
                     if moved {
-                        self.collab_carets.insert(
+                        self.collab.carets.insert(
                             site,
                             CollabCaret {
                                 file,
@@ -1492,7 +2648,7 @@ impl App {
                     // whole status row.
                     let name: String = name.chars().take(24).collect();
                     let same = |st: &CollabStreamInfo| st.file == file && st.site == site;
-                    let previous = self.collab_stream.take();
+                    let previous = self.collab.stream.take();
                     let undo_group = match &previous {
                         Some(st) if active && same(st) => st.undo_group,
                         _ => next_remote_undo_group(),
@@ -1503,7 +2659,7 @@ impl App {
                     if let Some(st) = previous.filter(|st| !(active && same(st))) {
                         self.end_collab_undo_group(&root, &st.file, st.undo_group);
                     }
-                    self.collab_stream = active.then_some(CollabStreamInfo {
+                    self.collab.stream = active.then_some(CollabStreamInfo {
                         file,
                         name,
                         site,
@@ -1521,6 +2677,66 @@ impl App {
                 CollabEvent::NotesRequested => {
                     for note in self.notes.all().to_vec() {
                         session.send_note(&note);
+                    }
+                }
+                CollabEvent::Renamed { from, to } => {
+                    self.rekey_collab_ui_state(&from, &to);
+                    if let (Some(old_path), Some(new_path)) = (
+                        crate::collab::contained_path(&root, &from),
+                        crate::collab::contained_path(&root, &to),
+                    ) {
+                        let had_open_tab = self.editor_layout.all_groups(&self.editor).any(|g| {
+                            g.editors.iter().any(|e| {
+                                e.path
+                                    .as_deref()
+                                    .is_some_and(|p| p.strip_prefix(&old_path).is_ok())
+                            })
+                        });
+                        self.rename_open_path_everywhere(&old_path, &new_path);
+                        self.rename_review_boxes_path(&old_path, &new_path);
+                        self.sync_open_file_poll_mtime();
+                        for dir in [old_path.parent(), new_path.parent()].into_iter().flatten() {
+                            if let Some(idx) = self.tree.index_of_dir(dir) {
+                                self.tree.refresh_children(idx);
+                            }
+                        }
+                        if let Some(lsp) = self.lsp.manager.as_mut() {
+                            let is_dir = new_path.is_dir();
+                            lsp.did_rename_files(vec![crate::lsp::manager::FileRenameOp {
+                                old: old_path,
+                                new: new_path,
+                                is_dir,
+                            }]);
+                        }
+                        if had_open_tab {
+                            self.status = format!("Shared file renamed: {from} \u{2192} {to}");
+                        }
+                    }
+                }
+                CollabEvent::DocMeta {
+                    file,
+                    final_newline,
+                } => {
+                    if let Some(path) = crate::collab::contained_path(&root, &file) {
+                        for ed in self
+                            .editor_layout
+                            .all_groups_mut(&mut self.editor)
+                            .flat_map(|g| g.editors.iter_mut())
+                        {
+                            if !ed.has_non_text_view() && ed.path.as_deref() == Some(path.as_path())
+                            {
+                                let was_synced = ed.edit_seq == ed.collab_synced_seq;
+                                ed.set_final_newline(final_newline);
+                                if was_synced {
+                                    // Echo suppression: `set_final_newline` bumps
+                                    // `edit_seq` (and `last_edit_at`) for delayed
+                                    // autosave; keep `collab_synced_seq` aligned
+                                    // when no unextracted local edit was pending.
+                                    ed.collab_synced_seq = ed.edit_seq;
+                                }
+                                changed = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1548,7 +2764,15 @@ impl App {
                 let Some(doc_gen) = session.doc_gen(&file) else {
                     continue;
                 };
-                if ed.collab_doc_gen == doc_gen
+                if ed.collab_doc_gen == 0
+                    && is_owner
+                    && session.known_doc_final_newline(&file).is_none()
+                {
+                    session.set_doc_final_newline(&file, ed.has_final_newline());
+                }
+                let doc_fnl = session.known_doc_final_newline(&file);
+                let meta_differs = doc_fnl.is_some_and(|fnl| ed.has_final_newline() != fnl);
+                if (ed.collab_doc_gen == doc_gen && !meta_differs)
                     || (ed.collab_doc_gen != 0 && ed.edit_seq != ed.collab_synced_seq)
                 {
                     continue;
@@ -1563,12 +2787,17 @@ impl App {
                     ed.replace_all_lines(text.split('\n').map(str::to_string).collect());
                     changed = true;
                 }
+                if let Some(doc_fnl) = doc_fnl
+                    && ed.has_final_newline() != doc_fnl
+                {
+                    ed.set_final_newline(doc_fnl);
+                    changed = true;
+                }
                 ed.collab_synced_seq = ed.edit_seq;
                 ed.collab_doc_gen = doc_gen;
             }
         };
-        attach(&mut self.editor.editors);
-        for group in self.editor_layout.inactive_groups_mut() {
+        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
             attach(&mut group.editors);
         }
 
@@ -1581,9 +2810,9 @@ impl App {
             && session.is_live(&file)
         {
             let caret = (file, self.editor.cursor_row, self.editor.cursor_col);
-            if self.collab_caret_sent.as_ref() != Some(&caret) {
+            if self.collab.caret_sent.as_ref() != Some(&caret) {
                 session.send_caret(&caret.0, caret.1, caret.2);
-                self.collab_caret_sent = Some(caret);
+                self.collab.caret_sent = Some(caret);
             }
         }
 
@@ -1591,8 +2820,40 @@ impl App {
             self.drop_lost_collab_session(session);
             return true;
         }
-        self.collab = Some(session);
+        self.collab.session = Some(session);
         changed | self.collab_labels_dirty()
+    }
+
+    /// Re-key local collab UI state (peer carets, stream badge, sent caret,
+    /// offline merge bases) when a workspace path moves `from -> to` (#1382).
+    pub(super) fn rekey_collab_ui_state(&mut self, from: &str, to: &str) {
+        use crate::collab::rekey_path;
+        for caret in self.collab.carets.values_mut() {
+            if let Some(next) = rekey_path(&caret.file, from, to) {
+                caret.file = next;
+            }
+        }
+        if let Some(st) = self.collab.stream.as_mut()
+            && let Some(next) = rekey_path(&st.file, from, to)
+        {
+            st.file = next;
+        }
+        if let Some((file, _, _)) = self.collab.caret_sent.as_mut()
+            && let Some(next) = rekey_path(file, from, to)
+        {
+            *file = next;
+        }
+        let moved_bases: Vec<(String, String)> = self
+            .collab
+            .offline_base
+            .keys()
+            .filter_map(|k| rekey_path(k, from, to).map(|next| (k.clone(), next)))
+            .collect();
+        for (old_k, new_k) in moved_bases {
+            if let Some(base) = self.collab.offline_base.remove(&old_k) {
+                self.collab.offline_base.insert(new_k, base);
+            }
+        }
     }
 
     /// The relay hung up (EOF or a failed write): keeping the dead session
@@ -1605,7 +2866,7 @@ impl App {
         // whole diverged buffer replays and reads the owner's concurrent
         // (unseen) edits as deletions.
         for (file, text) in session.live_texts() {
-            self.collab_offline_base.insert(file, text);
+            self.collab.offline_base.insert(file, text);
         }
         self.status = String::from("Shared session link lost; reconnecting");
     }
@@ -1616,11 +2877,12 @@ impl App {
     pub(super) fn collab_labels_dirty(&mut self) -> bool {
         let now = std::time::Instant::now();
         let any = self
-            .collab_carets
+            .collab
+            .carets
             .values()
             .any(|c| now.duration_since(c.last_moved) < CARET_LABEL_FADE);
-        let flipped = any != self.collab_labels_visible;
-        self.collab_labels_visible = any;
+        let flipped = any != self.collab.labels_visible;
+        self.collab.labels_visible = any;
         flipped
     }
 
@@ -1629,11 +2891,11 @@ impl App {
     /// when the pilot broadcasts StreamState(inactive), not optimistically —
     /// the revert is the pilot's to confirm.
     pub fn collab_cancel_stream(&mut self) {
-        let Some(stream) = &self.collab_stream else {
+        let Some(stream) = &self.collab.stream else {
             self.status = "No AI stream is active".into();
             return;
         };
-        let Some(session) = &mut self.collab else {
+        let Some(session) = &mut self.collab.session else {
             self.status = "No AI stream is active".into();
             return;
         };
@@ -1646,7 +2908,7 @@ impl App {
     /// the stream), else the top visible row so the button is always in
     /// view; None when no stream targets the active file.
     pub(super) fn stream_stop_row(&self) -> Option<usize> {
-        let stream = self.collab_stream.as_ref()?;
+        let stream = self.collab.stream.as_ref()?;
         let active = self
             .editor
             .path
@@ -1656,7 +2918,8 @@ impl App {
             return None;
         }
         Some(
-            self.collab_carets
+            self.collab
+                .carets
                 .get(&stream.site)
                 .filter(|c| c.file == stream.file)
                 .map(|c| c.row)
@@ -1712,7 +2975,12 @@ impl App {
     /// buffer if any, else open it as a background tab (keeping the owner's
     /// focus where it was) and read that. None declines the request
     /// (missing, unreadable, or not a text buffer).
+    #[cfg(test)]
     pub(super) fn owner_buffer_text(&mut self, root: &Path, file: &str) -> Option<String> {
+        self.owner_buffer_doc(root, file).map(|(text, _)| text)
+    }
+
+    pub(super) fn owner_buffer_doc(&mut self, root: &Path, file: &str) -> Option<(String, bool)> {
         let path = crate::collab::contained_path(root, file)?;
         // First TEXT tab with the path: a diff tab of the same file found
         // first must not make the owner decline a share its real buffer
@@ -1723,13 +2991,13 @@ impl App {
                 && ed.image.is_none()
                 && ed.sheet.is_none()
         };
-        if let Some(ed) = self.editor.editors.iter().find(is_text) {
-            return Some(ed.lines.join("\n"));
-        }
-        for group in self.editor_layout.inactive_groups() {
-            if let Some(ed) = group.editors.iter().find(is_text) {
-                return Some(ed.lines.join("\n"));
-            }
+        if let Some(ed) = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+            .find(is_text)
+        {
+            return Some((ed.lines.join("\n"), ed.has_final_newline()));
         }
         if !path.is_file() {
             return None;
@@ -1739,7 +3007,8 @@ impl App {
         let opened = self.editor.active_index();
         self.editor.select(keep);
         let ed = &self.editor.editors[opened];
-        (ed.diff.is_none() && ed.image.is_none() && ed.sheet.is_none()).then(|| ed.lines.join("\n"))
+        (ed.diff.is_none() && ed.image.is_none() && ed.sheet.is_none())
+            .then(|| (ed.lines.join("\n"), ed.has_final_newline()))
     }
 
     /// Close a remote undo group in every text tab of `file` (#1207).
@@ -1747,12 +3016,10 @@ impl App {
         let Some(path) = crate::collab::contained_path(root, file) else {
             return;
         };
-        let groups = self.editor_layout.inactive_groups_mut();
         for ed in self
-            .editor
-            .editors
-            .iter_mut()
-            .chain(groups.into_iter().flat_map(|g| g.editors.iter_mut()))
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|g| g.editors.iter_mut())
         {
             if ed.path.as_deref() == Some(path.as_path()) && !ed.has_non_text_view() {
                 ed.end_remote_undo_group(group);
@@ -1810,16 +3077,13 @@ impl App {
             ed.collab_synced_seq = ed.edit_seq;
             ed.collab_doc_gen = doc_gen;
         };
-        for ed in self.editor.editors.iter_mut() {
+        for ed in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|g| g.editors.iter_mut())
+        {
             if ed.path.as_deref() == Some(path.as_path()) {
                 apply(ed);
-            }
-        }
-        for group in self.editor_layout.inactive_groups_mut() {
-            for ed in group.editors.iter_mut() {
-                if ed.path.as_deref() == Some(path.as_path()) {
-                    apply(ed);
-                }
             }
         }
     }
@@ -1858,7 +3122,7 @@ impl App {
                 return;
             }
             if ed.lines != lines {
-                ed.replace_all_lines(lines.clone());
+                ed.replace_notebook_backing_lines(lines.clone());
             }
             ed.collab_synced_seq = ed.edit_seq;
             ed.collab_doc_gen = doc_gen;
@@ -1866,16 +3130,13 @@ impl App {
         // Every matching TEXT tab (see apply_collab_spans): first-found let
         // a diff tab of the file swallow the snapshot while the text tab
         // went unmarked.
-        for ed in self.editor.editors.iter_mut() {
+        for ed in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|g| g.editors.iter_mut())
+        {
             if ed.path.as_deref() == Some(path.as_path()) {
                 finish(ed);
-            }
-        }
-        for group in self.editor_layout.inactive_groups_mut() {
-            for ed in group.editors.iter_mut() {
-                if ed.path.as_deref() == Some(path.as_path()) {
-                    finish(ed);
-                }
             }
         }
         self.status = format!("{file} is now live-shared");
@@ -1889,7 +3150,7 @@ impl App {
     /// up.
     pub(super) fn is_collab_guest(&self) -> bool {
         matches!(
-            self.collab_config,
+            self.collab.config,
             Some((_, crate::collab::CollabRole::Guest))
         )
     }
@@ -1925,8 +3186,18 @@ impl App {
         }
         match crate::git::add_worktree_lane(&repo, &mut lane) {
             Ok(()) => {
-                self.add_workspace_folder(lane.path.clone());
+                // The pane needs only the folder git just made. Were it to
+                // wait for the Explorer's section, a cancelled or replaced
+                // load would leave a lane that never opens and whose name
+                // is taken. Only its agent waits, so that the review queue
+                // sees the first file it writes.
                 self.open_lane_pane(&lane);
+                let opened = self.status.clone();
+                self.load_workspace(
+                    workspace_load::Request::Add(lane.path.clone()),
+                    true,
+                    Some(Box::new(move |app| app.status = opened)),
+                );
             }
             Err(why) => self.status = format!("Could not create the lane: {why}"),
         }
@@ -1967,7 +3238,11 @@ impl App {
         };
         term.set_manual_name(Some(format!("Lane: {slug}")));
         if let Some(cmd) = &launch {
-            term.write_input(lane_launch_input(cmd).as_bytes());
+            self.lane_launches.push(LaneLaunch {
+                lane: lane.path.clone(),
+                pane: term.uid(),
+                command: cmd.clone(),
+            });
         }
         let seated = launch.is_some();
         // Recorded BEFORE the insert: `insert_terminal` saves the terminal
@@ -1987,6 +3262,7 @@ impl App {
                 branch: lane.branch.clone(),
                 agent: if seated { agent.clone() } else { None },
                 base: lane.base.clone(),
+                launch_owed: false,
             },
         );
         self.insert_terminal(term);
@@ -2004,6 +3280,62 @@ impl App {
             lane.path.display(),
             lane.branch
         );
+    }
+
+    /// Start the agents of new and restored lanes that are workspace roots by
+    /// now, each in a pane nobody has typed into. One whose folder did not
+    /// come, or whose pane went on to something else, is left to the user:
+    /// the review queue would miss its writes, or it would run in the wrong
+    /// place.
+    pub(super) fn start_lane_agents(&mut self) {
+        if self.lane_launches.is_empty() {
+            return;
+        }
+        let waiting = self.lane_launches.len();
+        for launch in std::mem::take(&mut self.lane_launches) {
+            if self
+                .workspace_load
+                .as_ref()
+                .is_some_and(|load| load.may_open(&launch.lane))
+            {
+                self.lane_launches.push(launch);
+                continue;
+            }
+            let Some(term) = self.terminals.iter_mut().find(|t| t.uid() == launch.pane) else {
+                continue;
+            };
+            let open = self.lane_panes.get(&launch.pane).is_some_and(|lane| {
+                self.roots
+                    .iter()
+                    .any(|root| root.as_os_str() == lane.path.as_str())
+            });
+            let why = if !open {
+                "its folder is not in the workspace"
+            } else if term.has_had_input() {
+                "its pane was used meanwhile"
+            } else {
+                term.write_input(lane_launch_input(&launch.command).as_bytes());
+                continue;
+            };
+            let note = format!("the lane's agent was not started: {why}");
+            crate::output::push(
+                "Agents",
+                crate::output::OutputLevel::Warn,
+                &format!(
+                    "{}: {note}. Its launch line: {}",
+                    launch.lane.display(),
+                    launch.command
+                ),
+            );
+            self.status = if open {
+                format!("Lane {}: {note}", launch.lane.display())
+            } else {
+                format!("{} ({note})", self.status)
+            };
+        }
+        if self.lane_launches.len() < waiting {
+            self.save_terminal_session_if_hosted();
+        }
     }
 
     /// The review-queue summary, one row per agent, grouped by the workspace
@@ -2209,8 +3541,8 @@ impl App {
     /// sees only what is on disk, and the tab's edits are not there yet.
     /// A sheet cell still being typed into is an unsaved edit too.
     pub(super) fn unsaved_file_under(&self, dir: &Path) -> Option<String> {
-        std::iter::once(&self.editor)
-            .chain(self.editor_layout.inactive_groups())
+        self.editor_layout
+            .all_groups(&self.editor)
             .flat_map(|g| g.editors.iter())
             .filter(|e| e.dirty || e.sheet_pending_cell().is_some())
             .find_map(|e| e.path.as_deref().filter(|p| p.starts_with(dir)))
@@ -2346,6 +3678,64 @@ impl App {
         }
     }
 
+    /// Capture complete, unfiltered directory listings at the beginning of a
+    /// working interval. A rename alone cannot distinguish a new file from
+    /// an atomic replacement. When no reliable listing exists we decline to
+    /// claim that the destination was absent.
+    pub(super) fn snapshot_agent_directories(&mut self) {
+        self.pre_agent_dirs = None;
+        let Some(start) = self.agent_work_started() else {
+            return;
+        };
+        let dirs: Vec<_> = self
+            .tree
+            .nodes
+            .iter()
+            .filter(|node| node.is_dir && node.expanded)
+            .map(|node| node.path.clone())
+            .collect();
+        let snapshot = AgentDirectories::default();
+        let result = snapshot.clone();
+        let worker = std::thread::Builder::new()
+            .name("agent-directory-names".into())
+            .spawn(move || {
+                let mut known = std::collections::HashMap::new();
+                // Bound both the walk and the retained names. Only a complete
+                // listing is evidence, including hidden and ignored entries.
+                let mut budget = 32_768usize;
+                for dir in dirs {
+                    if budget == 0 || std::sync::Arc::strong_count(&result) == 1 {
+                        break;
+                    }
+                    let Ok(dir) = dir.canonicalize() else {
+                        continue;
+                    };
+                    let stamp = || std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+                    let Some(before) = stamp().filter(|t| *t <= start) else {
+                        continue;
+                    };
+                    let Ok(entries) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    let names = entries
+                        .map(|entry| {
+                            budget = budget.checked_sub(1)?;
+                            Some(entry.ok()?.file_name())
+                        })
+                        .collect::<Option<std::collections::HashSet<_>>>();
+                    if let Some(names) = names
+                        && stamp() == Some(before)
+                    {
+                        known.insert(dir, names);
+                    }
+                }
+                let _ = result.set(known);
+            });
+        if worker.is_ok() {
+            self.pre_agent_dirs = Some(snapshot);
+        }
+    }
+
     /// Seat, re-judge, or unseat the agent in EVERY pane (#344), from the
     /// `(shell_pid, process_name)` samples the pill uses, and queue the
     /// transitions. Driven over panes rather than over samples: a pane whose
@@ -2359,6 +3749,7 @@ impl App {
         samples: &[(i32, String)],
         quiet_after: std::time::Duration,
     ) -> bool {
+        let previous_start = self.agent_work_started();
         let by_pid: std::collections::HashMap<i32, &str> = samples
             .iter()
             .map(|(pid, name)| (*pid, name.as_str()))
@@ -2396,6 +3787,9 @@ impl App {
             ));
             t.set_agent(next);
             changed = true;
+        }
+        if changed && self.agent_work_started() != previous_start {
+            self.snapshot_agent_directories();
         }
         changed
     }
@@ -2468,6 +3862,15 @@ impl App {
         names
     }
 
+    /// A tab last synced after work started could already contain an
+    /// intermediate write from this watcher batch.
+    pub(super) fn agent_work_started(&self) -> Option<std::time::SystemTime> {
+        self.terminals
+            .iter()
+            .filter_map(|t| t.agent_started())
+            .min()
+    }
+
     /// Record each changed file against every working agent, hashing its
     /// current content. A file that cannot be read right now is skipped
     /// rather than recorded at a stale hash.
@@ -2477,9 +3880,23 @@ impl App {
     /// otherwise sit in the queue forever pointing at a file that is not
     /// there (its lane staying visible with it). Only attribution — adding
     /// or updating a row — needs a working agent to attribute to.
+    #[cfg(test)]
     pub(super) fn attribute_writes_to_working_agents(
         &mut self,
         changed: &std::collections::BTreeSet<PathBuf>,
+    ) -> bool {
+        self.attribute_writes_to_working_agents_with(changed, &std::collections::BTreeSet::new())
+    }
+
+    /// [`Self::attribute_writes_to_working_agents`], told which of `changed`
+    /// the watcher reported created. A row this creates gets its implicit
+    /// baseline (#1051) decided now, from what was true at this write: the
+    /// open tab's text the sweep kept, else Local History and git, read on a
+    /// job that settles the row's `Pending` baseline when it lands.
+    pub(super) fn attribute_writes_to_working_agents_with(
+        &mut self,
+        changed: &std::collections::BTreeSet<PathBuf>,
+        created: &std::collections::BTreeSet<PathBuf>,
     ) -> bool {
         let working = self.working_agents();
         let mut any = false;
@@ -2487,7 +3904,11 @@ impl App {
         // symlinked root the direct check never hits, so leaving it inside
         // would pay `files x roots` canonicalisations on every drain.
         let root_canons = self.root_canons();
-        for path in changed {
+        let started = self
+            .agent_work_started()
+            .unwrap_or_else(std::time::SystemTime::now);
+        let mut reads = Vec::new();
+        for orig in changed {
             // Only workspace files: an agent editing its own config under
             // $HOME is not part of this workspace's review queue. ANY root
             // counts, not just the primary — a secondary folder's files are
@@ -2502,7 +3923,7 @@ impl App {
             // The path is recorded in the form the ROOT uses, so the ledger's
             // keys match what the Explorer's rows are keyed on and a later
             // "mark reviewed" finds the row instead of adding a second.
-            let Some(under_root) = self.path_under_roots(&root_canons, path) else {
+            let Some(under_root) = self.path_under_roots(&root_canons, orig) else {
                 continue;
             };
             let path = &under_root;
@@ -2511,7 +3932,32 @@ impl App {
                 // agent's pane is no reason to blame it for the user's
                 // own save.
                 crate::agent_lane::Baseline::Hash(hash) if !working.is_empty() => {
-                    any |= self.agent_ledger.record_write(path, hash, &working);
+                    let first_write = working
+                        .iter()
+                        .any(|agent| !self.agent_ledger.has_entry(agent, path));
+                    let pre_agent = if first_write {
+                        self.pre_agent_token += 1;
+                        let token = self.pre_agent_token;
+                        let prior = self.agent_ledger.last_attributed_file(path);
+                        reads.push(PreAgentRead {
+                            path: path.clone(),
+                            token,
+                            written_hash: hash,
+                            before_hash: prior.map(|r| r.current_hash),
+                            prior_millis: prior.map(|r| r.last_write_millis),
+                            buffer: self.pre_agent_buffers.remove(&pre_agent_key(path)),
+                            created: created.contains(orig) || created.contains(path),
+                            cutoff: std::fs::metadata(path)
+                                .and_then(|m| m.modified())
+                                .map_or(started, |stamp| stamp.min(started)),
+                        });
+                        crate::agent_lane::PreAgentBaseline::Pending { token }
+                    } else {
+                        crate::agent_lane::PreAgentBaseline::Unknown
+                    };
+                    any |= self
+                        .agent_ledger
+                        .record_write_with_baseline(path, hash, &working, pre_agent);
                 }
                 crate::agent_lane::Baseline::Hash(_) => {}
                 // The agent deleted it: the row goes, rather than sitting in
@@ -2523,7 +3969,291 @@ impl App {
                 crate::agent_lane::Baseline::Unreadable => {}
             }
         }
+        // A tab's kept pre-agent text is for the write this event reports:
+        // once the event is in, attributed or not, it is spent. One left
+        // behind would be offered to a later, unrelated first write.
+        if !self.pre_agent_buffers.is_empty() {
+            for path in changed {
+                self.pre_agent_buffers.remove(&pre_agent_key(path));
+            }
+        }
+        self.spawn_pre_agent_reads(reads);
         any
+    }
+
+    /// Start the job that decides each [`PreAgentRead`]'s baseline.
+    fn spawn_pre_agent_reads(&mut self, reads: Vec<PreAgentRead>) {
+        if reads.is_empty() {
+            return;
+        }
+        let names: Vec<(PathBuf, u64)> = reads.iter().map(|r| (r.path.clone(), r.token)).collect();
+        let history_root = self.history_root.clone();
+        let job = crate::jobs::Job::spawn("agent baseline", crate::jobs::Start::Now, move || {
+            let store = agent_baseline_store(&history_root);
+            reads
+                .iter()
+                .map(|read| {
+                    let baseline = read_pre_agent_baseline(&history_root, &store, read);
+                    (read.path.clone(), read.token, baseline)
+                })
+                .collect()
+        });
+        match job {
+            Ok(job) => {
+                self.pre_agent_jobs
+                    .push((agent_ledger_key(self.workspace_root()), names, job))
+            }
+            // No thread, no read: say there is no baseline rather than leave
+            // the rows waiting forever.
+            Err(_) => {
+                for (path, token) in names {
+                    self.agent_ledger.settle_pre_agent(
+                        &path,
+                        token,
+                        crate::agent_lane::PreAgentBaseline::Unavailable,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Settle the rows whose implicit-baseline read has landed (#1051).
+    /// Returns whether any row changed, so its count gets drawn.
+    pub(super) fn poll_pre_agent_reads(&mut self) -> bool {
+        let mut changed = false;
+        let mut i = 0;
+        while i < self.pre_agent_jobs.len() {
+            let settled = match self.pre_agent_jobs[i].2.poll() {
+                crate::jobs::Poll::Pending => {
+                    i += 1;
+                    continue;
+                }
+                crate::jobs::Poll::Done(results) => results,
+                // The crash notice has said so; the rows say there is no
+                // baseline rather than wait forever.
+                crate::jobs::Poll::Died => self.pre_agent_jobs[i]
+                    .1
+                    .iter()
+                    .map(|(path, token)| {
+                        (
+                            path.clone(),
+                            *token,
+                            crate::agent_lane::PreAgentBaseline::Unavailable,
+                        )
+                    })
+                    .collect(),
+            };
+            let (owner, _, _) = self.pre_agent_jobs.remove(i);
+            changed |= self.finish_baselines(&owner, settled);
+        }
+        changed
+    }
+
+    pub(super) fn finish_baselines(
+        &mut self,
+        owner: &str,
+        results: Vec<(PathBuf, u64, crate::agent_lane::PreAgentBaseline)>,
+    ) -> bool {
+        let active = owner == agent_ledger_key(self.workspace_root());
+        let ledger = if active {
+            &mut self.agent_ledger
+        } else if let Some(ledger) = self.pending_ledgers.get_mut(owner) {
+            ledger
+        } else {
+            return false;
+        };
+        let mut changed = false;
+        for (path, token, baseline) in results {
+            changed |= ledger.settle_pre_agent(&path, token, baseline);
+        }
+        if !active
+            && !self.pre_agent_jobs.iter().any(|(root, _, _)| root == owner)
+            && let Some(store) = &self.agent_ledger_store
+            && Self::store_agent_ledger(store, owner.to_owned(), ledger)
+        {
+            self.pending_ledgers.remove(owner);
+            // A workspace being prepared may have read the ledger as it was
+            // before this, with nothing parked left to correct it.
+            self.refresh_pending_workspace();
+        }
+        changed && active
+    }
+
+    /// Wait for every implicit-baseline read in flight and settle its rows.
+    #[cfg(test)]
+    pub(super) fn settle_pre_agent_reads(&mut self) {
+        for (owner, names, job) in std::mem::take(&mut self.pre_agent_jobs) {
+            let settled = job.wait().unwrap_or_else(|| {
+                names
+                    .into_iter()
+                    .map(|(path, token)| {
+                        (
+                            path,
+                            token,
+                            crate::agent_lane::PreAgentBaseline::Unavailable,
+                        )
+                    })
+                    .collect()
+            });
+            self.finish_baselines(&owner, settled);
+        }
+    }
+
+    /// The baseline one agent-lane row diffs and counts against (#345,
+    /// #1051), as raw bytes, whether it is a review, and the Local History
+    /// snapshot it is when Restore Snapshot may write it back.
+    ///
+    /// A reviewed row uses exactly the snapshot recorded at its review. A
+    /// never-reviewed row uses the implicit baseline decided at the agent's
+    /// first write and nothing else: no live tab, index or `HEAD` is read
+    /// here, since by now each may already hold the agent's change. Anything
+    /// missing refuses rather than falls back to another baseline.
+    fn agent_lane_baseline(
+        history_root: &Path,
+        agent: &str,
+        row: &crate::agent_lane::LaneFile,
+    ) -> Result<(Vec<u8>, bool, Option<u64>), String> {
+        use crate::agent_lane::PreAgentBaseline;
+        let path = &row.path;
+        if let Some(expected_hash) = row.reviewed_hash {
+            let Some(millis) = row.reviewed_millis else {
+                return Err(format!(
+                    "{} was reviewed before a snapshot existed - nothing to diff against",
+                    path.display()
+                ));
+            };
+            let holds = |file: &Path| {
+                let content = std::fs::read(file).ok()?;
+                (crate::agent_lane::content_hash(&content) == expected_hash).then_some(content)
+            };
+            // By its place in Local History, and when the path has come to
+            // name another file since, by the copy kept under the path itself.
+            let content = crate::history::snapshot_file_in(history_root, path, millis)
+                .and_then(|file| holds(&file))
+                .or_else(|| {
+                    let store = agent_baseline_store(history_root);
+                    crate::history::entries_in_resolved(&store, path, path)
+                        .iter()
+                        .find_map(|snap| holds(&snap.file))
+                });
+            let Some(content) = content else {
+                return Err(format!(
+                    "The snapshot {} was reviewed against is no longer available",
+                    path.display()
+                ));
+            };
+            return Ok((content, true, Some(millis)));
+        }
+        // croft's own copies go by the path as the row has it, wherever a link
+        // in it leads by now.
+        let read = |root: &Path, millis: u64| {
+            let own = (root != history_root)
+                .then(|| crate::history::snapshot_file_in_resolved(root, path, path, millis));
+            own.unwrap_or_else(|| crate::history::snapshot_file_in(root, path, millis))
+                .and_then(|file| std::fs::read(file).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "The copy of {} from before {agent} changed it is no longer available",
+                        path.display()
+                    )
+                })
+        };
+        match row.pre_agent {
+            PreAgentBaseline::History { millis } => {
+                Ok((read(history_root, millis)?, false, Some(millis)))
+            }
+            PreAgentBaseline::HistoryCopy {
+                millis,
+                copy_millis,
+            } => Ok((
+                read(&agent_baseline_store(history_root), copy_millis)?,
+                false,
+                Some(millis),
+            )),
+            PreAgentBaseline::Captured { millis } => Ok((
+                read(&agent_baseline_store(history_root), millis)?,
+                false,
+                None,
+            )),
+            PreAgentBaseline::Empty => Ok((Vec::new(), false, None)),
+            PreAgentBaseline::Pending { .. } => Err(format!(
+                "Still reading what {} held before {agent} changed it",
+                path.display()
+            )),
+            PreAgentBaseline::Unknown | PreAgentBaseline::Unavailable => Err(format!(
+                "{} has not been reviewed yet, and croft has no record of it from before {agent} changed it",
+                path.display()
+            )),
+        }
+    }
+
+    /// Both sides of an agent-lane row's diff and `+n −m` (#345, #1051),
+    /// decoded as the file's tab decodes it (UTF-8 when no tab has it, a
+    /// byte-order mark first). Refuses a side that is not text in that
+    /// encoding: decoding it lossily turns different bytes into the same
+    /// replacement characters, and a count of `+0 −0` for a changed file
+    /// tells the reviewer there is nothing to look at.
+    pub(super) fn agent_lane_texts(
+        &self,
+        agent: &str,
+        row: &crate::agent_lane::LaneFile,
+    ) -> Result<AgentLaneTexts, String> {
+        Self::read_lane_texts(
+            &self.history_root,
+            self.lane_tab_encoding(&row.path),
+            agent,
+            row,
+        )
+    }
+
+    pub(super) fn lane_tab_encoding(&self, path: &Path) -> Option<&'static encoding_rs::Encoding> {
+        self.editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+            .find(|e| e.diff.is_none() && e.path.as_deref() == Some(path))
+            .map(|e| e.encoding)
+    }
+
+    pub(super) fn read_lane_texts(
+        history_root: &Path,
+        encoding: Option<&'static encoding_rs::Encoding>,
+        agent: &str,
+        row: &crate::agent_lane::LaneFile,
+    ) -> Result<AgentLaneTexts, String> {
+        let path = &row.path;
+        let encoding = encoding.unwrap_or_else(|| {
+            crate::file_encoding::declared_for(path, crate::editorconfig::for_file(path).charset)
+                .map_or(encoding_rs::UTF_8, |c| c.encoding)
+        });
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > crate::agent_lane::MAX_HASH_BYTES) {
+            return Err(format!("{} is too large to diff", path.display()));
+        }
+        let (baseline, reviewed, restore_millis) =
+            Self::agent_lane_baseline(history_root, agent, row)?;
+        let disk =
+            std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        let decode = |bytes: &[u8]| {
+            if let Some((bom, len)) = encoding_rs::Encoding::for_bom(bytes) {
+                return bom
+                    .decode_without_bom_handling_and_without_replacement(&bytes[len..])
+                    .map(|s| s.into_owned());
+            }
+            crate::widgets::editor::decode_blob(bytes, encoding)
+        };
+        let (Some(before), Some(after)) = (decode(&baseline), decode(&disk)) else {
+            return Err(format!(
+                "{} is not {} text - its changes cannot be shown line by line",
+                path.display(),
+                encoding.name()
+            ));
+        };
+        Ok(AgentLaneTexts {
+            before,
+            after,
+            reviewed,
+            restore: restore_millis.map(|millis| (millis, baseline)),
+            encoding,
+        })
     }
 
     /// `path` expressed under whichever workspace root owns it, or `None`
@@ -2653,6 +4383,20 @@ impl App {
             .map(|s| s.millis)
     }
 
+    /// Keep `bytes` in croft's own `store` under `path` exactly as spelled, so
+    /// the copy is found again whatever a link in it leads to (#983).
+    pub(super) fn record_agent_copy(store: &Path, path: &Path, bytes: &[u8]) -> Option<u64> {
+        crate::history::record_kept_resolved_in(store, path, bytes, now_millis()).ok()
+    }
+
+    /// Record what `path` held when it was reviewed: in Local History, and a
+    /// copy of croft's own that a redirected link doesn't hide.
+    fn record_reviewed(history_root: &Path, path: &Path, bytes: &[u8]) -> Option<u64> {
+        let store = agent_baseline_store(history_root);
+        let _ = Self::record_agent_copy(&store, path, bytes);
+        Self::record_review_baseline(history_root, path, bytes)
+    }
+
     /// Agents: Review a Changed File (#345): every lane's files in a picker,
     /// labelled as the AGENT LANE section labels them; Enter opens the
     /// chosen file's diff since review, as a click on its row does.
@@ -2661,7 +4405,7 @@ impl App {
         use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
         let mut rows = Vec::new();
         self.pending_lane_picks.clear();
-        for row in self.agent_lane_panel_rows() {
+        for row in self.agent_lane_panel_rows(true) {
             if let LaneRow::File {
                 agent,
                 path,
@@ -2686,24 +4430,55 @@ impl App {
             self.status = String::from("No agent has changed a file");
             return;
         }
-        self.list_picker = Some(ListPicker::new(
+        self.replace_list_picker(ListPicker::new(
             ListPurpose::AgentLaneFile,
             String::from("Review a file an agent changed"),
             rows,
         ));
     }
 
-    /// Diff one agent-lane row against the snapshot that was its baseline
-    /// when the user last marked it reviewed (#345), rather than against
-    /// HEAD.
+    /// Populate counts as they arrive even if the sidebar is hidden.
+    /// The selected file may have moved when another write arrived.
+    pub(super) fn refresh_lane_picker(&mut self) {
+        use crate::widgets::list_picker::ListPurpose;
+        if !self
+            .list_picker
+            .as_ref()
+            .is_some_and(|p| matches!(p.purpose, ListPurpose::AgentLaneFile))
+        {
+            return;
+        }
+        let Some(old) = self.list_picker.take() else {
+            return;
+        };
+        let selected = old
+            .selected_row()
+            .and_then(|r| r.id.parse::<usize>().ok())
+            .and_then(|i| self.pending_lane_picks.get(i))
+            .cloned();
+        self.pick_agent_lane_file();
+        if let Some(picker) = self.list_picker.as_mut() {
+            let id = self
+                .pending_lane_picks
+                .iter()
+                .position(|p| Some(p) == selected.as_ref())
+                .map(|i| i.to_string())
+                .unwrap_or_default();
+            picker.restore_view(old.query, old.cursor, &id, old.selected, old.scroll);
+        }
+    }
+
+    /// Diff one agent-lane row against the snapshot it was reviewed against
+    /// (#345) or, never reviewed, against what the file held before the agent
+    /// first wrote it (#1051), labelled `(reviewed)` or `(before <agent>)`.
     ///
-    /// Refuses rather than falling back to a different baseline. A row with
-    /// no recorded snapshot (never reviewed, or reviewed before the store
-    /// had one) and a row whose snapshot has since been PRUNED — the store
-    /// keeps 50 per file against a 1s autosave, so this is a live case, not
-    /// only a legacy one — both say so. A diff against a baseline other than
-    /// the one claimed is worse than no diff, because the user cannot see
-    /// which one they got.
+    /// Refuses rather than falling back to a different baseline. A reviewed
+    /// row whose snapshot was never recorded or has since been PRUNED — the
+    /// store keeps 50 per file against a 1s autosave, so this is a live case,
+    /// not only a legacy one — says so, and so does a never-reviewed row whose
+    /// content from before the agent croft has no record of. A diff against a
+    /// baseline other than the one claimed is worse than no diff, because the
+    /// user cannot see which one they got.
     pub(crate) fn diff_agent_lane_row(&mut self, agent: &str, path: &Path) {
         // "Restore Snapshot" writes to the path recorded here, and only
         // `open_timeline_diff` cleared it. Browsing a.txt's timeline and then
@@ -2713,63 +4488,81 @@ impl App {
         // leaves the PREVIOUS diff on screen, and arming restore to that is
         // exactly the stale pairing this guards.
         self.history_restore = None;
+        self.history_restore_target = None;
         let Some(row) = self
             .agent_ledger
             .lane(agent)
             .into_iter()
             .find(|f| f.path == path)
+            .cloned()
         else {
             self.status = format!("{} is not in {agent}'s lane", path.display());
             return;
         };
-        let Some(millis) = row.reviewed_millis else {
-            self.status = if row.reviewed_hash.is_some() {
-                format!(
-                    "{} was reviewed before a snapshot existed - nothing to diff against",
-                    path.display()
-                )
-            } else {
-                format!("{} has not been reviewed yet", path.display())
-            };
-            return;
+        let texts = match self.agent_lane_texts(agent, &row) {
+            Ok(texts) => texts,
+            Err(msg) => {
+                self.status = msg;
+                return;
+            }
         };
-        let Some(snap_file) = crate::history::snapshot_file_in(&self.history_root, path, millis)
-        else {
-            self.status = format!(
-                "The snapshot {} was reviewed against is no longer available",
-                path.display()
-            );
-            return;
-        };
-        let Ok(content) = std::fs::read(&snap_file) else {
-            self.status = format!("Could not read the reviewed snapshot of {}", path.display());
-            return;
-        };
-        // Snapshots hold raw bytes; decode like the local-history diff above
-        // so a UTF-16 file diffs as text rather than mojibake.
-        let enc = encoding_rs::Encoding::for_bom(&content)
-            .map(|(e, _)| e)
-            .unwrap_or(encoding_rs::UTF_8);
-        let text = enc.decode(&content).0.into_owned();
-        let rel = match path.strip_prefix(&self.tree.root) {
-            Ok(r) => r.to_string_lossy().into_owned(),
-            Err(_) => path.display().to_string(),
-        };
-        let label = std::path::PathBuf::from(format!("{rel} (reviewed)"));
-        let unsaved = self.unsaved_text_in_any_group(path);
-        if let Err(e) = self
-            .editor
-            .open_head_diff_with_text_resolved(label, &text, path, false, unsaved)
-        {
+        let rel = self
+            .roots
+            .owning_root(path)
+            .and_then(|root| path.strip_prefix(root).ok())
+            .or_else(|| path.strip_prefix(&self.tree.root).ok())
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let label = std::path::PathBuf::from(if texts.reviewed {
+            format!("{rel} (reviewed)")
+        } else {
+            format!("{rel} (before {agent})")
+        });
+        // The working side is the file on disk, as the row's count is: the
+        // agent's writes are there, and a tab's unsaved text is the user's.
+        if let Err(e) = self.editor.open_head_diff_with_texts(
+            label,
+            &texts.before,
+            &texts.after,
+            path,
+            false,
+            false,
+        ) {
             self.status = format!("Could not open the reviewed diff: {e}");
             return;
         }
-        self.tag_open_diff(crate::widgets::diff::DiffSource::FixedLeft { left_text: text });
-        // Armed to the snapshot now on screen, matching `open_timeline_diff`:
-        // "Restore Snapshot" puts back the version the user reviewed.
-        self.history_restore = Some((path.to_path_buf(), millis, content));
+        self.tag_open_diff(crate::widgets::diff::DiffSource::FixedLeft {
+            left_text: texts.before,
+        });
+        // A later write re-diffs the view in place, decoded the same way.
+        if let Some(diff) = self.editor.diff.as_mut() {
+            diff.text_encoding = texts.encoding;
+        }
+        // Armed only to a real Local History snapshot, matching
+        // `open_timeline_diff`: "Restore Snapshot" puts back the version on
+        // screen. A tab's re-encoded text or a git blob is never written
+        // back as if it were the file's original bytes.
+        self.history_restore = texts
+            .restore
+            .map(|(millis, content)| (path.to_path_buf(), millis, content));
+        self.history_restore_target = self
+            .history_restore
+            .as_ref()
+            .map(|(p, _, _)| crate::history::resolved_path(p));
+        self.history_restore_seats = self
+            .history_restore
+            .as_ref()
+            .zip(self.history_restore_target.as_deref())
+            .and_then(|((p, millis, content), target)| {
+                crate::history::seats_of_content(&self.history_root, p, target, *millis, content)
+            })
+            .unwrap_or_default();
         self.focus_pane(Pane::Editor);
-        self.status = format!("{rel}: changes since you last reviewed it");
+        self.status = if texts.reviewed {
+            format!("{rel}: changes since you last reviewed it")
+        } else {
+            format!("{rel}: changes since before {agent} wrote")
+        };
     }
 
     /// Mark one file reviewed in one agent's lane (#345): the content on
@@ -2807,7 +4600,7 @@ impl App {
         match std::fs::read(path) {
             Ok(bytes) => {
                 let hash = crate::agent_lane::content_hash(&bytes);
-                let snap = Self::record_review_baseline(&self.history_root, path, &bytes);
+                let snap = Self::record_reviewed(&self.history_root, path, &bytes);
                 self.agent_ledger.mark_reviewed(agent, path, hash, snap)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2837,7 +4630,7 @@ impl App {
             match std::fs::read(path) {
                 Ok(bytes) => (
                     crate::agent_lane::Baseline::Hash(crate::agent_lane::content_hash(&bytes)),
-                    Self::record_review_baseline(&root, path, &bytes),
+                    Self::record_reviewed(&root, path, &bytes),
                 ),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     (crate::agent_lane::Baseline::Gone, None)
@@ -2900,7 +4693,7 @@ impl App {
             self.status = String::from("No captured line is selected");
             return;
         };
-        let Some(host) = &self.pair_host else {
+        let Some(host) = &self.pair.host else {
             self.status =
                 String::from("Navigator is not active (run croft pair in this workspace)");
             return;
@@ -2958,7 +4751,7 @@ impl App {
                 crate::triggers::mask_text(t, &triggers, false)
             });
         let content = self.editor.lines.join("\n");
-        let Some(host) = &self.pair_host else {
+        let Some(host) = &self.pair.host else {
             // Unreachable today (nothing above touches the host), but a
             // silent return would leave the jump's status reading as success.
             self.status = String::from("Navigator is not active");
@@ -2974,7 +4767,7 @@ impl App {
                     row + 1,
                     if opened { "" } else { " (the active file)" }
                 );
-                self.pair_turn_origin = Some((file, row));
+                self.begin_navigator_turn(file, row);
             }
             Err(e) => self.status = format!("Ask Navigator failed: {e}"),
         }
@@ -2998,7 +4791,7 @@ impl App {
         item: crate::widgets::problems::ProblemItem,
         hints: Vec<String>,
     ) {
-        let Some(host) = &self.pair_host else {
+        let Some(host) = &self.pair.host else {
             self.status =
                 String::from("Navigator is not active (run croft pair in this workspace)");
             return;
@@ -3032,7 +4825,7 @@ impl App {
         let selection = self.editor.lines.get(row).cloned().unwrap_or_default();
         let instruction = crate::widgets::problems::fix_prompt(&item, &file, &hints);
         let content = self.editor.lines.join("\n");
-        let Some(host) = &self.pair_host else {
+        let Some(host) = &self.pair.host else {
             // Unreachable today (the open above does not touch the seat),
             // but a silent return would leave the jump's status as success.
             self.status = String::from("Navigator is not active");
@@ -3052,7 +4845,7 @@ impl App {
                     "Asked {name} to fix {file}:{}: {what} (Cmd+K X cancels)",
                     row + 1
                 );
-                self.pair_turn_origin = Some((file, row));
+                self.begin_navigator_turn(file, row);
                 self.problems.fixing = Some((path, item.line));
                 self.problems_fix_started = Some(std::time::Instant::now());
             }
@@ -3076,7 +4869,8 @@ impl App {
             .into_iter()
             .next()?;
         let source = self
-            .lsp_diagnostics
+            .lsp
+            .diagnostics
             .get(&path)
             .and_then(|by_server| {
                 by_server.iter().find_map(|(server, diags)| {
@@ -3127,7 +4921,14 @@ impl App {
     /// croft was closed; an empty one when nothing is saved or there is no
     /// store.
     pub(super) fn load_agent_ledger(&self, root: &Path) -> crate::agent_lane::AgentLedger {
-        let Some(store) = self.agent_ledger_store.as_ref() else {
+        Self::read_agent_ledger(self.agent_ledger_store.as_deref(), &agent_ledger_key(root))
+    }
+
+    pub(super) fn read_agent_ledger(
+        store: Option<&Path>,
+        key: &str,
+    ) -> crate::agent_lane::AgentLedger {
+        let Some(store) = store else {
             return crate::agent_lane::AgentLedger::new();
         };
         let map: std::collections::HashMap<String, crate::agent_lane::AgentLedger> =
@@ -3135,7 +4936,7 @@ impl App {
                 .ok()
                 .and_then(|raw| serde_json::from_str(&raw).ok())
                 .unwrap_or_default();
-        map.get(&agent_ledger_key(root))
+        map.get(key)
             .cloned()
             .map(|l| l.restored(Path::exists))
             .unwrap_or_default()
@@ -3151,13 +4952,42 @@ impl App {
         };
         let generation = self.agent_ledger.generation();
         let (saved, at) = self.agent_ledger_saved;
-        if generation == saved || (!now && at.elapsed() < std::time::Duration::from_secs(1)) {
+        if !now && at.elapsed() < std::time::Duration::from_secs(1) {
+            return;
+        }
+        // Retry failed inactive saves on the normal persistence cadence.
+        let waiting = self.pending_ledgers.len();
+        self.pending_ledgers.retain(|key, ledger| {
+            self.pre_agent_jobs.iter().any(|(owner, _, _)| owner == key)
+                || !Self::store_agent_ledger(&store, key.clone(), ledger)
+        });
+        if self.pending_ledgers.len() < waiting {
+            // As in `finish_baselines`: a workspace being prepared may have
+            // read the store before this.
+            self.refresh_pending_workspace();
+        }
+        self.agent_ledger_saved.1 = std::time::Instant::now();
+        if generation == saved {
             return;
         }
         let key = agent_ledger_key(self.workspace_root());
-        let ledger = self.agent_ledger.clone();
+        if Self::store_agent_ledger(&store, key, &self.agent_ledger) {
+            self.agent_ledger_saved.0 = generation;
+        } else if now {
+            self.pending_ledgers.insert(
+                agent_ledger_key(self.workspace_root()),
+                self.agent_ledger.clone(),
+            );
+        }
+    }
+
+    fn store_agent_ledger(
+        store: &Path,
+        key: String,
+        ledger: &crate::agent_lane::AgentLedger,
+    ) -> bool {
         let result = crate::workspace::update_json_store::<crate::agent_lane::AgentLedger, _>(
-            &store,
+            store,
             |map| {
                 if ledger.is_empty() {
                     map.remove(&key);
@@ -3172,9 +5002,18 @@ impl App {
                 crate::output::OutputLevel::Error,
                 &format!("Could not save the agent review queue: {e}"),
             );
+            return false;
         }
-        self.agent_ledger_saved = (generation, std::time::Instant::now());
+        true
     }
+}
+
+/// A lane's agent, started once the lane is a workspace root.
+pub(super) struct LaneLaunch {
+    pub(super) lane: PathBuf,
+    /// The `uid` of the lane's terminal pane.
+    pub(super) pane: u64,
+    pub(super) command: String,
 }
 
 /// The TurnDone status fragment for a turn's notes: the file is named only
@@ -3266,6 +5105,7 @@ pub(super) fn agent_ledger_key(root: &Path) -> String {
 pub(super) enum ParticipantVerb {
     Grant,
     Revoke,
+    Deny,
     Kick,
 }
 
@@ -3354,6 +5194,7 @@ pub(super) fn parse_participant_action(id: &str) -> Option<(ParticipantVerb, u64
     let verb = match verb {
         "grant" => ParticipantVerb::Grant,
         "revoke" => ParticipantVerb::Revoke,
+        "deny" => ParticipantVerb::Deny,
         "kick" => ParticipantVerb::Kick,
         _ => return None,
     };
@@ -3373,5 +5214,23 @@ pub(super) fn participant_row(
     crate::widgets::list_picker::ListRow {
         id: p.id.to_string(),
         label: format!("{}  {}  ({})", p.name, size, role),
+    }
+}
+
+/// One server's model list, as fetched for the picker.
+pub(crate) struct ServerModels {
+    /// The server's name in `providers.toml`; empty for the seat's own endpoint.
+    pub(crate) name: String,
+    pub(crate) base: String,
+    pub(crate) models: Result<Vec<crate::pair::models::ModelInfo>, String>,
+}
+
+impl ServerModels {
+    fn label(&self) -> &str {
+        if self.name.is_empty() {
+            &self.base
+        } else {
+            &self.name
+        }
     }
 }
