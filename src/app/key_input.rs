@@ -91,6 +91,50 @@ impl App {
         // Linux `Ctrl+K Ctrl+S` is the Keyboard Shortcuts editor.
         let cmd_held = has_cmd_or_linux_ctrl(key.modifiers);
         match key.code {
+            KeyCode::F(6) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::BrowserOpen);
+                true
+            }
+            KeyCode::F(12) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::BrowserConsole);
+                true
+            }
+            KeyCode::F(10) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::BrowserSnapshot);
+                true
+            }
+            KeyCode::F(8) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::SheetChart);
+                true
+            }
+            KeyCode::F(7) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::NotebookInteractive);
+                true
+            }
+            KeyCode::F(5) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::PreviewInteractiveFile);
+                true
+            }
+            KeyCode::F(9) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::PreviewStorybook);
+                true
+            }
+            KeyCode::F(11) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::NavigatorVisualize);
+                true
+            }
+            KeyCode::F(2) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::PreviewDoctor);
+                true
+            }
+            KeyCode::F(3) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::GitCompareImage);
+                true
+            }
+            KeyCode::F(4) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::OpenExtensionWebview);
+                true
+            }
             // Cmd+K N in the editor: leave a sticky note on this line (#367).
             // In a terminal the same chord keeps its meaning (below).
             KeyCode::Char(c)
@@ -325,6 +369,12 @@ impl App {
                     }
                 };
                 self.open_ask_navigator(range, selection);
+                true
+            }
+            // Cmd+K Shift+Y: run a CodeQL variant analysis with a published
+            // pack (#578). Before the Y arm below, which ignores Shift.
+            KeyCode::Char(c) if shifted && plain && c.eq_ignore_ascii_case(&'y') => {
+                self.run_command(crate::command_registry::Command::CodeqlRunVariantPack);
                 true
             }
             // Cmd+K Y: yield the turn — the navigator reviews the active
@@ -1410,6 +1460,11 @@ impl App {
             && matches!(self.bottom_panel_tab, BottomPanelTab::Terminal)
             && self.debug.sessions.is_empty()
             && key.modifiers.is_empty();
+        if self.web_preview_focused() && !self.popup_open() && web_preview::is_browser_shortcut(key)
+        {
+            self.web_preview_key(key);
+            return Ok(());
+        }
         if matches!(key.code, KeyCode::F(5)) && !terminal_owns_fkeys {
             let shift = key.modifiers.contains(KeyModifiers::SHIFT);
             let cmd = key.modifiers.contains(KeyModifiers::SUPER)

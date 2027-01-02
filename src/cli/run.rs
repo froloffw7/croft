@@ -71,22 +71,27 @@ impl Cli {
                 crate::session_record::record(path, out, stop)
             }
             Some(CliCommand::Ls) => crate::session_cli::list(),
-            Some(CliCommand::Plot {
-                kind,
-                x,
-                y,
-                title,
-                width,
-                height,
-                text,
-            }) => plot(
-                &kind,
-                x.as_deref(),
-                &y,
-                title.as_deref(),
-                width,
-                height,
-                text,
+            Some(CliCommand::Plot(args)) => plot(args),
+            Some(CliCommand::Preview {
+                action: PreviewAction::Doctor { json, timeout },
+            }) => crate::app::preview_doctor(json, timeout),
+            Some(CliCommand::Preview {
+                action:
+                    PreviewAction::Check {
+                        url,
+                        steps,
+                        screenshot,
+                        timeout,
+                        cols,
+                        rows,
+                    },
+            }) => crate::app::check_preview(
+                &url,
+                steps.as_deref(),
+                screenshot.as_deref(),
+                timeout,
+                cols,
+                rows,
             ),
             Some(CliCommand::PaneHost {
                 socket,

@@ -213,6 +213,17 @@ editor | ctrl+k d | tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#8
 editor | ctrl+k e | focus=side status="Revealed main.rs in Explorer" tree=./+,.vscode/,docs/,main.rs > main.rs
 editor | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
 editor | ctrl+k f | status="Format on Save: on"
+editor | ctrl+k f10 | status="Focus a live preview to take a snapshot"
+editor | ctrl+k f11 | status="Run croft pair or select a fenced HTML, Mermaid or ECharts block"
+editor | ctrl+k f12 | status="Focus a browser tab to see its console"
+editor | ctrl+k f2 | focus=panel panel=Output
+editor | ctrl+k f3 | status="Open an image or select one in Source Control"
+editor | ctrl+k f4 | status="No enabled extension contributes a webview"
+editor | ctrl+k f5 | status="Open JSON, Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
+editor | ctrl+k f6 | +input("Open address" "" @0)
+editor | ctrl+k f7 | status="Select a cell in a Jupyter notebook first"
+editor | ctrl+k f8 | status="Open a spreadsheet or table first"
+editor | ctrl+k f9 | +input("Browse Storybook on this host" "" @0)
 editor | ctrl+k h | status="Call hierarchy: no language server for this file"
 editor | ctrl+k i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
 editor | ctrl+k k | status="Cleared terminal"
@@ -254,6 +265,7 @@ editor | ctrl+k shift+up | status="Move: the editor is already a single group"
 editor | ctrl+k shift+v | tabs=main.rs,*main · main.rs scroll=3:0 status="Opened main as its own tab"
 editor | ctrl+k shift+w | status="No closed tabs to reopen"
 editor | ctrl+k shift+x | status="No other tabs to close"
+editor | ctrl+k shift+y | status="CodeQL is not installed - add it from the Extensions view"
 editor | ctrl+k u | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed 1 saved tab"
 editor | ctrl+k v | status="Live Run runs Python files (.py)"
 editor | ctrl+k w | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed 1 tab"
@@ -291,7 +303,7 @@ editor | ctrl+shift+l | caret=4:13 sel=4:8-4:13 carets=1:35-1:40,5:7-5:12,6:19-6
 editor | ctrl+shift+m | focus=panel panel=Problems
 editor | ctrl+shift+n | -
 editor | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-editor | ctrl+shift+p | status="Command Palette: 456 commands — Esc to close" +palette("" @0 > "Move Line Up")
+editor | ctrl+shift+p | status="Command Palette: 468 commands — Esc to close" +palette("" @0 > "Move Line Up")
 editor | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 editor | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 editor | ctrl+shift+r | focus=side side=Remote
@@ -538,6 +550,17 @@ selection | ctrl+k d | tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0
 selection | ctrl+k e | focus=side status="Revealed main.rs in Explorer" tree=./+,.vscode/,docs/,main.rs > main.rs
 selection | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
 selection | ctrl+k f | status="Format on Save: on"
+selection | ctrl+k f10 | status="Focus a live preview to take a snapshot"
+selection | ctrl+k f11 | status="Run croft pair or select a fenced HTML, Mermaid or ECharts block"
+selection | ctrl+k f12 | status="Focus a browser tab to see its console"
+selection | ctrl+k f2 | focus=panel panel=Output
+selection | ctrl+k f3 | status="Open an image or select one in Source Control"
+selection | ctrl+k f4 | status="No enabled extension contributes a webview"
+selection | ctrl+k f5 | status="Open JSON, Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
+selection | ctrl+k f6 | +input("Open address" "" @0)
+selection | ctrl+k f7 | status="Select a cell in a Jupyter notebook first"
+selection | ctrl+k f8 | status="Open a spreadsheet or table first"
+selection | ctrl+k f9 | +input("Browse Storybook on this host" "" @0)
 selection | ctrl+k h | status="Call hierarchy: no language server for this file"
 selection | ctrl+k i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
 selection | ctrl+k k | status="Cleared terminal"
@@ -579,6 +602,7 @@ selection | ctrl+k shift+up | status="Move: the editor is already a single group
 selection | ctrl+k shift+v | tabs=main.rs,*main · main.rs sel=- scroll=3:0 status="Opened main as its own tab"
 selection | ctrl+k shift+w | status="No closed tabs to reopen"
 selection | ctrl+k shift+x | status="No other tabs to close"
+selection | ctrl+k shift+y | status="CodeQL is not installed - add it from the Extensions view"
 selection | ctrl+k u | tabs=*untitled text=0L#811c9dc5 caret=0:0 sel=- status="Closed 1 saved tab"
 selection | ctrl+k v | status="Live Run runs Python files (.py)"
 selection | ctrl+k w | tabs=*untitled text=0L#811c9dc5 caret=0:0 sel=- status="Closed 1 tab"
@@ -616,7 +640,7 @@ selection | ctrl+shift+l | carets=1:35-1:40,5:7-5:12,6:19-6:24 status="Selected 
 selection | ctrl+shift+m | focus=panel panel=Problems
 selection | ctrl+shift+n | -
 selection | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-selection | ctrl+shift+p | status="Command Palette: 456 commands — Esc to close" +palette("" @0 > "Move Line Up")
+selection | ctrl+shift+p | status="Command Palette: 468 commands — Esc to close" +palette("" @0 > "Move Line Up")
 selection | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 selection | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 selection | ctrl+shift+r | focus=side side=Remote
@@ -862,6 +886,17 @@ explorer | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollbac
 explorer | ctrl+k e | status="Revealed main.rs in Explorer"
 explorer | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
 explorer | ctrl+k f | status="Format on Save: on"
+explorer | ctrl+k f10 | status="Focus a live preview to take a snapshot"
+explorer | ctrl+k f11 | status="Run croft pair or select a fenced HTML, Mermaid or ECharts block"
+explorer | ctrl+k f12 | status="Focus a browser tab to see its console"
+explorer | ctrl+k f2 | focus=panel panel=Output
+explorer | ctrl+k f3 | status="Open an image or select one in Source Control"
+explorer | ctrl+k f4 | status="No enabled extension contributes a webview"
+explorer | ctrl+k f5 | status="Open JSON, Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
+explorer | ctrl+k f6 | +input("Open address" "" @0)
+explorer | ctrl+k f7 | status="Select a cell in a Jupyter notebook first"
+explorer | ctrl+k f8 | status="Open a spreadsheet or table first"
+explorer | ctrl+k f9 | +input("Browse Storybook on this host" "" @0)
 explorer | ctrl+k h | status="Call hierarchy: no language server for this file"
 explorer | ctrl+k i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
 explorer | ctrl+k k | status="Cleared terminal"
@@ -903,6 +938,7 @@ explorer | ctrl+k shift+up | status="Move: the editor is already a single group"
 explorer | ctrl+k shift+v | focus=editor tabs=main.rs,*main · main.rs scroll=3:0 status="Opened main as its own tab"
 explorer | ctrl+k shift+w | status="No closed tabs to reopen"
 explorer | ctrl+k shift+x | status="No other tabs to close"
+explorer | ctrl+k shift+y | status="CodeQL is not installed - add it from the Extensions view"
 explorer | ctrl+k u | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed 1 saved tab"
 explorer | ctrl+k v | status="Live Run runs Python files (.py)"
 explorer | ctrl+k w | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed 1 tab"
@@ -940,7 +976,7 @@ explorer | ctrl+shift+l | -
 explorer | ctrl+shift+m | focus=panel panel=Problems
 explorer | ctrl+shift+n | +prompt("New Folder in ." "")
 explorer | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-explorer | ctrl+shift+p | status="Command Palette: 456 commands — Esc to close" +palette("" @0 > "Move Line Up")
+explorer | ctrl+shift+p | status="Command Palette: 468 commands — Esc to close" +palette("" @0 > "Move Line Up")
 explorer | ctrl+shift+pagedown | tree=./+,.vscode/,docs/,main.rs > main.rs marked=.,.vscode,docs,main.rs
 explorer | ctrl+shift+pageup | tree=./+,.vscode/,docs/,main.rs > . marked=.
 explorer | ctrl+shift+r | side=Remote
@@ -1177,7 +1213,7 @@ terminal | ctrl+k ctrl+s | status="Saved <root>/main.rs" typed=0:"\u{b}"
 terminal | ctrl+k ctrl+shift+\ | typed=0:"\u{b}\u{1c}"
 terminal | ctrl+k ctrl+shift+c | status="Nothing selected: drag to select first" typed=0:"\u{b}"
 terminal | ctrl+k ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" typed=0:"\u{b}" +go_to_symbol("" @0 > "")
-terminal | ctrl+k ctrl+shift+p | status="Command Palette: 456 commands — Esc to close" typed=0:"\u{b}" +palette("" @0 > "Move Line Up")
+terminal | ctrl+k ctrl+shift+p | status="Command Palette: 468 commands — Esc to close" typed=0:"\u{b}" +palette("" @0 > "Move Line Up")
 terminal | ctrl+k ctrl+shift+x | focus=side side=Extensions typed=0:"\u{b}"
 terminal | ctrl+k ctrl+t | typed=0:"\u{b}\u{14}"
 terminal | ctrl+k ctrl+u | typed=0:"\u{b}\u{15}"
@@ -1186,6 +1222,17 @@ terminal | ctrl+k d | typed=0:"\u{b}d"
 terminal | ctrl+k e | typed=0:"\u{b}e"
 terminal | ctrl+k enter | typed=0:"\u{b}\r"
 terminal | ctrl+k f | typed=0:"\u{b}f"
+terminal | ctrl+k f10 | typed=0:"\u{b}\u{1b}[21~"
+terminal | ctrl+k f11 | typed=0:"\u{b}\u{1b}[23~"
+terminal | ctrl+k f12 | typed=0:"\u{b}\u{1b}[24~"
+terminal | ctrl+k f2 | typed=0:"\u{b}\u{1b}OQ"
+terminal | ctrl+k f3 | typed=0:"\u{b}\u{1b}OR"
+terminal | ctrl+k f4 | typed=0:"\u{b}\u{1b}OS"
+terminal | ctrl+k f5 | typed=0:"\u{b}\u{1b}[15~"
+terminal | ctrl+k f6 | focus=side typed=0:"\u{b}"
+terminal | ctrl+k f7 | typed=0:"\u{b}\u{1b}[18~"
+terminal | ctrl+k f8 | status="No problems" typed=0:"\u{b}"
+terminal | ctrl+k f9 | typed=0:"\u{b}\u{1b}[20~"
 terminal | ctrl+k h | typed=0:"\u{b}h"
 terminal | ctrl+k i | typed=0:"\u{b}i"
 terminal | ctrl+k k | typed=0:"\u{b}k"
@@ -1227,6 +1274,7 @@ terminal | ctrl+k shift+up | typed=0:"\u{b}\u{1b}[1;2A"
 terminal | ctrl+k shift+v | typed=0:"\u{b}V"
 terminal | ctrl+k shift+w | typed=0:"\u{b}W"
 terminal | ctrl+k shift+x | typed=0:"\u{b}X"
+terminal | ctrl+k shift+y | typed=0:"\u{b}Y"
 terminal | ctrl+k u | typed=0:"\u{b}u"
 terminal | ctrl+k v | typed=0:"\u{b}v"
 terminal | ctrl+k w | typed=0:"\u{b}w"
@@ -1264,7 +1312,7 @@ terminal | ctrl+shift+l | typed=0:"\u{c}"
 terminal | ctrl+shift+m | panel=Problems
 terminal | ctrl+shift+n | typed=0:"\u{e}"
 terminal | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-terminal | ctrl+shift+p | status="Command Palette: 456 commands — Esc to close" +palette("" @0 > "Move Line Up")
+terminal | ctrl+shift+p | status="Command Palette: 468 commands — Esc to close" +palette("" @0 > "Move Line Up")
 terminal | ctrl+shift+pagedown | -
 terminal | ctrl+shift+pageup | -
 terminal | ctrl+shift+r | focus=side side=Remote
@@ -1511,6 +1559,17 @@ search | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollback.
 search | ctrl+k e | side=Explorer status="Revealed main.rs in Explorer" tree=./+,.vscode/,docs/,main.rs > main.rs search="total" hits=4@0
 search | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
 search | ctrl+k f | status="Format on Save: on"
+search | ctrl+k f10 | status="Focus a live preview to take a snapshot"
+search | ctrl+k f11 | status="Run croft pair or select a fenced HTML, Mermaid or ECharts block"
+search | ctrl+k f12 | status="Focus a browser tab to see its console"
+search | ctrl+k f2 | focus=panel panel=Output search="total" hits=4@0
+search | ctrl+k f3 | status="Open an image or select one in Source Control"
+search | ctrl+k f4 | status="No enabled extension contributes a webview"
+search | ctrl+k f5 | status="Open JSON, Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
+search | ctrl+k f6 | +input("Open address" "" @0)
+search | ctrl+k f7 | status="Select a cell in a Jupyter notebook first"
+search | ctrl+k f8 | status="Open a spreadsheet or table first"
+search | ctrl+k f9 | +input("Browse Storybook on this host" "" @0)
 search | ctrl+k h | status="Call hierarchy: no language server for this file"
 search | ctrl+k i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
 search | ctrl+k k | status="Cleared terminal"
@@ -1552,6 +1611,7 @@ search | ctrl+k shift+up | status="Move: the editor is already a single group"
 search | ctrl+k shift+v | focus=editor tabs=main.rs,*main · main.rs scroll=3:0 status="Opened main as its own tab" search="total" hits=4@0
 search | ctrl+k shift+w | status="No closed tabs to reopen"
 search | ctrl+k shift+x | status="No other tabs to close"
+search | ctrl+k shift+y | status="CodeQL is not installed - add it from the Extensions view"
 search | ctrl+k u | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed 1 saved tab"
 search | ctrl+k v | status="Live Run runs Python files (.py)"
 search | ctrl+k w | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed 1 tab"
@@ -1589,7 +1649,7 @@ search | ctrl+shift+l | status="Search: unhandled Ctrl+L"
 search | ctrl+shift+m | focus=panel panel=Problems search="total" hits=4@0
 search | ctrl+shift+n | status="Search: unhandled Ctrl+N"
 search | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-search | ctrl+shift+p | status="Command Palette: 456 commands — Esc to close" +palette("" @0 > "Move Line Up")
+search | ctrl+shift+p | status="Command Palette: 468 commands — Esc to close" +palette("" @0 > "Move Line Up")
 search | ctrl+shift+pagedown | -
 search | ctrl+shift+pageup | -
 search | ctrl+shift+r | side=Remote search="total" hits=4@0
@@ -1836,6 +1896,17 @@ scm | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log
 scm | ctrl+k e | side=Explorer status="Revealed main.rs in Explorer" tree=./+,.git/,.vscode/,docs/,main.rs,todo.txt > main.rs scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
 scm | ctrl+k f | status="Format on Save: on"
+scm | ctrl+k f10 | status="Focus a live preview to take a snapshot"
+scm | ctrl+k f11 | status="Run croft pair or select a fenced HTML, Mermaid or ECharts block"
+scm | ctrl+k f12 | status="Focus a browser tab to see its console"
+scm | ctrl+k f2 | focus=panel panel=Output scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
+scm | ctrl+k f3 | status="Open an image or select one in Source Control"
+scm | ctrl+k f4 | status="No enabled extension contributes a webview"
+scm | ctrl+k f5 | status="Open JSON, Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
+scm | ctrl+k f6 | +input("Open address" "" @0)
+scm | ctrl+k f7 | status="Select a cell in a Jupyter notebook first"
+scm | ctrl+k f8 | status="Open a spreadsheet or table first"
+scm | ctrl+k f9 | +input("Browse Storybook on this host" "" @0)
 scm | ctrl+k h | status="Call hierarchy: no language server for this file"
 scm | ctrl+k i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
 scm | ctrl+k k | status="Cleared terminal"
@@ -1877,6 +1948,7 @@ scm | ctrl+k shift+up | status="Move: the editor is already a single group"
 scm | ctrl+k shift+v | focus=editor tabs=main.rs,*main · main.rs scroll=3:0 status="Opened main as its own tab" scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+k shift+w | status="No closed tabs to reopen"
 scm | ctrl+k shift+x | status="No other tabs to close"
+scm | ctrl+k shift+y | status="CodeQL is not installed - add it from the Extensions view"
 scm | ctrl+k u | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed 1 saved tab"
 scm | ctrl+k v | status="Live Run runs Python files (.py)"
 scm | ctrl+k w | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed 1 tab"
@@ -1914,7 +1986,7 @@ scm | ctrl+shift+l | -
 scm | ctrl+shift+m | focus=panel panel=Problems scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+shift+n | -
 scm | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-scm | ctrl+shift+p | status="Command Palette: 456 commands — Esc to close" +palette("" @0 > "Move Line Up")
+scm | ctrl+shift+p | status="Command Palette: 468 commands — Esc to close" +palette("" @0 > "Move Line Up")
 scm | ctrl+shift+pagedown | -
 scm | ctrl+shift+pageup | -
 scm | ctrl+shift+r | side=Remote scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
@@ -2162,6 +2234,17 @@ palette | ctrl+k d | ~palette("d" @1 > "Delete Line")
 palette | ctrl+k e | ~palette("e" @1 > "Kill to End of Line")
 palette | ctrl+k enter | tabs=*● main.rs text=15L#614ba9a0 caret=3:8 status="" -palette
 palette | ctrl+k f | ~palette("f" @1 > "Quick Fix")
+palette | ctrl+k f10 | -
+palette | ctrl+k f11 | -
+palette | ctrl+k f12 | -
+palette | ctrl+k f2 | -
+palette | ctrl+k f3 | -
+palette | ctrl+k f4 | -
+palette | ctrl+k f5 | -
+palette | ctrl+k f6 | -
+palette | ctrl+k f7 | -
+palette | ctrl+k f8 | -
+palette | ctrl+k f9 | -
 palette | ctrl+k h | ~palette("h" @1 > "Git: Stage Hunk")
 palette | ctrl+k i | ~palette("i" @1 > "Replace in File")
 palette | ctrl+k k | ~palette("k" @1 > "View: Keep Editor")
@@ -2204,6 +2287,7 @@ palette | ctrl+k shift+up | -
 palette | ctrl+k shift+v | ~palette("V" @1 > "Toggle Vim Mode")
 palette | ctrl+k shift+w | ~palette("W" @1 > "File: Save with Sudo")
 palette | ctrl+k shift+x | ~palette("X" @1 > "Quick Fix")
+palette | ctrl+k shift+y | ~palette("Y" @1 > "View: Toggle Primary Side Bar")
 palette | ctrl+k u | ~palette("u" @1 > "Undo")
 palette | ctrl+k v | ~palette("v" @1 > "Toggle Vim Mode")
 palette | ctrl+k w | ~palette("w" @1 > "File: Save with Sudo")
@@ -2490,6 +2574,17 @@ confirm | ctrl+k d | +quit -unsaved
 confirm | ctrl+k e | -
 confirm | ctrl+k enter | tabs=*main.rs files=27L#afbd942b +quit -unsaved
 confirm | ctrl+k f | -
+confirm | ctrl+k f10 | -
+confirm | ctrl+k f11 | -
+confirm | ctrl+k f12 | -
+confirm | ctrl+k f2 | -
+confirm | ctrl+k f3 | -
+confirm | ctrl+k f4 | -
+confirm | ctrl+k f5 | -
+confirm | ctrl+k f6 | -
+confirm | ctrl+k f7 | -
+confirm | ctrl+k f8 | -
+confirm | ctrl+k f9 | -
 confirm | ctrl+k h | -
 confirm | ctrl+k i | -
 confirm | ctrl+k k | -
@@ -2532,6 +2627,7 @@ confirm | ctrl+k shift+up | -
 confirm | ctrl+k shift+v | -
 confirm | ctrl+k shift+w | -
 confirm | ctrl+k shift+x | -
+confirm | ctrl+k shift+y | -
 confirm | ctrl+k u | -
 confirm | ctrl+k v | -
 confirm | ctrl+k w | -

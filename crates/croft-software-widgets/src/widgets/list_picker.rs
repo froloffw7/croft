@@ -28,6 +28,25 @@ pub enum TagAction {
 /// Why the picker is open, so the App dispatches the right git op on Enter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListPurpose {
+    /// A page's select menu. The row id identifies a TGK choice.
+    WebMenu {
+        id: u64,
+    },
+    /// Visualization templates and complete code blocks in the current reply.
+    NavigatorVisualizations,
+    /// A panel declared in an enabled extension manifest.
+    ExtensionWebview,
+    /// Chart the same sheet and column the picker described.
+    SheetChart {
+        tab_id: u64,
+        edit_seq: u64,
+        sheet: usize,
+        row_base: usize,
+        revision: u64,
+        column: usize,
+    },
+    /// Components from one user-chosen Storybook index.
+    Storybook,
     /// Source Control: Review Pull Request (#365): the open PRs, `id` the
     /// PR's URL, or [`PR_BY_NUMBER`] for the typed-number prompt.
     ReviewPullRequest,

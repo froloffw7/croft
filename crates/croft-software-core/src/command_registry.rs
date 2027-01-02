@@ -1757,6 +1757,12 @@ commands! {
         hint: "",
         group: CodeQl,
     }
+    CodeqlRunVariantPack {
+        id: "codeql_run_variant_analysis_published_pack",
+        title: "CodeQL: Run Variant Analysis with Published Pack",
+        hint: "Cmd+K Shift+Y",
+        group: CodeQl,
+    }
     CodeqlOpenVariantResults {
         id: "codeql_open_variant_analysis_results",
         title: "CodeQL: Open Variant Analysis Results",
@@ -3121,6 +3127,68 @@ commands! {
         id: "open_recent",
         title: "File: Open Recent\u{2026}",
         hint: "Ctrl+R",
+    }
+    /// Start a new browser in its own split.
+    BrowserOpen {
+        id: "browser_open",
+        title: "Browser: Open Address in Split",
+        hint: "Cmd+K F6",
+    }
+    BrowserInspect {
+        id: "browser_inspect",
+        title: "Browser: Toggle Page Inspector",
+        hint: "F12",
+    }
+    BrowserConsole {
+        id: "browser_console",
+        title: "Browser: Show Console",
+        hint: "Cmd+K F12",
+    }
+    BrowserSnapshot {
+        id: "browser_snapshot",
+        title: "Browser: Save Snapshot as PNG",
+        hint: "Cmd+K F10",
+    }
+    NotebookInteractive {
+        id: "notebook_interactive",
+        title: "Notebook: Show Interactive Cell Output",
+        hint: "Cmd+K F7",
+    }
+    PreviewInteractiveFile {
+        id: "preview_interactive_file",
+        title: "Preview: Open Interactive File",
+        hint: "Cmd+K F5",
+    }
+    PreviewStorybook {
+        id: "preview_storybook",
+        title: "Preview: Browse Storybook Components",
+        hint: "Cmd+K F9",
+    }
+    NavigatorVisualize {
+        id: "navigator_visualize",
+        title: "Navigator: Visualize Selection or Reply",
+        hint: "Cmd+K F11",
+    }
+    OpenExtensionWebview {
+        id: "open_extension_webview",
+        title: "Extensions: Open Webview",
+        hint: "Cmd+K F4",
+    }
+    SheetChart {
+        id: "sheet_chart",
+        title: "Sheet: Chart Columns",
+        hint: "Cmd+K F8",
+    }
+    /// Compare the active image with HEAD or inspect one Source Control row.
+    GitCompareImage {
+        id: "git_compare_image",
+        title: "Git: Compare Image Versions",
+        hint: "Cmd+K F3",
+    }
+    PreviewDoctor {
+        id: "preview_doctor",
+        title: "Preview: Check Setup",
+        hint: "Cmd+K F2",
     }
 }
 

@@ -77,6 +77,9 @@ mod vim_marks;
 mod vim_ops;
 mod vim_repeat;
 mod wanted_viewers;
+mod web_preview;
+pub(crate) use web_preview::check::run as check_preview;
+pub(crate) use web_preview::doctor::run as preview_doctor;
 mod welcome;
 mod welcome_screen;
 mod workbench;
@@ -2752,6 +2755,10 @@ pub struct App {
     /// terminal output scrape and the periodic socket poll. Rendered into the
     /// panel content when its tab is active.
     ports: crate::widgets::ports::PortsPanel,
+    /// Each optional renderer follows its scratch tab across editor groups.
+    web_previews: Vec<web_preview::WebPreview>,
+    storybook: Option<web_preview::StoryIndex>,
+    preview_setup: Option<web_preview::doctor::Check>,
     /// The CAPTURES view: output lines collected by `capture` triggers
     /// (iTerm2's Capture Output); Enter / click jumps back to the line.
     pub captures: crate::widgets::captures::CapturesPanel,
@@ -3820,6 +3827,7 @@ pub struct MinimapLayout {
 struct PortPoll {
     scoped_complete: bool,
     hits: Vec<crate::port_detect::PortHit>,
+    preview_servers: Vec<web_preview::Server>,
     listening: Option<std::collections::HashSet<u16>>,
 }
 
@@ -4713,6 +4721,9 @@ impl App {
             problems: crate::widgets::problems::ProblemsPanel::new(),
             output: crate::widgets::output::OutputPanel::new(),
             ports: crate::widgets::ports::PortsPanel::new(),
+            web_previews: Vec::new(),
+            storybook: None,
+            preview_setup: None,
             captures: crate::widgets::captures::CapturesPanel::new(),
             port_toast: None,
             port_poll_cadence: crate::port_detect::PollCadence::new(std::time::Instant::now()),
@@ -6562,6 +6573,7 @@ pub fn run(
     // that dies mid-grace-kill leaves the claude child running.
     crate::pair_host::join_teardowns();
     crate::dap::transport::join_teardowns();
+    app.shutdown_web_previews();
 
     if let Err(error) = app.recent_saver.finish(Duration::from_secs(2)) {
         app.exit_notes
@@ -6723,6 +6735,11 @@ impl App {
         let mut cap = |at: std::time::Instant| {
             deadline = Some(deadline.map_or(at, |cur| cur.min(at)));
         };
+        for preview in &self.web_previews {
+            if let Some(at) = preview.pending_plot_deadline() {
+                cap(at);
+            }
+        }
         if let Some(until) = self.redaction_reveal_until {
             cap(until);
         }

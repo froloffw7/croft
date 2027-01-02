@@ -253,6 +253,61 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 description: "Reopen the editor closed last",
                 handler: "",
             },
+            ShortcutEntry {
+                keys: "Cmd+K F6",
+                description: "Open a browser address in a new split",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K F12",
+                description: "Show the focused browser console",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K F10",
+                description: "Save the focused preview as PNG",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K F8",
+                description: "Chart spreadsheet or table columns in a split",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K F7",
+                description: "Show interactive output from the selected notebook cell",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K F5",
+                description: "Preview an interactive file in a split",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K F9",
+                description: "Browse Storybook components",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K F11",
+                description: "Create a read-only Navigator visualization or review a fenced reply",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K F2",
+                description: "Check preview setup and rendering",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K F3",
+                description: "Compare Git image versions in a split",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K F4",
+                description: "Open an extension webview",
+                handler: "",
+            },
             WORKSPACE_SYMBOL_ENTRY,
             ShortcutEntry {
                 keys: "Cmd+K Cmd+O",
@@ -999,6 +1054,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
     ShortcutGroup {
         title: "Editor: code navigation",
         entries: &[
+            ShortcutEntry {
+                keys: "Cmd/Ctrl+K Shift+Y",
+                description: "CodeQL: run a variant analysis with a published pack",
+                handler: "",
+            },
             ShortcutEntry {
                 keys: "Cmd/Ctrl+K Shift+V",
                 description: "Open the symbol at the caret in its own tab: it shows only that function or class and follows it as the file changes",

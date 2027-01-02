@@ -4,13 +4,13 @@ This is the plan for tenet 8, **one binary for the core; extensions arrive in on
 click**.
 
 * The core binary carries only what every session needs.
-* Everything else becomes an extension. croft downloads, verifies and installs it
-  when someone adds it in the Extensions view.
+* What croft gets clearly smaller without becomes an extension. croft downloads,
+  verifies and installs it when someone adds it in the Extensions view.
 
 Three aims, none of which may cost correctness:
 
-1. **A smaller download.** Users who never open a SQLite file or a CodeQL
-   database should not carry the code for them.
+1. **A smaller download.** Users who never open a SQLite file or a workbook
+   should not carry the code for them.
 2. **Faster builds.** A one-line change should not wait for code it does not
    touch, and a release should not take a quarter of an hour.
 3. **A faster croft.** Less code in the core means less to load, and an
@@ -278,8 +278,83 @@ it instead of having them saved. A `first` page with no
 A cell is a string, or `null` for a missing value. An `error` answer's `message`
 is shown to the reader.
 
-**An extension describes what to show; croft owns how it looks,** so themes,
-shortcuts and accessibility stay consistent (tenets 5 and 6).
+Croft draws file viewers using the editor's themes, shortcuts and accessibility
+settings (tenets 5 and 6). Extension authors can also offer a webview and
+provide their own layout and keyboard controls.
+
+### Extension webviews
+
+A webview is an optional HTML, CSS and JavaScript panel in an editor split.
+Install [TGK with Ladybird](KEYBINDINGS.md#interactive-previews) alongside Croft.
+Choose **Extensions: Open Webview**, then select a panel. Croft shows the
+executable path and permissions before the first request in each tab.
+Cancelling starts nothing. Only approve extensions and content you trust.
+The program runs with your user permissions and the page can access the
+network. On SSH both run on the session host.
+
+Declare each panel in the program's manifest. The ID must be unique within
+the extension, up to 64 ASCII letters, digits, dots, underscores or hyphens.
+Give it a single-line title up to 80 characters.
+
+```toml
+[runtime]
+program = "bin/build_monitor"
+
+[[runtime.webviews]]
+id = "history"
+title = "Build history"
+messages = true
+```
+
+The usual version 2 handshake precedes any requests. The examples below show
+the JSON-RPC method, parameters and result. The instance is opaque. Each tab
+gets a fresh one and F5 requests a new document with a new instance.
+
+| Method | Example params | Example result |
+|---|---|---|
+| `webviews/open` | `{"panel":"history","instance":"a1"}` | `{"html":"<h1>Builds</h1>"}` |
+| `webviews/message` | `{"panel":"history","instance":"a1","body":818}` | `{"body":{"seconds":[102,42,9]}}` |
+
+Return up to 4 MiB of nonblank HTML. Inline styles and scripts can live
+in this document. A panel receives no editor path, selection or buffer.
+By default the page has no messaging API. With `messages = true`,
+`await window.croft.postMessage(value)` sends one JSON value to the
+extension and resolves to its reply body. Handle rejections from the host,
+timeouts and program errors. Each direction allows 8 KiB of encoded JSON.
+At most eight calls can be pending per page, served in order.
+
+Validate input in the program, including the panel ID. Keep operations
+narrow and treat scripts imported by the page as equally able to send
+messages. Croft supplies no JavaScript API for reading files, starting
+processes or calling other extensions. Fragment links such as `#history`
+keep messaging active. Navigating to a different document ends the panel.
+Closing the tab cancels pending work. Disabling the extension stops its
+panels. Opening a panel grants no permission to run its other commands.
+
+#### Try the sample
+
+The [Build Monitor example](../crates/croft-software-formats/examples/build_monitor)
+shows how the Rust `FileSource` methods `open_webview` and `webview_message`
+serve an interactive view. Its sample data is local and needs no web server.
+Run these commands from the repository root to install a development copy
+in an unused extension directory.
+
+```sh
+cargo build -p croft-software-formats --example build_monitor
+sample=crates/croft-software-formats/examples/build_monitor
+config="${XDG_CONFIG_HOME:-$HOME/.config}/croft/extensions/build-monitor"
+mkdir -p "$config"
+cp "$sample/extension.toml" "$config/"
+hash=$(shasum -a 256 "$config/extension.toml" | cut -c1-16)
+dest="$HOME/.croft/extensions/build-monitor/0.1.0-$hash/bin"
+mkdir -p "$dest"
+cp target/debug/examples/build_monitor "$dest/"
+```
+
+Open **Extensions: Open Webview**, select **Build history** and review
+the prompt. Select **#819** or **#820**. The page sends the run number to
+Rust and redraws the duration and stage bars using the reply. To remove
+the example, close the tab and remove the sample's manifest and binary.
 
 ### Try a program of your own
 
@@ -316,8 +391,9 @@ manifest, run the last four lines again.
 
 ## Grammars
 
-Grammars move out last among the size wins, because highlighting sits on the
-typing path. The plan:
+croft's own grammars stay built in, as moving them out would save little (see
+Phase 5). An extension can add others, and the plan for moving croft's out, should
+that ever pay, is:
 
 * **Keep a small core set built in,** chosen by how often each language's files
   are opened, so most sessions never fetch one.
@@ -445,8 +521,7 @@ bundled parser.
 
 ## Phases
 
-Each phase is a series of small pull requests. Each reports the binary size,
-release build time, time to first frame and keystroke latency before and after.
+All of them are done, or were measured and decided against.
 
 ### Phase 1: Untangle
 
@@ -457,7 +532,8 @@ that helper moved down to where both can reach it.
 ### Phase 2: Workspace
 
 Turn the repository into a workspace and move the first library crates out,
-leaves first. Needs the crates.io setup above.
+leaves first. The libraries are in `crates/`, and the release publishes them to
+crates.io before croft itself.
 
 ### Phase 3: Extension host
 
@@ -474,27 +550,26 @@ TSV files stay. So do log colouring, whose libraries croft uses anyway, and
 notebooks, which use no library of their own: taking them out would make croft
 no smaller.
 
-### Phase 5: Grammars out
+### Phase 5: Grammars stay
 
 Programs can color, outline and select code, behind the latency check above, but
 no built-in grammar has left. Their tables are compressed (see
 `croft-software-ts-pack`), so C#, Ruby and SQL together take up about 0.7 MB of
 croft, less than the download of a program would be worth.
 
-### Phase 6: Features with their own screens out
+### Phase 6: Features with their own screens stay
 
-* CodeQL and SARIF.
-* The AI seats (the MCP collab agent and the `croft pair` navigator) and agent
-  edit approvals.
-* VS Code import, voice, `croft web`, and the rest that most sessions never
-  open.
+These were to move out too, and stay built in. Sizes are of their code in croft
+0.2.354, a program of 51.5 MB on Linux:
 
-In croft 0.2.354, a program of 51.5 MB on Linux, the code of CodeQL and SARIF is
-2.2 MB, that of the AI seats 0.75 MB, and the rest of the list 0.4 MB.
+| Feature | Size |
+|---|---|
+| CodeQL and SARIF | 2.2 MB |
+| The AI seats (the MCP collab agent and the `croft pair` navigator) and agent edit approvals | 0.75 MB |
+| VS Code import, voice and `croft web` | 0.4 MB |
 
-Shared sessions and `--solo` viewports are not on this list. They are how
-`croft attach` works (see COLLABORATION.md), so they stay with the session host
-in the core, and the AI seats keep joining them as guests.
+The largest is 4% of croft, and its code is spread over about a hundred files:
+too little saved for what moving it would risk.
 
 ## What stays in the core
 
@@ -503,11 +578,5 @@ in the core, and the AI seats keep joining them as guests.
 * Settings and themes.
 * `croft remote`, and `croft attach` with its shared sessions and `--solo`
   viewports.
+* The features in Phase 6, and every grammar croft has.
 * The extension host itself.
-
-## Open questions
-
-* **Where payloads are hosted.** GitHub release assets or croft's own domain;
-  either works, since the signed hash, not the host, is what is trusted.
-* **Crates.io.** Publishing a library crate per area, or a smaller number of
-  larger ones to keep the one-time setup short.

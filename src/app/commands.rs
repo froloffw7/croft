@@ -1541,6 +1541,17 @@ impl App {
             Cmd::CycleLineNumbers => self.cycle_line_numbers(),
             Cmd::ToggleInlineValues => self.toggle_inline_values(),
             Cmd::ToggleInlayHints => self.toggle_inlay_hints(),
+            Cmd::BrowserOpen => self.browser_address(None),
+            Cmd::BrowserInspect => self.inspect_browser(),
+            Cmd::BrowserConsole => self.show_browser_console(),
+            Cmd::PreviewDoctor => self.check_preview_setup(),
+            Cmd::BrowserSnapshot => self.prompt_browser_snapshot(),
+            Cmd::NotebookInteractive => self.interactive_cell(),
+            Cmd::PreviewInteractiveFile => self.interactive_file(),
+            Cmd::SheetChart => self.choose_sheet_chart(),
+            Cmd::PreviewStorybook => self.choose_storybook(),
+            Cmd::NavigatorVisualize => self.visualize_navigator(),
+            Cmd::OpenExtensionWebview => self.choose_extension_webview(),
             Cmd::ToggleMarkdownPreview => self.toggle_markdown_preview(),
             Cmd::OpenMarkdownPreviewToSide => self.open_markdown_preview_to_side(),
             // Cmd+Enter's run from any terminal (#843): the same confirm popup.
@@ -1926,6 +1937,10 @@ impl App {
             Cmd::Undo => self.undo_active_editor(),
             Cmd::UndoLastRefactoring => self.undo_last_refactoring(),
             Cmd::Redo => self.redo_active_editor(),
+            Cmd::EditorCopy | Cmd::EditorPaste if self.web_preview_focused() => {
+                let c = if cmd == Cmd::EditorCopy { 'c' } else { 'v' };
+                self.web_preview_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+            }
             Cmd::EditorCopy => self.copy_editor_selection(),
             Cmd::EditorCut | Cmd::EditorPaste => {
                 if self.editor_blocked_by_history() {
@@ -2456,6 +2471,7 @@ impl App {
             Cmd::CodeqlOpenVariantConfig => self.open_codeql_variant_config(),
             Cmd::CodeqlOpenVariantOnGithub => self.open_codeql_variant_on_github(),
             Cmd::CodeqlRunVariantAnalysis => self.run_codeql_variant_analysis(),
+            Cmd::CodeqlRunVariantPack => self.prompt_run_codeql_variant_pack(),
             Cmd::CodeqlExportVariantResults => {
                 self.prompt_export_codeql_variant_results(self.codeql.selected_variant_run())
             }
@@ -2680,6 +2696,7 @@ impl App {
             Cmd::GitStash => self.dispatch_scm_action(crate::widgets::scm_menu::ScmAction::Stash),
             Cmd::GitShowSourceControlActions => self.open_scm_actions_menu_from_keyboard(),
             Cmd::GitShowCommitActions => self.open_commit_actions_menu_from_keyboard(),
+            Cmd::GitCompareImage => self.compare_git_image(),
             Cmd::GitOpenChanges => self.git_file_command(super::scm::GitFileCommand::Open),
             Cmd::GitStageChanges => self.git_file_command(super::scm::GitFileCommand::Stage),
             Cmd::GitUnstageChanges => self.git_file_command(super::scm::GitFileCommand::Unstage),

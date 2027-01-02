@@ -249,6 +249,8 @@ Per platform:
 
 * `Cmd+K` `Shift+U` / `Shift+D` need a language server with type hierarchy (clangd, gopls, jdtls and others).
 
+* `Cmd+K` `Shift+Y` or `Ctrl+K` `Shift+Y` runs a CodeQL variant analysis with a published pack (docs/SETTINGS.md, "The CodeQL CLI"). It needs the CodeQL extension.
+
 * The Keyboard Shortcuts editor shows each command's shortcut and which command would lose it. Enter confirms the change and Esc cancels it. Changes take effect immediately and keep your comments in `keybindings.json`.
 * To record a sequence, press Cmd+K (Ctrl+K on Linux), then the second key. For example, `mod+k mod+x` in `keybindings.json` uses the platform modifier for each key.
 * Delete on a `(yours)` row removes the displayed binding and restores any default. Backspace also resets the row when the search box is empty.
@@ -906,6 +908,238 @@ A mode pill (`NORMAL` blue, `INSERT` green, `VISUAL`, `V-LINE` or `V-BLOCK` purp
 
 Turn Vim mode off to use the editor’s `Cmd`+`d` `d` and `Cmd`+`g` `g` chords again.
 
+## Interactive previews
+
+Install [TGK](https://github.com/terminal-graphics/tgk/releases/tag/v0.2.0) with Ladybird on the machine running Croft. Put `tg` on PATH or set `CROFT_TG` to its full path. Use the Croft app, Kitty, or an iTerm2 graphics terminal. Nothing starts until you open a preview. Press F5 to refresh, F12 to inspect the page, or Escape to return to the source. Close the tab to stop its renderer.
+
+* `Cmd+K` `F2` or `Ctrl+K` `F2` — Check preview setup and rendering.
+* `Cmd+K` `F3` or `Ctrl+K` `F3` — Compare Git image versions.
+* `Cmd+K` `F4` or `Ctrl+K` `F4` — Open an extension webview.
+* `Cmd+K` `F8` or `Ctrl+K` `F8` — Chart spreadsheet or table columns.
+* `Cmd+K` `F7` or `Ctrl+K` `F7` — Show interactive output from the selected notebook cell.
+* `Cmd+K` `F5` or `Ctrl+K` `F5` — Preview an interactive file in a split.
+* `Cmd+K` `F9` or `Ctrl+K` `F9` — Browse Storybook components.
+
+With **Extensions: Open Webview**, choose an enabled extension's panel. Review the program path, JavaScript and network access, and any request for messaging. Approval applies only to that tab. See [extension webviews](EXTENSIONS.md#extension-webviews) for a runnable sample.
+
+Run **Preview: Open Interactive File** on HTML or SVG to see animation, canvas and WebGL in an editor split. Review the trust prompt before running active content. The preview follows your unsaved edits and keeps the file on disk untouched. Direct scripts, stylesheets and images in the same directory or its subdirectories can be included. Press F5 after changing an asset. For module graphs and routing, start your development server and press `p` in PORTS.
+
+On Markdown, the same command renders tables, task lists, HTML and CSS. Install Mermaid below to interact with fenced `mermaid` blocks, `.mmd` and `.mermaid` files, and the Markdown document from CodeQL's **View CFG** command. Drag to pan, use **−** or **+** to zoom, **Fit** to reset and **Source** to see the original diagram. When a bundle is missing or a diagram is invalid, its source stays visible.
+
+In an interactive Markdown preview, click a heading link such as `[Setup](#quick-start)` to jump to `## Quick Start`. For another heading with the same text, use `#quick-start-1`, then `#quick-start-2`. Croft skips names already used by other targets. Use `## Quick Start {#setup}` to keep a stable link when a heading changes. Click the browser’s Back arrow to return to the previous section. A `<base href>` in the document controls where relative links go.
+
+For OpenAPI 3 or Swagger 2, open the JSON or YAML specification and run **Preview: Open Interactive File**. Browse operations in the split. Install the Swagger UI bundle below for filtering, schemas and **Try it out**. The online validator is disabled. Only trust specs whose references can be loaded. Executing a request contacts the chosen API and may change data.
+
+Run **Preview: Browse Storybook Components** and confirm the current PORTS address or type a trusted loopback server, including its base path. Croft reads `index.json` without redirects. Search by component or story name and press Enter to open the selected story in its own tab. A matching server restart keeps the component selected, even if the port changes.
+
+On `.eml` files, Croft decodes MIME and rebuilds the body from formatting tags, basic inline styles and raster attachments referenced by content ID. Links are inert. Scripts, forms, remote images and external stylesheets are excluded. For a trusted HTML template with CSS or scripts, preview its `.html` source instead.
+
+For GIFs and other images, the same command starts TGK playback from the selected file on disk. Opening an image normally keeps the existing still preview.
+
+Jupyter HTML, JavaScript, SVG, raster images, streams and errors work without extra libraries. A single `application/vnd.echarts+json` output uses TGK's chart renderer. For Plotly, Vega, Vega-Lite or charts mixed with other output, install the optional browser bundles once. Croft reads only the named packages from its preview directory or the absolute `node_modules` directory in `CROFT_PREVIEW_LIBS`. It never searches the open project or downloads a script from a CDN on your behalf.
+
+```sh
+npm install --prefix "${XDG_CONFIG_HOME:-$HOME/.config}/croft/preview" --ignore-scripts --no-audit --no-fund \
+    mermaid@13.0.0 swagger-ui-dist@5.36.0 \
+    plotly.js-dist-min@4.4.0 echarts@6.1.0 vega@6.5.0 vega-lite@6.6.0 vega-embed@8.0.2
+```
+
+### Check the preview setup
+
+If a split stays blank, run **Preview: Check Setup** from the command
+palette. The **Preview Setup** channel in Output shows whether Croft can
+draw images in this terminal and whether TGK rendered two built-in samples.
+The samples work without a development server. They check HTML with
+JavaScript and an ECharts bar chart on the host where Croft runs.
+
+Use `croft preview doctor` to test the renderer from a shell, or
+`croft preview doctor --json` in a script. The command works without a
+terminal and leaves the split display check to the editor. It exits
+successfully when both samples pass. The JSON result has `ok`, the
+reported `tgk` version when available, `html`, `chart` and `bundles`.
+`unavailable` means Croft could not start TGK. `timed_out` means no image
+arrived. `wrong_frame` means images arrived without the expected colors.
+A sample can also be `passed`, `failed` or `skipped`.
+Use `--timeout` to change the five-second limit per sample (1–30 seconds).
+
+If the renderer fails, check `CROFT_TG` and the Ladybird runtime.
+The file check looks for nonempty bundles within the size limit.
+It never runs or downloads these files. A missing bundle only affects
+the corresponding optional preview. Notebook ECharts files are separate
+from the chart engine built into TGK.
+
+### Compare images in Git
+
+Open a tracked raster image or focus its row in the Source Control list.
+Run **Git: Compare Image Versions** (`Cmd+K` `F3` or `Ctrl+K` `F3`).
+
+| Where you run it | First version | Second version |
+|---|---|---|
+| Editor | HEAD | Working tree |
+| Staged Changes | HEAD | Index |
+| Changes | Index | Working tree |
+
+Drag across the image to move the divider. **Blend** varies opacity and
+**Pair** puts both versions alongside each other. In **Difference**, white
+marks changes to any color channel or opacity. Both versions share a scale
+and a top-left origin. The count uses the original pixel grid, even when
+the preview is reduced. F5 reads the same path and pair again.
+
+Each side can be a PNG, JPEG, WebP, GIF, BMP, ICO or TIFF up to 8 MiB.
+Animated files use the first frame. The shared canvas is limited to
+8,192 pixels per side and 16 megapixels. A missing path in a selected
+change appears as **Absent**. Comparisons use the selected path, including
+the destination of a rename. Git objects are read locally without running
+checkout filters or fetching Git LFS content.
+
+### Explore JSON and HTTP responses
+
+Run **Preview: Open Interactive File** (`Cmd+K` `F5` or `Ctrl+K` `F5`) on
+`.json`, `.jsonc`, `.jsonl` or `.ndjson`. The preview follows unsaved edits.
+JSON files can also contain OpenAPI or ECharts documents, so review the
+trust prompt for those files. JSONC and JSON Lines open as data.
+
+After sending a request from a `.http` or `.rest` file, use the same command
+in the JSON response tab. Croft passes the body to the viewer and leaves
+out the commented request line and headers. F5 rereads the tab without
+repeating the request. Sensitive values in the body remain visible.
+
+Click a field to inspect it and see its JSON Pointer. Click a breadcrumb
+to go back. Search finds keys and values throughout the document. Choose
+**Table** on an array of objects with up to 24 distinct fields. JSON Lines
+appear as a single array. The viewer shows 50 results per page and accepts
+up to 30,000 values and 64 levels of nesting. Duplicate keys are rejected.
+The source and generated preview must each fit in 8 MiB.
+
+### Check a local app from a script or agent
+
+Run `croft preview check http://127.0.0.1:3000/` to print a JSON report.
+It includes visible page text, a sample of controls and their rectangles,
+recent resource timing entries and console warnings and errors.
+Use the actual URL from your development server. The check starts a fresh TGK
+browser and needs no graphical terminal. It does not reuse cookies or other
+state from an open editor tab.
+
+To exercise a page, save an array of steps as `smoke.json`. This example
+adds an item and checks its label.
+
+```json
+[
+  {"action":"fill","selector":"#task","value":"Record the demo"},
+  {"action":"click","selector":"#add"},
+  {"action":"expect","selector":"li:last-child","text":"Record the demo"}
+]
+```
+
+```sh
+croft preview check "$APP" --steps smoke.json --screenshot result.png
+croft view result.png
+```
+
+Each selector should match one visible element. `wait` waits for that element,
+`scroll` brings it into view, `click` calls its DOM click handler, and `expect`
+waits for a substring of its visible text. `fill` and `select` set a `value`.
+`check` takes a boolean `checked` for a checkbox. `count` waits for an exact
+`count` of matching nodes, including hidden nodes. Use `--steps -` to read
+from stdin. A plan is limited to 64 steps and 64 KiB. `--cols` and `--rows`
+set the TGK viewport in terminal cells. `--timeout` defaults to 15 seconds.
+
+A failed step produces a report with `ok` false and exits unsuccessfully.
+If requested, the check allows two more seconds to capture a private PNG,
+even after a failed step. Choose a new destination each time. If capture or
+writing fails, the check keeps the completed report and any step error,
+sets `ok` to false, includes `screenshot_error` and exits unsuccessfully.
+A launch failure, timeout, blocked script, page dialog or change of origin
+before the steps finish can stop the check without a report.
+
+Only run this on trusted local pages. It runs page scripts and can trigger
+real form submissions or network requests. Keep the steps within one document.
+Cross-document navigation can interrupt the check. A page controls its
+own output. Treat reports and screenshots as untrusted and potentially
+sensitive. This is a DOM smoke test, and it does not simulate physical
+keyboard or mouse events.
+
+### Navigator visualizations
+
+Select code, measurements or prose and choose **Navigator: Visualize Selection or Reply**
+(`Cmd+K` `F11` or `Ctrl+K` `F11`). With [Pair](MULTIPLAYER.md) active, choose an
+architecture diagram, benchmark comparison or interactive explanation. Edit the
+request and press Enter to send the selection to the current Navigator. With no
+selection the prompt offers the entire buffer. The limit is 64 KiB. Esc cancels.
+The request uses the current conversation and Croft refuses edits in this turn.
+
+When the reply arrives, use the same command to review a block. You can also
+review a selection or Markdown file containing complete `mermaid`, `echarts`
+(JSON option) or `html` fences without a provider. The picker shows up to eight
+blocks from each source and skips replies or local Markdown over 1 MiB.
+Clearing Navigator comments also clears the saved reply.
+
+Croft opens the code in a scratch tab. Press Esc to inspect and edit it, then
+choose **Preview: Open Interactive File** when ready. Only confirm code you
+trust. HTML and charts can run scripts or load remote resources. Later edits
+also run until the preview closes. Generated HTML should include its CSS and
+JavaScript inline. Croft does not bundle files from the workspace for it.
+Rendering uses the optional TGK setup above, including Mermaid for diagrams.
+
+### Interactive charts
+
+In a spreadsheet or database grid, move to the column you want to use as
+labels. Run **Sheet: Chart Columns** (`Cmd+K` `F8` or `Ctrl+K` `F8`) and
+pick a chart. **Preview: Open Interactive File** opens the same picker.
+For a table of numbers, plot by row, focus on one column or choose its
+histogram. Line charts leave gaps for blank cells. Mixed text columns are
+skipped. Candlesticks use the open, high, low and close prices.
+
+Press Esc to return to the sheet. The chart follows the same column positions
+through cell edits, worksheet changes and page turns. It uses the current
+page and stored numeric values, including unsaved edits you confirm with
+Enter. It never fetches other pages or recalculates formulas. The grid limit
+is 250,000 cells across at most 1,024 columns. A chart can show 128 series or
+eight dashboard panels. The captured data and chart must each fit in 8 MiB.
+
+Pipe data into `croft plot -i` in the integrated terminal. Hover for values, scroll to zoom or drag the slider. Choose Restore to reset. In Croft the chart stays in a split when the command finishes. From another terminal the same command starts TGK's full-screen chart. The inline chart and `--text` work without TGK.
+
+```sh
+printf 'day,api,web\nMon,8,6\nTue,3,7\nWed,9,4\n' | croft plot -i --x day --title Requests
+croft plot --type heatmap --x day < weekly.csv
+croft plot --type dashboard --x time --y latency --y requests < traces.csv
+croft plot --type candlestick --x day < prices.csv
+tail -f samples.jsonl | croft plot --live --window 120 --x time --y value
+```
+
+Use line, bar, spark, hist, scatter or area for a numeric series. A heatmap maps each numeric column to a row. A dashboard links up to eight plots along the same horizontal axis. Candlesticks take `open,high,low,close` columns or four `--y` selections in that order.
+
+`--live` accepts numbers, delimited rows with an optional header, or one flat JSON object per line. A possible header waits for the next sample or end of input. Keep column names and types consistent. Croft retains the initial series order when older samples leave the window. A missing measurement leaves a gap in a line or bar chart. Use `--y` to select the numeric fields when other columns can also be empty. It keeps 256 samples by default, adjustable from 1 to 4096 with `--window`. Each row can be up to 64 KiB. The window and the rendered option must each fit in 8 MiB. The input table is limited to one million cells after padding, with up to 128 displayed series and 250,000 displayed values. Closing the tab disconnects the producer.
+
+For a custom chart, pass a trusted ECharts JSON option to `croft plot --type echarts` or use **Preview: Open Interactive File** on a `.chart.json` or `.echarts.json` file. Options can reference remote resources. With `--live --type echarts`, send a complete option per line with a consistent set of series. Merges preserve the current zoom. F5 and periodic resets of a long stream redraw the latest window. `--print-option` exports the generated JSON without starting TGK.
+
+### Save charts as PNGs
+
+Use `croft plot -o sales.png` to save a chart without opening a split.
+The renderer runs on the machine where you run the command. It works
+without a graphical terminal, including over SSH and in CI.
+
+```sh
+croft plot --type bar --x day --title Sales -o sales.png < weekly.csv
+croft plot --type heatmap --x day --viewport 960x540 -o heat.png < weekly.csv
+croft plot --type dashboard --x day -o - < weekly.csv | croft view -
+```
+
+Choose a new filename. Croft writes a complete, owner-only file and refuses
+to replace an existing file or link. Use `-o -` to pipe PNG bytes to another
+program. The last example opens the image in the Croft hosting the terminal.
+
+The default is 1280×720 pixels. `--viewport WIDTHxHEIGHT` accepts up to
+4096 pixels per edge and 8,388,608 pixels in total. `--renderer svg`
+selects the SVG drawing backend in ECharts. The default backend is canvas.
+Both produce PNGs. For text and inline charts, use `--width` and `--height`
+in terminal cells.
+
+PNG export uses one complete dataset or trusted ECharts JSON option.
+Croft removes interactive controls from its own charts and leaves custom
+options intact. The renderer has 20 seconds to finish. Export is separate
+from `--live`, `--interactive`, `--text` and `--print-option`.
+
 ## Editor: previews
 
 Image tabs (`.png`, `.jpg`, `.jpeg`, `.gif`, `.bmp`, `.webp`, `.ico`, `.tif`, `.tiff`) are read-only; every keystroke is swallowed.
@@ -1028,6 +1262,8 @@ The notebook's `metadata.kernelspec.name` picks the kernel. If this machine does
 A running cell can ask for input. In **Notebook input**, `Enter` sends the exact line (including an empty line). `Esc` or a click outside interrupts the cell. Password prompts mask what you type. Progress bars that overwrite a line update in place, including in the saved output.
 
 A running or queued cell shows `In [*]`. Cell edits and outputs are edits to the notebook: `Cmd+S` saves them and `Cmd+Z` takes them back.
+
+**Notebook: Show Interactive Cell Output** opens the selected code cell beside its source in a [TGK preview](#interactive-previews). Trust the cell only if its HTML and JavaScript, including future runs, may make network requests. Select a different cell and run the command again for another tab. A moved cell is tracked by ID. With older notebooks, the code must stay unique and unchanged.
 
 Palette: `Notebook: Edit Cell`, `Notebook: Insert Code Cell Above/Below`, `Notebook: Insert Markdown Cell Above/Below`, `Notebook: Delete Cell`, `Notebook: Move Cell Up/Down`, `Notebook: Change Cell to Code/Markdown`, `Notebook: Clear Cell Outputs`, `Notebook: Clear All Outputs`, `Notebook: Run All Cells`, `Notebook: Interrupt Kernel` (stops the running cell and keeps the kernel), `Notebook: Restart Kernel` and `Notebook: Select Kernel`. Closing croft shuts the kernels down.
 
@@ -1429,18 +1665,45 @@ The panel's layout survives restarts: the pane arrangement, each pane's director
 
 The PORTS tab in the bottom panel (palette: "View: Show Ports") lists the loopback ports croft has noticed this session, from terminal output and the shell's processes. A newly announced port also raises a click-only toast in the bottom-right corner.
 
-A port drops off the list when it stops listening. On a remote session, forwarding uses the existing SSH connection; on a local session the only action is to open it.
+A port drops off the list when it stops listening. On a remote session, forwarding uses the existing SSH connection.
 
 | Keys | Action |
 |------|--------|
 | `↑` / `↓` | Move the selection |
 | `⏎` | Open the selected port in your browser (forwarding it home first on a remote session) |
+| `p` / `Shift+P` | Preview a trusted server on this host, reusing the quick preview with `p` or opening a separate tab with `Shift+P`. |
 | `f` | Forward the selected remote port without opening |
 | `c` | Copy the selected port's address |
 | `x` | On a forwarded port, stop forwarding it; the row stays. Otherwise dismiss the row, which also stops croft re-detecting that port this session |
 | `r` | Request an immediate socket scan |
 | Click a port row | Select it; **double-click** opens it in your browser, same as `⏎` |
-| Click the toast buttons | `Forward & Open` / `Forward` / `Open` / dismiss, depending on whether the session is remote |
+| Click the toast buttons | Local ports offer `Open` and `Preview in split`. Remote ports offer `Forward & Open`, `Forward` and `Preview in split`. Click the cross to dismiss. |
+
+**Preview in split** uses [TGK 0.2.0](https://github.com/terminal-graphics/tgk/releases/tag/v0.2.0) with its Ladybird runtime. Set `CROFT_TG` to the absolute path of `bin/tg` or put it on your PATH. Open croft in its own window or a terminal with Kitty or iTerm2 images. Install TGK on the machine running Croft. In an SSH window the renderer connects to the server on the remote machine, even when you have forwarded the port to another number at home. The SSH session carries the frames. Previewing leaves existing forwards alone. Only preview servers you trust. A port opens on loopback, but the page runs JavaScript and can navigate or load resources over the network.
+
+* `Cmd+K` `F6` or `Ctrl+K` `F6` — Open a browser address in a new split.
+* `Cmd+K` `F12` or `Ctrl+K` `F12` — Show the focused browser console.
+* `Cmd+K` `F10` or `Ctrl+K` `F10` — Save the focused preview as PNG.
+
+For an address you enter yourself, run **Browser: Open Address in Split** in the command palette. Only HTTP and HTTPS URLs without embedded credentials are accepted. Each tab keeps its own page, history and zoom while hidden. Click or type in the page and drag the divider to resize it. The header hides the query and fragment. Click the address to edit the full URL.
+
+| In a browser tab | Action |
+|---|---|
+| `F6` or `Cmd/Ctrl+L` | Edit the current address |
+| `F12` | Toggle the page inspector, where page scripts are allowed |
+| `Alt+←` / `Alt+→` | Back / forward |
+| `F5` or `Cmd/Ctrl+R` | Reload or retry |
+| `Cmd/Ctrl+.` | Stop loading |
+| `Cmd/Ctrl++` / `Cmd/Ctrl+-` / `Cmd/Ctrl+0` | Zoom in / out / reset |
+| `Esc` / `Cmd/Ctrl+W` | Focus the left editor group / close this tab |
+
+Use **Elements** to filter the DOM or **Pick** to highlight an element and see its box and computed styles. **Network** reads navigation and resource timings. Refresh the list after an interaction. The page may restrict which sizes, timings and statuses are visible. The inspector runs inside the page. It cannot see private request headers or response bodies.
+
+**Browser: Show Console** opens the current tab’s recent console messages in Output and follows new ones. **Browser: Save Snapshot as PNG** saves the rendered view to a new file on the session host, relative to the workspace unless you enter an absolute path. Existing files are left alone.
+
+The browser labels JavaScript questions and HTML dropdowns with their origin. Press `Esc` to cancel. Use `Cmd/Ctrl+C` to copy selected page text or `Cmd/Ctrl+V` to paste up to 1 MiB. Only an explicit copy can write to the clipboard.
+
+Refresh on save depends on your dev server. If the same command restarts in the same terminal and folder, the open tab can follow its new listening port. When croft cannot identify a unique replacement, select the new port and press `p`. Closing the tab stops the renderer and ends automatic reconnection.
 
 * Ports are found from `http://localhost:PORT` banners and `listening on :PORT` lines, and from a periodic poll of each pane's own processes. Quiet socket scans back off from 3 seconds to at most 30 seconds; terminal activity or pressing `r` restores the 3-second cadence. A port outside them (one a container publishes) is found from terminal output only.
 
