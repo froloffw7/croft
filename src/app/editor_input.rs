@@ -3,6 +3,7 @@
 //! of a paste.
 
 use super::*;
+use crate::widgets::picker_query::QueryField;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum VimOp {
@@ -151,6 +152,7 @@ impl App {
             return true;
         }
         if self.input_prompt.is_none()
+            && self.list_picker.is_none()
             && let Some(ed) = self.settings_editor.as_mut()
         {
             ed.type_query_text(&text);
@@ -236,7 +238,7 @@ impl App {
         // New File, Rename and the other single-line prompts take it at the
         // caret, as the find bar does.
         if let Some(prompt) = self.prompt.as_mut() {
-            prompt.edit(|t, at| crate::widgets::line_edit::insert_at(t, at, &text));
+            prompt.insert(&text);
             return true;
         }
         // The confirms answered after it, then a right-click menu, which
@@ -257,12 +259,16 @@ impl App {
         // force-ended so a disable can't strand the editor in modal mode).
         if !self.is_extension_enabled("vim") {
             if self.vim.enabled {
+                self.vim_clear_block();
+                self.vim_extra.repeat.cancel_input();
                 self.vim.toggle();
                 self.end_vim_undo_groups();
             }
             self.status = String::from("Vim extension is disabled");
             return;
         }
+        self.vim_clear_block();
+        self.vim_extra.repeat.cancel_input();
         self.vim.toggle();
         // A change left open in Insert mode ends with the mode (#934).
         self.end_vim_undo_groups();
@@ -296,6 +302,8 @@ impl App {
         self.vim_mode_pref = want;
         let on = want && self.is_extension_enabled("vim");
         if on != self.vim.enabled {
+            self.vim_clear_block();
+            self.vim_extra.repeat.cancel_input();
             self.vim.toggle();
             self.end_vim_undo_groups();
             if on {
@@ -342,9 +350,27 @@ impl App {
     }
 
     pub(super) fn handle_editor_key(&mut self, key: KeyEvent) {
+        let before = self.vim_insert_snapshot();
+        self.run_editor_key(key);
+        if let Some(before) = before {
+            self.vim_record_unseen_edit(Some(key), before);
+        }
+        self.vim_follow_edits();
+    }
+
+    fn run_editor_key(&mut self, key: KeyEvent) {
+        let key = editor_erase_key(key, self.kitty_keyboard_supported);
         // Inline find bar (Cmd+F / Ctrl+F) eats every key while open.
         if self.editor_find.is_some() {
             self.handle_editor_find_key(key);
+            return;
+        }
+        if self.web_preview_focused() {
+            if is_close_tab_key(key) {
+                self.request_close_tab(self.editor.active_index());
+            } else {
+                self.web_preview_key(key);
+            }
             return;
         }
         // F7 / Shift+F7 in a buffer with merge conflicts: jump between the
@@ -381,7 +407,7 @@ impl App {
                 return;
             }
         }
-        if is_editor_find_key(key) {
+        if is_editor_find_key(key) && !self.vim_owns_ctrl_key(key) {
             self.open_editor_find();
             return;
         }
@@ -423,6 +449,14 @@ impl App {
         // navigation scrolls the preview and every other key is swallowed
         // (no invisible edits). Cmd+Shift+V above flips back to the source.
         if self.editor.markdown_preview.is_some() {
+            let notebook_editing = self
+                .editor
+                .markdown_preview
+                .as_ref()
+                .is_some_and(|m| m.notebook && m.notebook_editing.is_some());
+            if !notebook_editing && self.preview_link_key(key) {
+                return;
+            }
             // Copy Path / Copy Relative Path first: their chords are
             // Cmd+Opt+C and Cmd+Opt+Shift+C, which the looser copy-key
             // predicate below also matches. They are meaningful while a
@@ -449,6 +483,16 @@ impl App {
                 self.request_close_tab(self.editor.active_index());
                 return;
             }
+            // In-place notebook cell edit mode owns Cmd+C / Esc / typing (#1048).
+            if self
+                .editor
+                .markdown_preview
+                .as_ref()
+                .is_some_and(|m| m.notebook && m.notebook_editing.is_some())
+                && self.handle_notebook_key(key)
+            {
+                return;
+            }
             // Copy the rendered selection (#215): the preview swallows every
             // other key, so without this branch Cmd+C here never copies.
             if is_editor_copy_key(key) {
@@ -461,6 +505,9 @@ impl App {
             {
                 md.selection = None;
                 md.dragging = false;
+                return;
+            }
+            if self.handle_notebook_key(key) {
                 return;
             }
             let page = self.editor.text_rows() as i32;
@@ -489,16 +536,29 @@ impl App {
             }
             return;
         }
+        // When both popups are visible, bare arrows belong to completion.
+        // Alt+arrows still change the overload without moving a line.
+        if matches!(key.code, KeyCode::Up | KeyCode::Down)
+            && (key.modifiers == KeyModifiers::ALT
+                || (key.modifiers.is_empty() && self.completion.popup.is_none()))
+            && let Some(popup) = self.signature_help_popup.as_mut()
+            && self.editor.path.as_ref() == Some(&popup.path)
+            && popup.cycle(key.code == KeyCode::Up)
+        {
+            return;
+        }
         // Completion popup intercepts navigation / accept / dismiss keys
         // before normal editor handling. Any other key dismisses the popup
         // and falls through so the character lands in the buffer.
         if self.handle_completion_popup_key(key) {
             return;
         }
-        // A snippet tab-stop session survives only plain typing, Backspace, and
-        // Tab (which advances it). Any other key ends the session so Tab returns
-        // to its normal indent role.
-        if self.editor.snippet_active() && !snippet_key_continues(key) {
+        // A snippet tab-stop session survives only plain typing, Backspace,
+        // Delete, paste, and Tab (which advances it). Any other key ends the
+        // session (and collapses mirrored stop carets) so Tab returns to its
+        // normal indent role.
+        if self.editor.snippet_active() && !snippet_key_continues(key) && !is_editor_paste_key(key)
+        {
             self.editor.cancel_snippet();
         }
         // Esc closes the parameter-hints popup first (VS Code parity); a second
@@ -535,7 +595,7 @@ impl App {
             self.start_change_all_occurrences();
             return;
         }
-        if is_select_next_occurrence_key(key) {
+        if is_select_next_occurrence_key(key) && !self.vim_owns_ctrl_key(key) {
             self.start_select_next_occurrence();
             return;
         }
@@ -668,7 +728,10 @@ impl App {
             self.nav_back();
             return;
         }
-        // VS Code "Transpose Characters around the Cursor" (Ctrl+T).
+        if !cfg!(target_os = "macos") && editor_ctrl(key, 't') {
+            self.open_workspace_symbols("");
+            return;
+        }
         if is_transpose_key(key) {
             if self.editor_is_text() {
                 self.editor.transpose_chars();
@@ -776,6 +839,18 @@ impl App {
             }
             return;
         }
+        if key.modifiers == KeyModifiers::ALT | KeyModifiers::SHIFT
+            && let KeyCode::Char(c @ ('o' | 'O' | 's' | 'S')) = key.code
+        {
+            if self.editor_is_text() {
+                self.start_source_action(if c.eq_ignore_ascii_case(&'o') {
+                    ActionMenu::OrganizeImports
+                } else {
+                    ActionMenu::Source
+                });
+            }
+            return;
+        }
         // VS Code "Quick Fix" (Cmd+. / Ctrl+.): code actions at the cursor.
         if is_quick_fix_key(key) {
             if self.editor_is_text() {
@@ -877,30 +952,16 @@ impl App {
             self.editor.column_select(rows, cols);
             return;
         }
-        // Add Cursor Above / Below (Cmd+Opt+Up / Down, Ctrl+Alt+Up / Down):
-        // ahead of the multi-cursor collapse below so repeating the chord adds
-        // another caret instead of collapsing the existing extra carets first.
-        if self.editor.has_multi_cursor()
-            && !key.modifiers.contains(KeyModifiers::SHIFT)
-            && key.modifiers.contains(KeyModifiers::ALT)
-            && (key.modifiers.contains(KeyModifiers::SUPER)
-                || key.modifiers.contains(KeyModifiers::CONTROL))
-            && matches!(key.code, KeyCode::Up | KeyCode::Down)
-        {
-            match key.code {
-                KeyCode::Up => self.editor.add_cursor_above(),
-                KeyCode::Down => self.editor.add_cursor_below(),
-                _ => unreachable!(),
-            }
-            return;
+        if self.vim_extra.block_insert && key.code == KeyCode::Esc {
+            self.editor.collapse_carets();
+            self.vim_extra.block_insert = false;
         }
-        // While multi-cursor mode is live, printable typing / backspace /
-        // delete fan out to every caret and Esc collapses back to one cursor.
-        // Any other key collapses the carets and falls through to normal
-        // single-cursor handling (e.g. an arrow moves just the primary).
-        // With `multi_cursor_persist` on, movement and Enter act on every
-        // caret instead; Esc and a mouse click still collapse.
-        if self.editor.has_multi_cursor() {
+        // Handle vertical line commands before any fall-through can
+        // discard carets. Movement and Enter also keep them by default.
+        if self.editor.has_multi_cursor() && self.vim_extra.block_anchor.is_none() {
+            if self.handle_vertical_line_key(key) {
+                return;
+            }
             // Vim Normal and Visual modes own their keys (Enter included), so
             // the preference never reaches into them.
             if self.multi_cursor_persist
@@ -915,10 +976,31 @@ impl App {
                     return;
                 }
             }
+            if is_editor_paste_key(key) {
+                let text = self.clipboard_text();
+                self.paste_clipboard_into_editor(text.as_deref());
+                return;
+            }
             match key.code {
+                KeyCode::Tab if key.modifiers.is_empty() && self.editor.snippet_active() => {
+                    self.editor.snippet_next();
+                    return;
+                }
                 KeyCode::Esc => {
                     self.editor.collapse_carets();
                     self.status = String::from("Cursors collapsed");
+                    return;
+                }
+                KeyCode::Tab if key.modifiers.is_empty() => {
+                    self.editor.multi_tab();
+                    return;
+                }
+                KeyCode::BackTab | KeyCode::Tab if KeyModifiers::SHIFT.contains(key.modifiers) => {
+                    self.editor.dedent_lines();
+                    return;
+                }
+                KeyCode::Backspace | KeyCode::Delete if is_word_modifier(key.modifiers) => {
+                    self.editor.multi_delete_word(key.code == KeyCode::Delete);
                     return;
                 }
                 KeyCode::Backspace => {
@@ -961,8 +1043,8 @@ impl App {
             self.handle_hex_key(key);
             return;
         }
-        if self.editor.archive.is_some() {
-            self.handle_archive_key(key);
+        if self.editor.tree.is_some() {
+            self.handle_tree_view_key(key);
             return;
         }
         if self.editor.pr_review.is_some() {
@@ -1007,23 +1089,30 @@ impl App {
             match self.vim.on_key(key) {
                 crate::vim::VimKeyResult::Consumed(actions) => {
                     for action in actions {
-                        self.apply_vim_action(action);
+                        self.vim_run_change(action);
                     }
                     return;
                 }
-                crate::vim::VimKeyResult::PassThrough => {}
+                crate::vim::VimKeyResult::PassThrough => self.vim_extra.repeat.typed(key),
             }
         } else if self.handle_editor_vim_chord(key) {
             return;
         }
-        if is_editor_line_home_key(key) {
+        // macOS keeps the readline keys alongside Cmd+A and Cmd+P.
+        // Elsewhere Ctrl+A reaches Select All below. Only the editor
+        // takes Ctrl+E as an alias for Quick Open.
+        if cfg!(target_os = "macos") && editor_ctrl(key, 'a') {
             self.editor.clear_selection();
             self.editor.home_line();
             return;
         }
-        if is_editor_line_end_key(key) {
-            self.editor.clear_selection();
-            self.editor.end_line();
+        if editor_ctrl(key, 'e') {
+            if cfg!(target_os = "macos") {
+                self.editor.clear_selection();
+                self.editor.end_line();
+            } else {
+                self.open_file_finder();
+            }
             return;
         }
         if is_editor_kill_to_eol_key(key) {
@@ -1076,19 +1165,11 @@ impl App {
             return;
         }
         if is_editor_undo_key(key) {
-            if self.editor.undo() {
-                self.status = String::from("Undo");
-            } else {
-                self.status = String::from("Nothing to undo");
-            }
+            self.undo_active_editor();
             return;
         }
         if is_editor_redo_key(key) {
-            if self.editor.redo() {
-                self.status = String::from("Redo");
-            } else {
-                self.status = String::from("Nothing to redo");
-            }
+            self.redo_active_editor();
             return;
         }
         if let Some(idx) = jump_to_tab_index(key) {
@@ -1100,6 +1181,10 @@ impl App {
         }
         if matches!(key.code, KeyCode::Esc) && self.editor.selection.is_some() {
             self.editor.clear_selection();
+            return;
+        }
+        if matches!(key.code, KeyCode::Esc) && key.modifiers.is_empty() && self.http_run.is_some() {
+            self.cancel_http_request();
             return;
         }
 
@@ -1120,36 +1205,8 @@ impl App {
         // The command modifier: Cmd (SUPER) on macOS, Ctrl on Linux / Termux.
         let cmd = key.modifiers.contains(KeyModifiers::SUPER)
             || key.modifiers.contains(KeyModifiers::CONTROL);
-        // The word modifier for ←/→, Backspace and Delete: Option (Alt) on
-        // macOS, Ctrl on Linux as in VS Code there (#909). Ctrl with Cmd
-        // held is not it: Cmd with these keys is no word chord on macOS.
-        let word = alt
-            || key.modifiers.contains(KeyModifiers::CONTROL)
-                && !key.modifiers.contains(KeyModifiers::SUPER);
-        // VS Code "Add Cursor Above/Below" (Cmd+Opt+Up / Cmd+Opt+Down). Must
-        // come before the plain-Alt move-line check so the cmd+alt combo is
-        // routed here, not there.
-        if cmd && alt && !shift && matches!(key.code, KeyCode::Up | KeyCode::Down) {
-            match key.code {
-                KeyCode::Up => self.editor.add_cursor_above(),
-                KeyCode::Down => self.editor.add_cursor_below(),
-                _ => unreachable!(),
-            }
-            return;
-        }
-        // Copy Line Up/Down: Shift+Alt+Up/Down (VS Code's), or
-        // Cmd/Ctrl+Shift+Up/Down when `column_select_mode` is `shift_alt`,
-        // which gives Shift+Alt+arrows to Column Select.
-        let copy_line = match self.column_select_mode {
-            crate::prefs::ColumnSelectMode::VsCode => shift && alt,
-            crate::prefs::ColumnSelectMode::ShiftAlt => shift && cmd && !alt,
-        };
-        if copy_line && matches!(key.code, KeyCode::Up | KeyCode::Down) {
-            match key.code {
-                KeyCode::Up => self.editor.duplicate_lines_up(),
-                KeyCode::Down => self.editor.duplicate_lines_down(),
-                _ => unreachable!(),
-            }
+        let word = is_word_modifier(key.modifiers);
+        if self.handle_vertical_line_key(key) {
             return;
         }
         // Expand / Shrink Selection (#254): Shift+Alt+Right/Left, VS Code's
@@ -1166,15 +1223,6 @@ impl App {
                 self.expand_selection();
             } else {
                 self.shrink_selection();
-            }
-            return;
-        }
-        // VS Code "Move Line Up/Down" (Alt+Up / Alt+Down, no Shift, no Cmd).
-        if alt && !shift && !cmd && matches!(key.code, KeyCode::Up | KeyCode::Down) {
-            match key.code {
-                KeyCode::Up => self.editor.move_lines_up(),
-                KeyCode::Down => self.editor.move_lines_down(),
-                _ => unreachable!(),
             }
             return;
         }
@@ -1405,10 +1453,20 @@ impl App {
         }
     }
 
+    /// True when Vim Normal/Visual mode in an editable text tab owns `key`
+    /// (`Ctrl+O/I/V/D/U/F/B/E/Y/R`), so global/editor Ctrl chords do not steal
+    /// it (#1042).
+    pub(super) fn vim_owns_ctrl_key(&self, key: KeyEvent) -> bool {
+        self.focus == Pane::Editor && self.editor_is_text() && self.vim.owns_ctrl_key(key)
+    }
+
     /// Apply one resolved vim intent to the editor. The vim state machine has
     /// already advanced its own mode; this only mutates the buffer/cursor.
     pub(super) fn apply_vim_action(&mut self, action: crate::vim::VimAction) {
+        use super::vim_ops::BlockEdit;
         use crate::vim::{Motion, Op, Target, VimAction};
+        // Something other than a key here may have changed the text.
+        self.vim_follow_edits();
         // A change runs from the command that enters Insert to the next vim
         // command, the `Esc` that leaves it: the operator's delete, the line
         // `o` opens and the typed text undo as one step, as in Vim (#934).
@@ -1420,44 +1478,72 @@ impl App {
         if matches!(
             action,
             VimAction::Insert(_)
+                | VimAction::SubstituteChar(_)
                 | VimAction::Operate { op: Op::Change, .. }
                 | VimAction::VisualOperate(Op::Change)
+                | VimAction::BlockInsert { .. }
         ) {
             self.editor.begin_undo_group();
         }
         match action {
+            VimAction::UseRegister(reg) => {
+                self.vim_extra.active_register = Some(reg);
+            }
             VimAction::Move(motion, count) => {
+                if matches!(
+                    motion,
+                    Motion::FileStart | Motion::FileEnd | Motion::GotoLine(_)
+                ) {
+                    self.vim_record_jump();
+                }
                 self.vim_apply_motion(motion, count);
                 self.vim_sync_visual_selection();
             }
             VimAction::Operate { op, target, count } => match target {
                 Target::Lines => self.vim_operate_lines(op, self.editor.cursor_row, count),
-                Target::Object(obj) => self.vim_operate_textobject(op, obj),
+                Target::Object(obj) => self.vim_operate_textobject(op, obj, count),
                 Target::Motion(m) => self.vim_operate_motion(op, m, count),
             },
             VimAction::DeleteChar(count) => self.vim_delete_chars(count),
+            VimAction::ReplaceChar(ch, count) => self.vim_replace_char(ch, count),
+            VimAction::VisualOperate(op) if self.vim_extra.block_anchor.is_some() => {
+                self.vim_apply_block(BlockEdit::Operate(op));
+            }
+            VimAction::VisualJoinLines if self.vim_extra.block_anchor.is_some() => {
+                self.vim_apply_block(BlockEdit::Join);
+            }
+            VimAction::VisualReplaceChar(ch) if self.vim_extra.block_anchor.is_some() => {
+                self.vim_apply_block(BlockEdit::Replace(ch));
+            }
+            VimAction::VisualReplaceChar(ch) => self.vim_visual_replace_char(ch),
+            VimAction::JoinLines(count) => self.vim_join_lines(count),
+            VimAction::VisualJoinLines => self.vim_visual_join_lines(),
+            VimAction::SubstituteChar(count) => self.vim_substitute_chars(count),
+            VimAction::SwapCaseChar(count) => self.vim_swap_case_chars(count),
             VimAction::Insert(at) => self.vim_enter_insert(at),
             VimAction::Paste(at, count) => self.vim_paste(at, count),
             VimAction::Undo => {
-                self.status = if self.editor.undo() {
-                    String::from("Undo")
-                } else {
-                    String::from("Nothing to undo")
-                };
+                self.undo_active_editor();
                 // The step an operator opened holds the selection it acted
                 // on; Normal mode shows none, and `x` must not delete it.
                 self.editor.clear_selection();
                 self.vim_clamp_normal_col();
             }
             VimAction::Redo => {
-                self.status = if self.editor.redo() {
-                    String::from("Redo")
-                } else {
-                    String::from("Nothing to redo")
-                };
+                self.redo_active_editor();
                 self.editor.clear_selection();
                 self.vim_clamp_normal_col();
             }
+            VimAction::VisualBlock => {
+                if self.vim.visual_anchor().is_none() {
+                    self.vim
+                        .set_visual_anchor(self.editor.cursor_row, self.editor.cursor_col);
+                }
+                self.vim_visual_line = false;
+                self.vim_sync_visual_selection();
+                self.status = String::from("-- VISUAL BLOCK --");
+            }
+            VimAction::BlockInsert { append } => self.vim_apply_block(BlockEdit::Insert(append)),
             VimAction::EnterVisual { line } => {
                 self.editor.break_undo_coalescing();
                 self.vim_visual_line = line;
@@ -1470,12 +1556,28 @@ impl App {
                     "-- VISUAL --"
                 });
             }
+            VimAction::SwitchVisual { line } => {
+                self.vim_visual_line = line;
+                self.vim_sync_visual_selection();
+                self.status = String::from(if line {
+                    "-- VISUAL LINE --"
+                } else {
+                    "-- VISUAL --"
+                });
+            }
             VimAction::ExitVisual => {
+                self.vim_save_last_visual();
+                self.vim_clear_block();
                 self.editor.clear_selection();
                 self.vim_visual_line = false;
                 self.status.clear();
             }
             VimAction::VisualOperate(op) => self.vim_visual_operate(op),
+            VimAction::VisualSelectObject(obj, count) => {
+                self.vim_visual_select_object(obj, count);
+            }
+            VimAction::VisualSwapEnds => self.vim_visual_swap_ends(),
+            VimAction::ReselectVisual => self.vim_reselect_visual(),
             VimAction::ExitInsert => {
                 if self.editor.cursor_col > 0 {
                     self.editor.cursor_col = self
@@ -1492,9 +1594,15 @@ impl App {
                 count,
                 op,
             } => self.vim_search(dir, &pattern, count, op),
+            VimAction::SearchWord(dir, count) => self.vim_search_word_under_cursor(dir, count),
+            VimAction::SetMark(mark) => self.vim_set_mark(mark),
+            VimAction::Scroll(kind, count) => self.vim_scroll(kind, count),
+            VimAction::JumpBack(count) => self.vim_jump_back(count),
+            VimAction::JumpForward(count) => self.vim_jump_forward(count),
             VimAction::ClearPending => {
                 self.editor.clear_selection();
                 self.vim_visual_line = false;
+                self.vim_extra.active_register = None;
             }
             // `q{a-z}` starts, a bare `q` stops. The vim machine reports the
             // gesture; the recording itself lives on App so a macro recorded
@@ -1515,8 +1623,9 @@ impl App {
                 Some(r) => self.replay_macro_register(r, count),
                 None => self.replay_last_macro(count),
             },
-            VimAction::Unsupported(what) => {
-                self.status = format!("{what} is not supported in vim mode");
+            VimAction::Repeat(count) => self.vim_repeat_change(count),
+            VimAction::UnsupportedMsg(msg) => {
+                self.status = msg;
             }
         }
     }
@@ -1587,27 +1696,47 @@ impl App {
             }
             Motion::Up => {
                 for _ in 0..n {
+                    let before = (self.editor.cursor_row, self.editor.cursor_col);
                     self.editor.move_up();
+                    if before == (self.editor.cursor_row, self.editor.cursor_col) {
+                        break;
+                    }
                 }
             }
             Motion::Down => {
                 for _ in 0..n {
+                    let before = (self.editor.cursor_row, self.editor.cursor_col);
                     self.editor.move_down();
+                    if before == (self.editor.cursor_row, self.editor.cursor_col) {
+                        break;
+                    }
                 }
             }
             Motion::WordForward => {
                 for _ in 0..n {
+                    let before = (self.editor.cursor_row, self.editor.cursor_col);
                     self.vim_word_forward();
+                    if before == (self.editor.cursor_row, self.editor.cursor_col) {
+                        break;
+                    }
                 }
             }
             Motion::WordBackward => {
                 for _ in 0..n {
+                    let before = (self.editor.cursor_row, self.editor.cursor_col);
                     self.vim_word_backward();
+                    if before == (self.editor.cursor_row, self.editor.cursor_col) {
+                        break;
+                    }
                 }
             }
             Motion::WordEnd => {
                 for _ in 0..n {
+                    let before = (self.editor.cursor_row, self.editor.cursor_col);
                     self.vim_word_end();
+                    if before == (self.editor.cursor_row, self.editor.cursor_col) {
+                        break;
+                    }
                 }
             }
             Motion::LineStart => self.editor.cursor_col = 0,
@@ -1648,6 +1777,15 @@ impl App {
                 if let Some((kind, ch)) = self.vim_last_find {
                     self.vim_find_char(reverse_find(kind), ch, n);
                 }
+            }
+            Motion::MatchBracket => {
+                self.vim_jump_matching_bracket(true);
+            }
+            Motion::MarkLine(m) => {
+                self.vim_goto_mark(m, true);
+            }
+            Motion::MarkExact(m) => {
+                self.vim_goto_mark(m, false);
             }
         }
         if !for_operator {
@@ -1824,7 +1962,11 @@ impl App {
         let (row, col) = (self.editor.cursor_row, self.editor.cursor_col);
         let at_word_end = self.vim_class_at(row, col + 1) != self.vim_class_at(row, col);
         for _ in usize::from(at_word_end)..count.max(1) {
+            let before = (self.editor.cursor_row, self.editor.cursor_col);
             self.vim_word_end();
+            if before == (self.editor.cursor_row, self.editor.cursor_col) {
+                break;
+            }
         }
     }
 
@@ -1837,26 +1979,45 @@ impl App {
             .symbol_clip()
             .unwrap_or((0, self.editor.lines.len().max(1)));
         let first = start_row.clamp(lo, hi - 1);
-        let end = (start_row + count.max(1)).clamp(first + 1, hi);
+        let end = start_row.saturating_add(count.max(1)).clamp(first + 1, hi);
         self.editor.cursor_row = first;
         let n = end - first;
         match op {
             Op::Delete => {
                 let text = self.editor.delete_lines(n);
-                let landing = self.copy_where_pasted(&text);
+                let landing = self.vim_write_register(&text, false);
                 self.status = format!("Deleted {n} line(s){}", landing.note());
             }
             Op::Yank => {
                 let text = self.editor.yank_lines(n);
-                let landing = self.copy_where_pasted(&text);
+                let landing = self.vim_write_register(&text, true);
                 self.status = format!("Yanked {n} line(s){}", landing.note());
             }
             Op::Change => {
+                let at_end = end == self.editor.lines.len();
+                let empty_after = first == 0 && at_end;
                 let text = self.editor.delete_lines(n);
-                self.copy_where_pasted(&text);
-                self.editor.open_line_above();
+                self.vim_write_register(&text, false);
+                if empty_after {
+                    // Whole buffer was replaced with the single blank line
+                    // `delete_lines` leaves at row 0.
+                } else if at_end {
+                    self.editor.open_line_below();
+                } else {
+                    self.editor.open_line_above();
+                }
                 self.vim.enter_insert_mode();
                 self.status = String::from("-- INSERT --");
+            }
+            Op::Indent => self.vim_indent_lines(first, end - 1, true),
+            Op::Dedent => self.vim_indent_lines(first, end - 1, false),
+            Op::UpperCase | Op::LowerCase | Op::ToggleCase => {
+                let last = end - 1;
+                self.editor.selection = Some(crate::widgets::editor::EditorSelection {
+                    anchor: (first, 0),
+                    head: (last, self.vim_line_len(last)),
+                });
+                self.vim_transform_case_selection(op, (first, 0));
             }
         }
     }
@@ -1867,6 +2028,71 @@ impl App {
         motion: crate::vim::Motion,
         count: usize,
     ) {
+        use crate::vim::{Motion, Op};
+        if let Motion::MarkLine(m) = motion {
+            let Some((mark_row, _)) = self.vim_lookup_local_mark(m) else {
+                self.status = format!("Mark '{m}' not set");
+                self.end_vim_undo_groups();
+                self.vim_extra.active_register = None;
+                return;
+            };
+            let cur = self.editor.cursor_row;
+            let (first, last) = if cur <= mark_row {
+                (cur, mark_row)
+            } else {
+                (mark_row, cur)
+            };
+            self.vim_operate_lines(op, first, last + 1 - first);
+            return;
+        }
+        if let Motion::MarkExact(m) = motion {
+            let Some(mark_pos) = self.vim_lookup_local_mark(m) else {
+                self.status = format!("Mark '{m}' not set");
+                self.end_vim_undo_groups();
+                self.vim_extra.active_register = None;
+                return;
+            };
+            let start = (self.editor.cursor_row, self.editor.cursor_col);
+            let (lo, hi) = if start <= mark_pos {
+                (start, mark_pos)
+            } else {
+                (mark_pos, start)
+            };
+            if matches!(op, Op::Indent | Op::Dedent) {
+                self.vim_operate_lines(op, lo.0, hi.0 + 1 - lo.0);
+                return;
+            }
+            self.editor.selection = Some(crate::widgets::editor::EditorSelection {
+                anchor: lo,
+                head: hi,
+            });
+            self.vim_apply_operator_to_selection(op, lo);
+            return;
+        }
+        if motion == Motion::MatchBracket {
+            let start = (self.editor.cursor_row, self.editor.cursor_col);
+            if !self.vim_jump_matching_bracket(false) {
+                self.end_vim_undo_groups();
+                self.vim_extra.active_register = None;
+                return;
+            }
+            let end = (self.editor.cursor_row, self.editor.cursor_col);
+            let (lo, hi) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
+            if matches!(op, Op::Indent | Op::Dedent) {
+                self.vim_operate_lines(op, lo.0, hi.0 + 1 - lo.0);
+                return;
+            }
+            let len = self.vim_line_len(hi.0);
+            let head = (hi.0, (hi.1 + 1).min(len));
+            self.editor.selection =
+                Some(crate::widgets::editor::EditorSelection { anchor: lo, head });
+            self.vim_apply_operator_to_selection(op, lo);
+            return;
+        }
         if vim_motion_is_linewise(motion) {
             let (first, last) = self.vim_line_range_for_motion(motion, count);
             self.vim_operate_lines(op, first, last + 1 - first);
@@ -1875,8 +2101,8 @@ impl App {
         let start = (self.editor.cursor_row, self.editor.cursor_col);
         // `cw` on a word changes up to its end and keeps the blank after it
         // (Vim's `:help cw`, #934); on a blank it is `dw`'s span.
-        let change_word = op == crate::vim::Op::Change
-            && motion == crate::vim::Motion::WordForward
+        let change_word = op == Op::Change
+            && motion == Motion::WordForward
             && self.vim_class_at(start.0, start.1) != 0;
         if change_word {
             self.vim_change_word_end(count);
@@ -1889,6 +2115,10 @@ impl App {
         } else {
             (end, start)
         };
+        if matches!(op, Op::Indent | Op::Dedent) {
+            self.vim_operate_lines(op, lo.0, hi.0 + 1 - lo.0);
+            return;
+        }
         // Forward-inclusive motions (f/t/e/$) cover the grapheme cluster they land on.
         let head = if start <= end && (change_word || vim_motion_is_forward_inclusive(motion)) {
             (hi.0, self.editor.next_grapheme_col_at(hi.0, hi.1))
@@ -1899,33 +2129,9 @@ impl App {
         self.vim_apply_operator_to_selection(op, lo);
     }
 
-    pub(super) fn vim_operate_textobject(
-        &mut self,
-        op: crate::vim::Op,
-        obj: crate::vim::TextObject,
-    ) {
-        use crate::vim::TextObject;
-        let row = self.editor.cursor_row;
-        let Some((start, mut end)) = self.editor.word_at(row, self.editor.cursor_col) else {
-            return;
-        };
-        if obj == TextObject::AWord
-            && let Some(line) = self.editor.lines.get(row)
-        {
-            let chars: Vec<char> = line.chars().collect();
-            while end < chars.len() && chars[end].is_whitespace() {
-                end += 1;
-            }
-        }
-        self.editor.selection = Some(crate::widgets::editor::EditorSelection {
-            anchor: (row, start),
-            head: (row, end),
-        });
-        self.vim_apply_operator_to_selection(op, (row, start));
-    }
-
-    /// Delete / yank / change whatever the editor selection currently spans,
-    /// leaving the cursor at `start` and entering Insert mode for a change.
+    /// Delete / yank / change / indent / case-transform whatever the editor
+    /// selection currently spans, leaving the cursor at `start` and entering
+    /// Insert mode for a change.
     pub(super) fn vim_apply_operator_to_selection(
         &mut self,
         op: crate::vim::Op,
@@ -1941,8 +2147,19 @@ impl App {
                 head: self.clamp_to_symbol_clip(sel.head),
             });
         }
+        if matches!(op, Op::Indent | Op::Dedent) {
+            if let Some(sel) = self.editor.selection {
+                let ((sr, _), (er, _)) = sel.normalised();
+                self.vim_operate_lines(op, sr, er + 1 - sr);
+            }
+            return;
+        }
+        if matches!(op, Op::UpperCase | Op::LowerCase | Op::ToggleCase) {
+            self.vim_transform_case_selection(op, start);
+            return;
+        }
         let text = self.editor.selection_text();
-        self.copy_where_pasted(&text);
+        self.vim_write_register(&text, op == Op::Yank);
         match op {
             Op::Yank => {
                 self.editor.clear_selection();
@@ -1958,6 +2175,9 @@ impl App {
                 self.editor.delete_selection();
                 self.vim.enter_insert_mode();
                 self.status = String::from("-- INSERT --");
+            }
+            Op::Indent | Op::Dedent | Op::UpperCase | Op::LowerCase | Op::ToggleCase => {
+                unreachable!()
             }
         }
     }
@@ -1983,7 +2203,7 @@ impl App {
         let last = self.editor.lines.len().saturating_sub(1);
         let n = count.max(1);
         match motion {
-            Motion::Down => (row, (row + n).min(last)),
+            Motion::Down => (row, row.saturating_add(n).min(last)),
             Motion::Up => (row.saturating_sub(n), row),
             Motion::FileStart => (0, row),
             Motion::FileEnd => (row, last),
@@ -2013,11 +2233,13 @@ impl App {
             .next_grapheme_col_n_at(row, col, count.max(1), chars.len());
         if col < end {
             let deleted: String = chars[col..end].iter().collect();
-            self.copy_where_pasted(&deleted);
+            self.vim_write_register(&deleted, false);
             // The measured span goes in one edit: removing it a cluster at a
             // time re-segments what is left, so what goes could differ from
             // what was copied.
             self.editor.delete_forward_to(end);
+        } else {
+            self.vim_extra.active_register = None;
         }
         self.vim_clamp_normal_col();
     }
@@ -2042,19 +2264,27 @@ impl App {
 
     pub(super) fn vim_paste(&mut self, at: crate::vim::PasteAt, count: usize) {
         use crate::vim::PasteAt;
-        let Some(text) = self.clipboard_text() else {
-            self.status = String::from("Nothing to paste: the clipboard can't be read");
-            return;
+        let register = self.vim_extra.active_register;
+        let text = match self.vim_read_register() {
+            Ok(Some(t)) => t,
+            Ok(None) => return,
+            Err(msg) => {
+                self.status = msg;
+                return;
+            }
         };
-        if text.is_empty() {
-            self.status = String::from("Nothing to paste: the clipboard is empty");
+        let n = count.max(1);
+        if n > 1 && text.len().saturating_mul(n) > crate::remote::MAX_COPY_PAYLOAD_BYTES {
+            self.status = String::from("Vim paste count is too large");
             return;
         }
-        let n = count.max(1);
-        if let Some(body) = text.strip_suffix('\n') {
+        if self.vim_register_is_block(register, &text) {
+            self.editor.vim_put_block(&text, at == PasteAt::After, n);
+        } else if text.ends_with('\n') {
             // Linewise paste: the yank ended on a newline, so it lands on
             // fresh lines rather than inside the current one.
-            let block = std::iter::repeat_n(body, n).collect::<Vec<_>>().join("\n");
+            let mut block = text.repeat(n);
+            block.pop();
             match at {
                 PasteAt::After => {
                     self.editor.cursor_col = self.vim_line_len(self.editor.cursor_row);
@@ -2082,10 +2312,13 @@ impl App {
 
     pub(super) fn vim_visual_operate(&mut self, op: crate::vim::Op) {
         use crate::vim::Op;
+        self.vim_save_last_visual();
         let Some(sel) = self.editor.selection else {
+            self.vim_visual_line = false;
+            self.vim_extra.active_register = None;
             return;
         };
-        if self.vim_visual_line {
+        if self.vim_visual_line || matches!(op, Op::Indent | Op::Dedent) {
             let ((sr, _), (er, _)) = sel.normalised();
             self.vim_operate_lines(op, sr, er + 1 - sr);
             self.vim_visual_line = false;
@@ -2106,30 +2339,7 @@ impl App {
     }
 
     pub(super) fn vim_run_ex(&mut self, cmd: &str) {
-        let cmd = cmd.trim();
-        if let Ok(line) = cmd.parse::<usize>() {
-            self.editor.goto_line(line);
-            return;
-        }
-        match cmd {
-            "w" | "write" => self.save(),
-            "q" | "quit" => self.request_close_tab(self.editor.active_index()),
-            // vim's `!` is the answer to "discard the changes?" given up
-            // front, so these two never ask (#862).
-            "q!" => self.close_tab_now(self.editor.active_index()),
-            "qa!" => {
-                self.clear_hot_exit();
-                self.quit = true;
-            }
-            "wq" | "x" | "wq!" => {
-                self.save();
-                // A save that did not land (a disk conflict, a format still
-                // running) leaves the tab dirty, and the close asks.
-                self.request_close_tab(self.editor.active_index());
-            }
-            "qa" | "quitall" => self.guard_unsaved(UnsavedExit::Quit),
-            other => self.status = format!("Unknown command: {other}"),
-        }
+        self.vim_run_ex_extended(cmd);
     }
 
     pub(super) fn vim_search(
@@ -2172,6 +2382,7 @@ impl App {
                     self.editor.active_search_match = None;
                     return;
                 }
+                self.vim_record_jump();
                 self.editor.cursor_row = row;
                 self.editor.cursor_col = col;
                 self.editor.ensure_cursor_col_visible();
@@ -2224,13 +2435,37 @@ impl App {
     }
 
     pub(super) fn vim_sync_visual_selection(&mut self) {
+        if self.vim.mode() == crate::vim::VimMode::VisualBlock {
+            // A new untitled tab has no row at all to select.
+            if self.editor.lines.is_empty() {
+                self.editor.lines.push(String::new());
+            }
+            if let Some(anchor) = self.vim.visual_anchor() {
+                let anchor = self.vim_endpoint(anchor);
+                self.vim_extra.block_anchor = Some(anchor);
+                let head = self.vim_endpoint((self.editor.cursor_row, self.editor.cursor_col));
+                self.editor.cursor_row = head.0;
+                self.editor.cursor_col = head.1;
+                self.editor.collapse_carets();
+                for row in self.editor.vim_block_rows(anchor, head) {
+                    if row.head.0 == head.0 {
+                        self.editor.selection = Some(row);
+                    } else {
+                        self.editor.carets.push(row);
+                    }
+                }
+            }
+            return;
+        }
         if !matches!(
             self.vim.mode(),
             crate::vim::VimMode::Visual | crate::vim::VimMode::VisualLine
         ) {
             return;
         }
+        self.vim_clear_block();
         if let Some(anchor) = self.vim.visual_anchor() {
+            let anchor = self.vim_endpoint(anchor);
             let cursor = (self.editor.cursor_row, self.editor.cursor_col);
             let sel = if self.vim_visual_line {
                 let lo = anchor.0.min(cursor.0);
@@ -2263,10 +2498,15 @@ impl App {
         }
     }
 
-    /// The editor a half-typed Vim command belongs to, taken before a key or
-    /// click runs: `None` when no command is half typed.
+    /// Remember where a pending command, selection or Insert change started
+    /// so moving to a different editor cannot complete it there.
     pub(super) fn vim_command_editor(&self) -> Option<VimCommandEditor> {
-        (self.vim.enabled && self.vim.has_half_typed_command()).then(|| VimCommandEditor {
+        (self.vim.enabled
+            && (self.vim.has_half_typed_command()
+                || self.vim.visual_anchor().is_some()
+                || self.vim_extra.block_insert
+                || self.vim_extra.repeat.inserting()))
+        .then(|| VimCommandEditor {
             group: self.editor_group_identity(),
             tab: self.editor.active_index(),
             path: self.editor.path.clone(),
@@ -2284,10 +2524,27 @@ impl App {
         let Some(typed_in) = typed_in else {
             return;
         };
-        if self.vim.has_half_typed_command()
-            && self.vim_command_editor().as_ref() != Some(&typed_in)
-        {
-            self.vim.cancel_half_typed_command();
+        if self.vim_command_editor().is_some_and(|now| now != typed_in) {
+            self.vim_extra.repeat.cancel_input();
+            if self.vim.visual_anchor().is_some() || self.vim_extra.block_insert {
+                // A box is drawn using extra selections. Clear them in the
+                // original tab before another visit can type at every caret.
+                for group in self.editor_layout.all_groups_mut(&mut self.editor) {
+                    if let Some(ed) = group.editors.get_mut(typed_in.tab)
+                        && ed.path == typed_in.path
+                        && ed.untitled == typed_in.untitled
+                    {
+                        ed.clear_selection();
+                        ed.collapse_carets();
+                    }
+                }
+                self.vim_extra.block_anchor = None;
+                self.vim_extra.block_insert = false;
+                self.vim_visual_line = false;
+                self.vim.reset_to_normal();
+            } else {
+                self.vim.cancel_half_typed_command();
+            }
         }
     }
 }
@@ -2493,7 +2750,11 @@ impl App {
         // The rendered preview hides the source buffer, so its selection
         // is the only one the user can see (#215).
         if let Some(md) = self.editor.markdown_preview.as_ref() {
-            let text = md.selection_text();
+            let text = md
+                .notebook_editing
+                .as_ref()
+                .and_then(|ed| ed.selection_text())
+                .unwrap_or_else(|| md.selection_text());
             if !text.is_empty() {
                 self.deliver_copied_text(&text);
             }
@@ -2534,7 +2795,11 @@ impl App {
     /// or log's own selection, a diff's, else the buffer's in a text view.
     pub(super) fn editor_view_has_selection(&self) -> bool {
         if let Some(md) = self.editor.markdown_preview.as_ref() {
-            return !md.selection_text().is_empty();
+            return md
+                .notebook_editing
+                .as_ref()
+                .is_some_and(|ed| ed.normalized_selection().is_some())
+                || !md.selection_text().is_empty();
         }
         if let Some(log) = self.editor.log.as_ref() {
             return log.has_selection();
@@ -2546,6 +2811,22 @@ impl App {
     }
 
     pub(super) fn cut_editor_selection(&mut self) {
+        if self.editor_blocked_by_history() || self.editor_blocked_by_collab() {
+            return;
+        }
+        if let Some(md) = self.editor.markdown_preview.as_mut()
+            && md.notebook
+        {
+            if let Some(text) = md
+                .notebook_editing
+                .as_mut()
+                .and_then(|ed| ed.cut_selection())
+            {
+                self.deliver_copied_text(&text);
+                self.editor.refresh_notebook_edit();
+            }
+            return;
+        }
         let Some(sel) = self.editor.selection else {
             return;
         };
@@ -2593,7 +2874,33 @@ impl App {
         }
     }
 
+    fn paste_notebook_source(&mut self, s: &str) -> bool {
+        if let Some(ed) = self
+            .editor
+            .markdown_preview
+            .as_mut()
+            .and_then(|md| md.notebook_editing.as_mut())
+        {
+            ed.insert_str(s);
+            self.editor.refresh_notebook_edit();
+            self.status = format!("Pasted {} chars", s.chars().count());
+            true
+        } else {
+            self.status = String::from("Press Enter to edit a notebook cell before pasting");
+            false
+        }
+    }
+
     pub(super) fn paste_clipboard_into_editor(&mut self, text: Option<&str>) {
+        if self.editor_blocked_by_history() || self.editor_blocked_by_collab() {
+            return;
+        }
+        if self.is_notebook_view()
+            && let Some(s) = text
+        {
+            self.paste_notebook_source(s);
+            return;
+        }
         let Some(s) = text else {
             self.status = String::from("Cmd+V: clipboard read failed");
             return;
@@ -2630,13 +2937,24 @@ impl App {
     #[cold]
     #[inline(never)]
     pub(super) fn handle_paste(&mut self, s: &str) {
+        if self.shortcut_capture.take().is_some() {
+            self.status = String::from("Shortcut unchanged");
+            return;
+        }
         let _turn = crate::proc::UiTurn::enter();
         if self.screencast.is_on() {
             self.screencast.pasted(std::time::Instant::now());
         }
         let capture =
             self.macro_recording.is_some() && !self.macro_replaying && self.focus == Pane::Editor;
+        let before = self.vim_insert_snapshot();
         let into_editor = self.handle_paste_inner(s);
+        if let Some(before) = before
+            && into_editor
+        {
+            self.vim_record_unseen_edit(None, before);
+        }
+        self.vim_follow_edits();
         #[cfg(test)]
         self.assert_one_view_per_tab();
         if self.macro_recording.is_none() || self.macro_replaying {
@@ -2672,6 +2990,19 @@ impl App {
         // "open + paste a filename" path that the VS Code Quick Open is meant
         // to support unusable.
         if self.paste_into_popup(s) {
+            return false;
+        }
+        if self.web_preview_focused() && self.editor_find.is_none() {
+            self.web_preview_paste(s);
+            return false;
+        }
+        // A Debug Console paste is input for the adapter, even when it
+        // happens to look like a path. Enter is still required to run it.
+        if self.focus == Pane::Tree
+            && self.sidebar_view == SidebarView::RunDebug
+            && self.run_debug.debug_active
+        {
+            self.run_debug.insert_repl(s);
             return false;
         }
         // A focused comment-box reply field owns the paste while the editor
@@ -2790,7 +3121,12 @@ impl App {
             return false;
         }
         match self.focus {
+            Pane::Editor if self.is_notebook_view() => return self.paste_notebook_source(s),
             Pane::Editor => {
+                if self.editor.diff.is_some() {
+                    self.paste_diff_text(s);
+                    return false;
+                }
                 self.editor.paste_str(s, self.paste_reindent);
                 self.status = format!("Pasted {} chars", s.chars().count());
                 return true;
@@ -3065,6 +3401,30 @@ impl App {
         }
     }
 
+    /// Add a cursor or copy/move every selected line block. Column
+    /// selection gets first refusal on configurable Shift chords.
+    fn handle_vertical_line_key(&mut self, key: KeyEvent) -> bool {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let cmd = key
+            .modifiers
+            .intersects(KeyModifiers::SUPER | KeyModifiers::CONTROL);
+        let copy = match self.column_select_mode {
+            crate::prefs::ColumnSelectMode::VsCode => shift && alt,
+            crate::prefs::ColumnSelectMode::ShiftAlt => shift && cmd && !alt,
+        };
+        match key.code {
+            KeyCode::Up if cmd && alt && !shift => self.editor.add_cursor_above(),
+            KeyCode::Down if cmd && alt && !shift => self.editor.add_cursor_below(),
+            KeyCode::Up if copy => self.editor.duplicate_lines_up(),
+            KeyCode::Down if copy => self.editor.duplicate_lines_down(),
+            KeyCode::Up if alt && !shift && !cmd => self.editor.move_lines_up(),
+            KeyCode::Down if alt && !shift && !cmd => self.editor.move_lines_down(),
+            _ => return false,
+        }
+        true
+    }
+
     /// The `(rows, cols)` a column-select key moves the box head (#1560): an
     /// arrow moves one row or column and PageUp/PageDown one screen, on
     /// Cmd/Ctrl+Shift+Alt (`column_select_mode` `vscode`, the default) or on
@@ -3142,7 +3502,7 @@ impl App {
     /// unless croft blinks it itself (`software_cursor_blink`) or a screen
     /// reader wants it steady. Emitted only when the wanted style changes.
     pub(super) fn sync_caret_style_to(&mut self, out: &mut impl std::io::Write) {
-        let block = self.overwrite_mode && self.focus == Pane::Editor;
+        let block = (self.overwrite_mode && self.focus == Pane::Editor) || self.find_bar_has_keys();
         let blinking = !self.software_cursor_blink && !self.screen_reader;
         if (block, blinking) == self.caret_style_sent {
             return;
@@ -3272,6 +3632,9 @@ pub(super) fn read_system_clipboard() -> Option<String> {
 /// or the absolute `path` when it lives outside the root (never a `../` walk).
 /// Pure so the relativization is unit-tested without touching the clipboard.
 pub(super) fn relative_clipboard_text(path: &Path, root: &Path) -> String {
+    if path == root {
+        return ".".to_owned();
+    }
     path.strip_prefix(root)
         .unwrap_or(path)
         .display()
@@ -3353,7 +3716,7 @@ pub(super) fn is_vim_chord_g(key: KeyEvent) -> bool {
 }
 
 pub(super) fn is_vim_chord_y(key: KeyEvent) -> bool {
-    is_vim_chord_letter(key, 'y')
+    is_vim_chord_letter(key, 'y') && !is_editor_redo_key(key)
 }
 
 /// `Cmd+Shift+G` / `Ctrl+Shift+G`: the bottom of the file, or the line a
@@ -3434,6 +3797,13 @@ pub(super) fn is_plain_letter(key: KeyEvent, letter: char) -> bool {
     !(key.modifiers.contains(KeyModifiers::CONTROL)
         || key.modifiers.contains(KeyModifiers::SUPER)
         || key.modifiers.contains(KeyModifiers::ALT))
+}
+
+/// Option on macOS or Ctrl without Cmd on Linux (#909). Single and
+/// multi-caret word deletion use the same modifier.
+fn is_word_modifier(modifiers: KeyModifiers) -> bool {
+    modifiers.contains(KeyModifiers::ALT)
+        || modifiers.contains(KeyModifiers::CONTROL) && !modifiers.contains(KeyModifiers::SUPER)
 }
 
 /// The multi-caret motion `key` asks for when `multi_cursor_persist` is on,

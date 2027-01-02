@@ -57,7 +57,7 @@ impl Cli {
                 match crate::remote::launch_croft(&host, path.as_deref(), solo)? {
                     crate::remote::RemoteOutcome::ReturnToLocal => {
                         let cwd = std::env::current_dir().context("resolving workspace path")?;
-                        crate::app::run(cwd, None, None, None, false, Vec::new())
+                        crate::app::run(cwd, None, None, None, false, None)
                     }
                     crate::remote::RemoteOutcome::Exited => Ok(()),
                 }
@@ -71,22 +71,27 @@ impl Cli {
                 crate::session_record::record(path, out, stop)
             }
             Some(CliCommand::Ls) => crate::session_cli::list(),
-            Some(CliCommand::Plot {
-                kind,
-                x,
-                y,
-                title,
-                width,
-                height,
-                text,
-            }) => plot(
-                &kind,
-                x.as_deref(),
-                &y,
-                title.as_deref(),
-                width,
-                height,
-                text,
+            Some(CliCommand::Plot(args)) => plot(args),
+            Some(CliCommand::Preview {
+                action: PreviewAction::Doctor { json, timeout },
+            }) => crate::app::preview_doctor(json, timeout),
+            Some(CliCommand::Preview {
+                action:
+                    PreviewAction::Check {
+                        url,
+                        steps,
+                        screenshot,
+                        timeout,
+                        cols,
+                        rows,
+                    },
+            }) => crate::app::check_preview(
+                &url,
+                steps.as_deref(),
+                screenshot.as_deref(),
+                timeout,
+                cols,
+                rows,
             ),
             Some(CliCommand::PaneHost {
                 socket,
@@ -196,7 +201,7 @@ impl Cli {
                 }
                 crate::pr_review::set_startup_pr(selector);
                 let cwd = std::env::current_dir()?;
-                crate::app::run(cwd, None, None, None, false, Vec::new())
+                crate::app::run(cwd, None, None, None, false, None)
             }
             Some(CliCommand::Demo { tour }) => {
                 if let Some(path) = tour {
@@ -210,7 +215,7 @@ impl Cli {
                 }
                 crate::tour::request_startup_demo();
                 let cwd = std::env::current_dir()?;
-                crate::app::run(cwd, None, None, None, false, Vec::new())
+                crate::app::run(cwd, None, None, None, false, None)
             }
             Some(CliCommand::View { path, as_ext }) => {
                 // Printed and exited here rather than returned: an `Err` out
@@ -340,7 +345,11 @@ impl Cli {
                 path,
                 config,
                 rebuild,
+                receive_config,
             }) => {
+                if receive_config {
+                    return crate::devcontainer::config::receive();
+                }
                 let root = path.unwrap_or_else(|| std::path::PathBuf::from("."));
                 crate::devcontainer::up_and_attach(&root, config.as_deref(), rebuild)
             }
@@ -357,6 +366,7 @@ impl Cli {
                 max_tokens,
                 reasoning,
                 timeout,
+                sampler,
                 off,
                 repl,
             }) => {
@@ -452,6 +462,13 @@ impl Cli {
                             .then(|| current.as_ref().and_then(|r| r.context))
                             .flatten()
                     });
+                macro_rules! recorded {
+                    ($field:ident) => {
+                        inherit
+                            .then(|| current.as_ref().and_then(|r| r.tuning.$field))
+                            .flatten()
+                    };
+                }
                 let tuning = crate::session::PairTuning {
                     api: api
                         .or(listed.as_ref().and_then(|p| p.tuning.api.clone()))
@@ -481,6 +498,31 @@ impl Cli {
                                 .then(|| current.as_ref().and_then(|r| r.tuning.timeout))
                                 .flatten()
                         }),
+                    // Flag, else the server's entry, else the recorded value.
+                    temperature: sampler
+                        .temperature
+                        .or(listed.as_ref().and_then(|p| p.tuning.temperature))
+                        .or_else(|| recorded!(temperature)),
+                    top_p: sampler
+                        .top_p
+                        .or(listed.as_ref().and_then(|p| p.tuning.top_p))
+                        .or_else(|| recorded!(top_p)),
+                    top_k: sampler
+                        .top_k
+                        .or(listed.as_ref().and_then(|p| p.tuning.top_k))
+                        .or_else(|| recorded!(top_k)),
+                    seed: sampler
+                        .seed
+                        .or(listed.as_ref().and_then(|p| p.tuning.seed))
+                        .or_else(|| recorded!(seed)),
+                    presence_penalty: sampler
+                        .presence_penalty
+                        .or(listed.as_ref().and_then(|p| p.tuning.presence_penalty))
+                        .or_else(|| recorded!(presence_penalty)),
+                    frequency_penalty: sampler
+                        .frequency_penalty
+                        .or(listed.as_ref().and_then(|p| p.tuning.frequency_penalty))
+                        .or_else(|| recorded!(frequency_penalty)),
                 };
                 let provider = provider.or(recorded);
                 let (provider, base_url) = resolve_pair_provider(provider, base_url)?;
@@ -570,6 +612,7 @@ impl Cli {
                 end_quietly_when_stdout_closes();
                 theme_import(&file, theme.as_deref(), id.as_deref(), dry_run)
             }
+            Some(CliCommand::Extension { action }) => extension(action),
             Some(CliCommand::SetupGhostty { yes }) => setup_ghostty(yes),
             Some(CliCommand::OpenLink { url }) => {
                 // One line, like `croft view`: a link click deserves a
@@ -635,15 +678,17 @@ impl Cli {
             Some(CliCommand::Status) => crate::cloud::auth::status(),
             Some(CliCommand::Daemon) => crate::cloud::daemon::run(),
             None => {
-                let path = self
-                    .path
-                    .unwrap_or_else(|| std::env::current_dir().expect("cwd"));
                 let cwd = std::env::current_dir().context("reading the current directory")?;
-                let (path, open_file, open_at) = split_launch_location(&path, self.open_file, &cwd);
-                let (path, open_file, folders) = resolve_workspace(&path, open_file)?;
+                let path = self.path.unwrap_or_else(|| cwd.clone());
+                let LaunchWorkspace {
+                    root: path,
+                    open_file,
+                    workspace,
+                    open_at,
+                } = resolve_launch_workspace(&path, self.open_file, &cwd)?;
                 if !self.inner_hosted
                     && open_at.is_none()
-                    && folders.is_empty()
+                    && workspace.is_none()
                     && std::io::IsTerminal::is_terminal(&std::io::stdin())
                     && std::io::IsTerminal::is_terminal(&std::io::stdout())
                     && let Some(persist_on_close) = crate::cloud::auto_host_persist_on_close()
@@ -662,7 +707,7 @@ impl Cli {
                     open_file,
                     open_at,
                     self.zen,
-                    folders,
+                    workspace,
                 )
             }
         }

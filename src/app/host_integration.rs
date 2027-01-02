@@ -107,6 +107,7 @@ impl App {
         // buffer is far larger than any legal reply, which is why it is set
         // rather than tested.
         let reply = match crate::view_ipc::read_request(&stream, deadline) {
+            Ok(req) if req.plot => self.open_plot_stream(&stream),
             Ok(req) if req.probe => self.handle_probe_view_request(&req.to_path(), req.pane_uid),
             Ok(req) => {
                 let path = req.to_path();
@@ -407,7 +408,10 @@ impl App {
     /// promotion), so a sixel host is correctly treated as supported. No-op
     /// when the user has already silenced the nudge in their prefs.
     pub(super) fn arm_terminal_warning(&mut self) {
-        if crate::prefs::Prefs::load_or_default().suppress_terminal_warning {
+        if crate::prefs::Prefs::load_or_default().suppress_terminal_warning
+            || std::env::var_os(crate::devcontainer::config::DISMISS_ENV).as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
             return;
         }
         self.pending_terminal_warning = crate::iterm2_inline::terminal_warrants_switch_warning(
@@ -501,6 +505,7 @@ impl App {
                 // diagnostics are kept: they are still the best answer until
                 // the restarted servers publish fresh ones.
                 self.lsp.last_seen.clear();
+                self.lsp.last_seen_tab.clear();
                 self.lsp.progress.clear();
                 let msg = "Language servers stopped while croft builds its update on this host";
                 crate::output::push("Language Servers", crate::output::OutputLevel::Info, msg);
@@ -509,31 +514,36 @@ impl App {
             }
             (false, true) => {
                 self.lsp.paused_for_build = false;
-                self.lsp.manager =
-                    match crate::lsp::LspManager::new(self.workspace_root().to_path_buf()) {
-                        Ok(m) => {
-                            m.set_extra_roots(
-                                self.roots.iter().skip(1).map(Path::to_path_buf).collect(),
-                            );
-                            crate::output::push(
-                                "Language Servers",
-                                crate::output::OutputLevel::Info,
-                                "Update build finished; language servers restarted",
-                            );
-                            Some(m)
-                        }
-                        Err(e) => {
-                            let msg = format!("Language servers could not restart: {e}");
-                            crate::output::push(
-                                "Language Servers",
-                                crate::output::OutputLevel::Error,
-                                &msg,
-                            );
-                            self.status = msg;
-                            None
-                        }
-                    };
+                self.lsp.manager = match crate::lsp::LspManager::new_with_disabled(
+                    self.workspace_root().to_path_buf(),
+                    &self.disabled_extensions,
+                    false,
+                ) {
+                    Ok(m) => {
+                        m.configure(&self.scoped_lsp_settings());
+                        m.set_extra_roots(
+                            self.roots.iter().skip(1).map(Path::to_path_buf).collect(),
+                        );
+                        crate::output::push(
+                            "Language Servers",
+                            crate::output::OutputLevel::Info,
+                            "Update build finished; language servers restarted",
+                        );
+                        Some(m)
+                    }
+                    Err(e) => {
+                        let msg = format!("Language servers could not restart: {e}");
+                        crate::output::push(
+                            "Language Servers",
+                            crate::output::OutputLevel::Error,
+                            &msg,
+                        );
+                        self.status = msg;
+                        None
+                    }
+                };
                 self.lsp.last_seen.clear();
+                self.lsp.last_seen_tab.clear();
                 self.lsp.progress.clear();
                 // The new manager numbers semantic replies from 0 again; the
                 // old high-water marks would reject every reply for a file
@@ -565,7 +575,7 @@ impl App {
         }
         self.drift_probe = Some(crate::update_watch::DriftProbe::start(
             String::from(env!("CARGO_MANIFEST_DIR")),
-            String::from(env!("CROFT_GIT_HASH_FULL")),
+            String::from(crate::build_commit::git_hash_full()),
         ));
     }
 
@@ -668,6 +678,29 @@ impl App {
             || self.staged_status == UpdateStatus::InProgress
     }
 
+    /// What a remote's own update is doing and for how long, for the pill:
+    /// `: sending it (3 min)`. A build on the machine it comes from takes
+    /// minutes, which looked like nothing at all (#3322).
+    pub(super) fn update_stage_label(&self) -> String {
+        if self.update_status != UpdateStatus::InProgress {
+            return String::new();
+        }
+        let Some(watch) = self.update_watch.as_ref() else {
+            return String::new();
+        };
+        let stage = match watch.stage() {
+            stage if stage.is_empty() => stage,
+            stage => format!(": {stage}"),
+        };
+        let minutes = self
+            .update_spinner_start
+            .map_or(0, |start| start.elapsed().as_secs() / 60);
+        match minutes {
+            0 => stage,
+            _ => format!("{stage} ({minutes} min)"),
+        }
+    }
+
     /// Arm the rebuild hint when the drift probe's verdict lands. The probe
     /// is dropped either way — it only ever answers once.
     pub(super) fn poll_drift_probe(&mut self) -> bool {
@@ -683,7 +716,7 @@ impl App {
         };
         self.status = format!(
             "This croft was built at {}, but its repo is now at {current} - press {UPDATE_CROFT_CHORD} to rebuild & reinstall in the background",
-            env!("CROFT_GIT_HASH"),
+            crate::build_commit::git_hash(),
         );
         self.local_drift = Some(current);
         true
@@ -703,6 +736,7 @@ impl App {
         #[cfg(not(test))]
         match crate::update_watch::SelfInstall::start(
             String::from(env!("CARGO_MANIFEST_DIR")),
+            env!("CARGO_PKG_NAME"),
             self_install_log_path(),
         ) {
             Ok(install) => self.self_install = Some(install),
@@ -960,7 +994,7 @@ impl App {
         } else {
             crate::session_state::handoff_path()
         };
-        if let Err(e) = self.capture_session_state().save(&path) {
+        if let Err(e) = self.capture_handoff().save(&path) {
             self.status = format!("Relaunch cancelled: could not save the session ({e:#})");
             return;
         }
@@ -1197,10 +1231,8 @@ impl App {
                 self.sync_open_file_poll_mtime();
                 self.status = if crate::rebase_todo::is_todo(path) {
                     String::from(crate::rebase_todo::HINT)
-                } else if let Some(why) = self.editor.hex_routed_because() {
-                    // Its own viewer declined the file: say why, as the
-                    // Explorer does (#2711).
-                    format!("Opened {} in the hex viewer: {why}", path.display())
+                } else if let Some(status) = self.editor.fallback_open_status(path.display()) {
+                    status
                 } else {
                     format!("Opened {}", path.display())
                 };
@@ -1492,6 +1524,48 @@ impl App {
     }
 }
 
+/// Pinentry reads GPG_TTY directly. Stop both mouse reports and event
+/// polling before allowing the signer to start, then repaint on the alternate
+/// screen even when the signing program failed or the user cancelled.
+pub(super) fn yield_to_pinentry(
+    app: &mut App,
+    terminal: &mut CroftTerminal,
+    request: crate::git::signing::Request,
+) -> Result<()> {
+    use std::io::Write;
+    if app.kitty_keys {
+        execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags)?;
+    }
+    execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        DisableFocusChange,
+        crossterm::cursor::SetCursorStyle::DefaultUserShape,
+        LeaveAlternateScreen,
+    )?;
+    terminal.show_cursor()?;
+    let interrupts = crate::git::signing::Interrupts::catch();
+    disable_raw_mode()?;
+    request.grant_and_wait(&interrupts);
+    enable_raw_mode()?;
+    drop(interrupts);
+    let out = terminal.backend_mut();
+    out.write_all(&takeover_mode_seq())?;
+    if app.kitty_keys {
+        execute!(
+            out,
+            PushKeyboardEnhancementFlags(keyboard_enhancement_flags())
+        )?;
+    }
+    out.flush()?;
+    app.caret_style_sent = (false, false);
+    terminal.clear()?;
+    app.overlays.activity.mark_dirty();
+    app.overlays.welcome.mark_dirty();
+    Ok(())
+}
+
 /// Kitty keyboard-protocol flags croft requests on startup.
 ///
 /// `DISAMBIGUATE_ESCAPE_CODES` is the bit that makes terminals deliver
@@ -1579,12 +1653,6 @@ pub(super) fn set_session_bg_srgb_seq(rgb: (u8, u8, u8)) -> String {
     )
 }
 
-/// Revert the iTerm2 session bg to the user's profile default. Emitted on
-/// exit so the user's shell doesn't inherit croft's forced bg colour.
-pub(crate) fn reset_session_bg_seq() -> String {
-    String::from("\x1b]1337;SetColors=bg=default\x07")
-}
-
 /// Standard dynamic-color OSCs setting the HOST terminal's default
 /// background (OSC 11) and foreground (OSC 10) to the theme's. iTerm2 gets
 /// its proprietary sRGB variant on top, but this portable pair is what
@@ -1619,12 +1687,6 @@ pub(crate) fn reattach_reassert_seq(theme: crate::theme::Theme) -> Vec<u8> {
     let mut seq = mode_reassert_seq();
     seq.extend_from_slice(theme_host_colors_seq(theme).as_bytes());
     seq
-}
-
-/// Reset the host terminal's default foreground and background to its own
-/// configuration (OSC 110/111), undoing [`host_colors_seq`] on exit.
-pub(crate) fn reset_host_colors_seq() -> &'static str {
-    "\x1b]110\x07\x1b]111\x07"
 }
 
 pub(super) fn build_title(workspace: &std::path::Path) -> String {
@@ -1807,11 +1869,11 @@ pub(super) const STAGED_STDIN_RETENTION: std::time::Duration =
 /// so the pid baked into every staged name belongs to something that is always
 /// already dead. A liveness check therefore matched EVERY staged file,
 /// including one a running croft had open in a tab, and launching a second
-/// croft deleted it. That is not litter: `sqlite_view::table_page` re-opens the
+/// croft deleted it. That is not litter: an extension's program re-opens the
 /// file by path on every page turn, so the tab breaks on the next page.
 ///
 /// But age alone still deleted a file a croft was showing, once that session
-/// outlived the window: `sqlite_view::table_page` re-opens by path on every
+/// outlived the window: an extension's program re-opens by path on every
 /// page turn, so the tab breaks, and piped input cannot be regenerated by
 /// re-running anything. So the SERVER stamps its pid into the name when it
 /// opens the file ([`crate::view_ipc::claim_staged`]), which is the one point

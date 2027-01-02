@@ -81,7 +81,7 @@ pub(super) fn source_sync_tar_members(source: &Path) -> Vec<&'static str> {
 }
 
 pub(super) fn source_sync_rsync_command(
-    lane: &crate::remote_bulk::BulkLane,
+    lane: &crate::remote::bulk::BulkLane,
     interactive_socket: &Path,
     source_arg: &std::ffi::OsStr,
     dest: &str,
@@ -268,10 +268,9 @@ pub(super) const SOURCE_STAMP_INPUTS: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
     "build.rs",
-    "build_ts_pack.rs",
     "rust-toolchain.toml",
     "src",
-    "assets",
+    "crates",
     // Dependencies croft builds from its own tree (`[patch.crates-io]` in
     // Cargo.toml): without them a remote `cargo install --locked` fails.
     "vendor",

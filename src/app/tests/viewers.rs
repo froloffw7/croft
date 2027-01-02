@@ -1,282 +1,7 @@
-//! Non-text viewers: images, PDF, spreadsheets, SQLite, archives, hex, docx
+//! Non-text viewers: images, PDF, spreadsheets, archives, hex
 //! and extension viewers.
 
 use super::*;
-
-/// A database with one table `t` of `n` rows holding 1..=n.
-fn sqlite_table_of(dir: &std::path::Path, n: usize) -> std::path::PathBuf {
-    let p = dir.join("big.db");
-    let conn = rusqlite::Connection::open(&p).unwrap();
-    conn.execute_batch(&format!(
-        "CREATE TABLE t (n INTEGER); WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL \
-         SELECT x+1 FROM c WHERE x < {n}) INSERT INTO t SELECT x FROM c;"
-    ))
-    .unwrap();
-    p
-}
-
-/// A WAL-mode database with one row, and the connection that wrote it,
-/// kept open like a running app's so nothing checkpoints into the file.
-fn wal_database(dir: &std::path::Path) -> (std::path::PathBuf, rusqlite::Connection) {
-    let db = dir.join("app.db");
-    let writer = rusqlite::Connection::open(&db).unwrap();
-    writer
-        .execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; \
-             CREATE TABLE kv (k TEXT); INSERT INTO kv VALUES ('a');",
-        )
-        .unwrap();
-    (db, writer)
-}
-
-fn sqlite_keys(app: &App) -> Vec<String> {
-    let data = &app.editor.sheet.as_ref().expect("a SQLite tab").sheets[0];
-    data.rows.iter().map(|r| r[0].clone()).collect()
-}
-
-/// #201 / #1222: SQLite batch paging (PageDown/PageUp at batch boundaries,
-/// Ctrl+End/Ctrl+Home across batches, table-relative row numbering in the
-/// rendered grid), plus the one-batch table and CSV negatives.
-#[test]
-fn sqlite_paging_ctrl_end_home_and_row_numbering() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = sqlite_table_of(tmp.path(), 2 * crate::sqlite_view::ROW_CAP + 7);
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&p).unwrap();
-    let view = app.editor.sheet.as_ref().unwrap();
-    assert_eq!(view.sheets[0].row_count(), 500);
-    assert!(view.sheets[0].name.contains("rows 1-500, more follow"));
-
-    // PageDown at the bottom of a full batch fetches the next page; at the
-    // end of page 2 it lands on the partial third page; PageUp steps back.
-    {
-        let sheet = &mut app.editor.sheet.as_mut().unwrap().sheets[0];
-        sheet.cur_row = sheet.row_count() - 1;
-    }
-    app.handle_sheet_key(key(KeyCode::PageDown, KeyModifiers::NONE));
-    let data = &app.editor.sheet.as_ref().unwrap().sheets[0];
-    assert_eq!(data.row_count(), 500);
-    assert!(data.name.contains("rows 501-1000"), "{}", data.name);
-    assert_eq!(data.cell(0, 0), "501", "first value of page 2");
-
-    {
-        let sheet = &mut app.editor.sheet.as_mut().unwrap().sheets[0];
-        sheet.cur_row = sheet.row_count() - 1;
-    }
-    app.handle_sheet_key(key(KeyCode::PageDown, KeyModifiers::NONE));
-    let data = &app.editor.sheet.as_ref().unwrap().sheets[0];
-    assert_eq!(data.row_count(), 7, "partial final batch loaded");
-    assert!(data.name.ends_with("rows 1001-1007"), "{}", data.name);
-    assert_eq!(data.cell(0, 0), "1001");
-
-    {
-        let sheet = &mut app.editor.sheet.as_mut().unwrap().sheets[0];
-        (sheet.cur_row, sheet.scroll_row) = (0, 0);
-    }
-    app.handle_sheet_key(key(KeyCode::PageUp, KeyModifiers::NONE));
-    assert!(
-        app.editor.sheet.as_ref().unwrap().sheets[0]
-            .name
-            .contains("rows 501-1000")
-    );
-    {
-        let sheet = &mut app.editor.sheet.as_mut().unwrap().sheets[0];
-        (sheet.cur_row, sheet.scroll_row) = (0, 0);
-    }
-    app.handle_sheet_key(key(KeyCode::PageUp, KeyModifiers::NONE));
-    assert!(
-        app.editor.sheet.as_ref().unwrap().sheets[0]
-            .name
-            .contains("rows 1-500")
-    );
-
-    // Ctrl+End reaches the table's last row and renders table-relative row numbers.
-    app.handle_sheet_key(key(KeyCode::End, KeyModifiers::CONTROL));
-    let view = app.editor.sheet.as_ref().unwrap();
-    assert_eq!(view.sqlite_pages[0].1, 2, "page index follows the jump");
-    assert!(view.sheets[0].name.ends_with("rows 1001-1007"));
-    assert_eq!(
-        view.sheets[0].cell(view.sheets[0].cur_row, view.sheets[0].cur_col),
-        "1007"
-    );
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    let buf = term.backend().buffer();
-    let dump: String = (0..buf.area.height)
-        .map(|y| {
-            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
-            row + "\n"
-        })
-        .collect();
-    assert!(
-        dump.contains(" 1007 ") && dump.contains("rows 1001–1007"),
-        "{dump}"
-    );
-
-    // PageUp at the top of the last page still steps back one page, and Ctrl+Home returns to 1.
-    {
-        let view = app.editor.sheet.as_mut().unwrap();
-        (view.sheets[0].cur_row, view.sheets[0].scroll_row) = (0, 0);
-    }
-    app.handle_sheet_key(key(KeyCode::PageUp, KeyModifiers::NONE));
-    assert!(
-        app.editor.sheet.as_ref().unwrap().sheets[0]
-            .name
-            .contains("rows 501-1000")
-    );
-    app.handle_sheet_key(key(KeyCode::Home, KeyModifiers::CONTROL));
-    let data = &app.editor.sheet.as_ref().unwrap().sheets[0];
-    assert!(
-        data.name.contains("rows 1-500, more follow"),
-        "{}",
-        data.name
-    );
-    assert_eq!(data.cell(data.cur_row, data.cur_col), "1");
-
-    // Negative (#1222): a one-batch table and a CSV stay within what is loaded.
-    let small_tmp = tempfile::tempdir().unwrap();
-    let small_db = sqlite_table_of(small_tmp.path(), 7);
-    let mut app = App::new(small_tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&small_db).unwrap();
-    app.handle_sheet_key(key(KeyCode::End, KeyModifiers::CONTROL));
-    let data = &app.editor.sheet.as_ref().unwrap().sheets[0];
-    assert_eq!(data.name, "t: 7 rows");
-    assert_eq!(data.cell(data.cur_row, data.cur_col), "7");
-    app.handle_sheet_key(key(KeyCode::PageDown, KeyModifiers::NONE));
-    assert_eq!(app.status, "Last page");
-    app.handle_sheet_key(key(KeyCode::Home, KeyModifiers::CONTROL));
-    app.handle_sheet_key(key(KeyCode::PageUp, KeyModifiers::NONE));
-    assert_eq!(app.editor.sheet.as_ref().unwrap().sqlite_pages[0].1, 0);
-    let csv = small_tmp.path().join("s.csv");
-    std::fs::write(&csv, "a,b\n1,2\n3,4\n").unwrap();
-    app.editor.open(&csv).unwrap();
-    app.handle_sheet_key(key(KeyCode::End, KeyModifiers::CONTROL));
-    let data = &app.editor.sheet.as_ref().unwrap().sheets[0];
-    assert_eq!((data.cur_row, data.cur_col), (1, 1));
-    assert_eq!(data.row_base, 0);
-}
-
-/// #1643: the open-file poll watches a SQLite tab's `-wal` (and no other tab's),
-/// a WAL commit reloads the tab even though `app.db` is untouched, and a sweep
-/// with no new commit leaves the tab and its cursor alone.
-#[test]
-fn sqlite_wal_polling_and_reload_on_commit() {
-    // Poll watches big.db-wal even before the WAL exists, never notes.txt-wal.
-    let poll_tmp = tempfile::tempdir().unwrap();
-    let db = sqlite_table_of(poll_tmp.path(), 3);
-    let txt = poll_tmp.path().join("notes.txt");
-    std::fs::write(&txt, "x\n").unwrap();
-    let mut app = App::new(poll_tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&txt).unwrap();
-    app.editor.open_in_new_tab(&db).unwrap();
-    let polled = app.polled_open_file_paths();
-    let real_dir = std::fs::canonicalize(poll_tmp.path()).unwrap();
-    assert!(polled.contains(&real_dir.join("big.db-wal")), "{polled:?}");
-    assert!(
-        !polled.contains(&poll_tmp.path().join("notes.txt-wal"))
-            && !polled.contains(&real_dir.join("notes.txt-wal")),
-        "{polled:?}"
-    );
-    assert!(polled.contains(&db) && polled.contains(&txt));
-
-    // WAL commit reloads while leaving app.db untouched; quiet sweep is a no-op.
-    let tmp = tempfile::tempdir().unwrap();
-    let (db, writer) = wal_database(tmp.path());
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&db).unwrap();
-    assert_eq!(sqlite_keys(&app), ["a"]);
-    let stamp = |p: &std::path::Path| {
-        let m = std::fs::metadata(p).unwrap();
-        (m.modified().unwrap(), m.len())
-    };
-    let before = stamp(&db);
-    writer.execute("INSERT INTO kv VALUES ('b')", []).unwrap();
-    assert_eq!(stamp(&db), before, "setup: the commit left app.db alone");
-    assert!(app.reload_open_file_after_external_change());
-    assert_eq!(sqlite_keys(&app), ["a", "b"]);
-
-    // With no new commit, the sweep leaves the tab and cursor untouched.
-    app.editor.sheet.as_mut().unwrap().sheets[0].cur_row = 1;
-    assert!(!app.reload_open_file_after_external_change());
-    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cur_row, 1);
-    assert_eq!(sqlite_keys(&app), ["a", "b"]);
-    drop(writer);
-}
-
-/// #1643: a database opened through a symlink has its write-ahead log
-/// beside the real file, and a commit there still reloads the tab.
-#[cfg(unix)]
-#[test]
-fn a_wal_commit_reloads_a_database_opened_through_a_symlink() {
-    let tmp = tempfile::tempdir().unwrap();
-    let real = tmp.path().join("real");
-    std::fs::create_dir(&real).unwrap();
-    let (db, writer) = wal_database(&real);
-    let link = tmp.path().join("link.db");
-    std::os::unix::fs::symlink(&db, &link).unwrap();
-    assert_eq!(
-        crate::widgets::editor::sqlite_wal_path(&link),
-        Some(std::fs::canonicalize(&real).unwrap().join("app.db-wal"))
-    );
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&link).unwrap();
-    assert_eq!(sqlite_keys(&app), ["a"]);
-    writer.execute("INSERT INTO kv VALUES ('b')", []).unwrap();
-    assert!(app.reload_open_file_after_external_change());
-    assert_eq!(sqlite_keys(&app), ["a", "b"]);
-    drop(writer);
-}
-
-/// #1643: a WAL commit's reload keeps the reader's table, page, cell and
-/// scroll, and clamps them when the page no longer exists.
-#[test]
-fn a_wal_reload_keeps_the_sqlite_table_page_and_cell() {
-    let tmp = tempfile::tempdir().unwrap();
-    let db = tmp.path().join("app.db");
-    let writer = rusqlite::Connection::open(&db).unwrap();
-    writer
-        .execute_batch(&format!(
-            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; \
-             CREATE TABLE a_small (k TEXT); INSERT INTO a_small VALUES ('a'); \
-             CREATE TABLE z_big (n INTEGER, m INTEGER); WITH RECURSIVE c(x) AS \
-             (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < {}) \
-             INSERT INTO z_big SELECT x, x FROM c;",
-            crate::sqlite_view::ROW_CAP + 40
-        ))
-        .unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&db).unwrap();
-    app.editor.sheet.as_mut().unwrap().current_sheet = 1;
-    app.sqlite_load_page(1, false);
-    {
-        let data = &mut app.editor.sheet.as_mut().unwrap().sheets[1];
-        (data.cur_row, data.cur_col) = (30, 1);
-        (data.scroll_row, data.scroll_col) = (20, 1);
-    }
-    writer
-        .execute("INSERT INTO a_small VALUES ('b')", [])
-        .unwrap();
-    assert!(app.reload_open_file_after_external_change());
-    let view = app.editor.sheet.as_ref().unwrap();
-    assert_eq!(view.current_sheet, 1);
-    assert_eq!(view.sqlite_pages[1], (String::from("z_big"), 1));
-    let data = &view.sheets[1];
-    assert_eq!(data.row_base, crate::sqlite_view::ROW_CAP);
-    assert_eq!((data.cur_row, data.cur_col), (30, 1));
-    assert_eq!((data.scroll_row, data.scroll_col), (20, 1));
-    assert_eq!(view.sheets[0].rows.len(), 2, "the reload saw the commit");
-
-    // The table shrinks below that page: back to its first, cell clamped.
-    writer.execute("DELETE FROM z_big WHERE n > 5", []).unwrap();
-    assert!(app.reload_open_file_after_external_change());
-    let view = app.editor.sheet.as_ref().unwrap();
-    assert_eq!(view.current_sheet, 1);
-    assert_eq!(view.sqlite_pages[1].1, 0);
-    let data = &view.sheets[1];
-    assert_eq!((data.cur_row, data.cur_col), (4, 1));
-    assert!(data.scroll_row <= data.cur_row);
-    drop(writer);
-}
 
 #[test]
 fn media_file_opens_as_an_info_card_and_save_refuses() {
@@ -333,184 +58,51 @@ fn media_file_opens_as_an_info_card_and_save_refuses() {
     assert!(e.hex.is_some(), "junk media falls to hex");
 }
 
-/// #181 / #200 / #1979: `.docx` and Word 97-2003 `.doc` open as read-only
-/// rendered previews whose saves refuse, while HTML-named `.doc` falls back to
-/// text and truncated compound `.doc` falls back to hex.
+/// #1590: identify recordings by content even when renamed or larger than
+/// the editor buffer cap. TypeScript shares the transport stream suffix.
 #[test]
-fn docx_and_word97_doc_render_read_only_and_fall_back() {
-    use std::io::Write as _;
+fn media_magic_routes_renamed_files_and_preserves_typescript() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-
-    let preview_text = |app: &App| -> String {
-        app.editor
-            .markdown_preview
-            .as_ref()
-            .expect("opens rendered")
-            .lines
-            .iter()
-            .flat_map(|l| l.spans.iter())
-            .map(|s| s.content.as_ref())
-            .collect()
-    };
-
-    // .docx opens rendered and refuses saves.
-    let docx = tmp.path().join("memo.docx");
-    {
-        let f = std::fs::File::create(&docx).unwrap();
-        let mut z = zip::ZipWriter::new(f);
-        let o = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        z.start_file("word/document.xml", o).unwrap();
-        z.write_all(
-            br#"<w:document xmlns:w="x"><w:body>
-<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Memo Title</w:t></w:r></w:p>
-<w:p><w:r><w:t>memo body</w:t></w:r></w:p></w:body></w:document>"#,
-        )
-        .unwrap();
-        z.finish().unwrap();
+    let mut e = crate::widgets::editor::Editor::new();
+    for (name, bytes) in [
+        ("movie", b"\x1a\x45\xdf\xa3\x84webm".as_slice()),
+        ("renamed.bin", b"OggS\0\0OpusHead"),
+        ("capture.mkv", b"\x1a\x45\xdf\xa3\x88matroska"),
+        ("music.oga", b"OggS\0\0\x01vorbis"),
+        ("track.aif", b"FORM\0\0\0\0AIFF"),
+        ("large.bin", b"RIFF\0\0\0\0AVI "),
+    ] {
+        let path = tmp.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        if name == "large.bin" {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(64 << 20)
+                .unwrap();
+        }
+        e.open(&path).unwrap();
+        assert!(
+            e.markdown_preview.as_ref().is_some_and(|md| md.media),
+            "{name}"
+        );
+        assert!(e.save_to_disk().is_err());
     }
-    app.editor.open(&docx).unwrap();
-    assert!(
-        app.editor
-            .markdown_preview
-            .as_ref()
-            .unwrap()
-            .doc_path
-            .is_some()
-    );
-    let all = preview_text(&app);
-    assert!(
-        all.contains("Memo Title") && all.contains("memo body"),
-        "{all}"
-    );
-    let before = std::fs::read(&docx).unwrap();
-    assert!(app.editor.save_to_disk().is_err(), "docx save refuses");
-    assert_eq!(std::fs::read(&docx).unwrap(), before);
-
-    // Word 97 .doc opens rendered, hides field codes, and refuses saves.
-    let fixture =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/word97/testdata/report.doc");
-    let doc = tmp.path().join("report.doc");
-    std::fs::copy(&fixture, &doc).unwrap();
-    app.editor.open(&doc).unwrap();
-    assert!(app.editor.hex.is_none(), "not the hex viewer");
-    let all = preview_text(&app);
-    for text in ["Quarterly report", "North", "1,200", "日本語"] {
-        assert!(all.contains(text), "{text:?} missing from {all}");
+    let ts = tmp.path().join("film.ts");
+    let mut data = vec![0; 188 * 3];
+    for i in [0, 188, 376] {
+        data[i] = 0x47;
+        data[i + 3] = 0x10;
     }
-    assert!(!all.contains("HYPERLINK"), "field codes stay hidden");
-    let before = std::fs::read(&doc).unwrap();
-    assert!(app.editor.save_to_disk().is_err(), ".doc save refuses");
-    assert_eq!(std::fs::read(&doc).unwrap(), before);
-
-    // Non-Word .doc fallbacks: HTML opens as text, truncated OLE opens as hex.
-    let page = tmp.path().join("page.doc");
-    std::fs::write(&page, "<html><body>Hello</body></html>\n").unwrap();
-    app.editor.open(&page).unwrap();
-    assert!(app.editor.markdown_preview.is_none() && app.editor.hex.is_none());
-    assert_eq!(app.editor.lines[0], "<html><body>Hello</body></html>");
-
-    let broken = tmp.path().join("broken.doc");
-    std::fs::write(&broken, &std::fs::read(&fixture).unwrap()[..3000]).unwrap();
-    app.editor.open(&broken).unwrap();
-    assert!(app.editor.markdown_preview.is_none());
-    assert!(app.editor.hex.is_some(), "a broken .doc opens as bytes");
-}
-
-/// #179: archive browser lists & extracts members, sniffs misnamed zips by
-/// content, extracts same-named members from two archives separately with
-/// disambiguated tab labels, and re-opens read-only extracted copies.
-#[test]
-fn archive_browser_extraction_sniffing_and_disambiguation() {
-    use std::io::Write as _;
-    let tmp = tempfile::tempdir().unwrap();
-    let write_zip = |name: &str, member: &str, body: &[u8]| {
-        let p = tmp.path().join(name);
-        let f = std::fs::File::create(&p).unwrap();
-        let mut z = zip::ZipWriter::new(f);
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        z.start_file(member, opts).unwrap();
-        z.write_all(body).unwrap();
-        z.finish().unwrap();
-        p
-    };
-
-    // Standard zip listing and member extraction.
-    let zp = write_zip("bundle.zip", "notes/inner.txt", b"member text");
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&zp).unwrap();
-    let view = app.editor.archive.as_ref().expect("zip opens as a browser");
-    assert_eq!(view.entries.len(), 1);
-    assert_eq!(view.entries[0].path, "notes/inner.txt");
-    app.handle_archive_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(
-        app.editor.archive.is_none(),
-        "member opened: {}",
-        app.status
-    );
-    assert_eq!(app.editor.lines, ["member text"]);
-    assert!(app.status.contains("bundle.zip"), "{}", app.status);
-
-    // Misnamed zip routes to the archive browser by magic bytes.
-    let bin = write_zip("data.bin", "x.txt", b"in");
-    let mut ed = crate::widgets::editor::Editor::new();
-    ed.open(&bin).unwrap();
-    assert!(
-        ed.archive.is_some(),
-        "sniffed zip lands in browser, not hex"
-    );
-
-    // Same member path in two wheels extracts separately and disambiguates tabs.
-    let w1 = write_zip(
-        "pkg-1.0-py3-none-any.whl",
-        "pkg/__init__.py",
-        b"VERSION = \"1.0\"\n",
-    );
-    let w2 = write_zip(
-        "pkg-1.1-py3-none-any.whl",
-        "pkg/__init__.py",
-        b"VERSION = \"1.1\"\n",
-    );
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&w1).unwrap();
-    app.handle_archive_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    let p1 = app.editor.path.clone().expect("first extracted path");
-    assert_eq!(app.editor.lines, ["VERSION = \"1.0\""]);
-    #[cfg(unix)]
-    assert!(
-        app.editor.write_protected,
-        "extracted archive member should open read-only"
-    );
-
-    app.editor.open(&w2).unwrap();
-    app.handle_archive_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    let p2 = app.editor.path.clone().expect("second extracted path");
-    assert_eq!(app.editor.lines, ["VERSION = \"1.1\""]);
-    assert_ne!(p1, p2, "two archives must extract into separate paths");
-    assert_eq!(std::fs::read_to_string(&p1).unwrap(), "VERSION = \"1.0\"\n");
-    assert_eq!(std::fs::read_to_string(&p2).unwrap(), "VERSION = \"1.1\"\n");
-
-    let labels = app.editor.tab_display_labels();
-    assert!(
-        labels
-            .iter()
-            .any(|l| l.contains("pkg-1.0-py3-none-any.whl")),
-        "first member tab disambiguated: {labels:?}"
-    );
-    assert!(
-        labels
-            .iter()
-            .any(|l| l.contains("pkg-1.1-py3-none-any.whl")),
-        "second member tab disambiguated: {labels:?}"
-    );
-
-    // Re-opening the same read-only (0o444) member from the first archive works.
-    app.editor.open(&w1).unwrap();
-    app.handle_archive_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(app.editor.lines, ["VERSION = \"1.0\""]);
-    assert_eq!(app.editor.path.as_ref(), Some(&p1));
+    std::fs::write(&ts, data).unwrap();
+    e.open(&ts).unwrap();
+    assert!(e.markdown_preview.as_ref().is_some_and(|md| md.media));
+    let source = tmp.path().join("source.ts");
+    std::fs::write(&source, "export const count = 42;").unwrap();
+    e.open(&source).unwrap();
+    assert!(e.markdown_preview.is_none() && e.hex.is_none());
+    assert_eq!(e.lines[0], "export const count = 42;");
 }
 
 /// Whether poppler can render pages and read their links here; says why
@@ -806,6 +398,138 @@ fn csv_sheet_editing_f2_unicode_quoting_and_structure_ops() {
     term.draw(|f| app.render(f)).unwrap();
 }
 
+/// #1037: Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, Ctrl+Y, and Command Palette Undo/Redo
+/// revert and reapply sheet cell edits, Delete clears, row/column structure
+/// edits, and sorts, and clear the dirty mark when returning to saved state.
+#[test]
+fn sheet_undo_and_redo_cover_cell_edits_delete_structure_ops_and_palette() {
+    use crate::widgets::command_palette::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = tmp.path().join("sales.csv");
+    std::fs::write(&csv, "region,q1,q2\nnorth,10,12\nsouth,7,9\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&csv).unwrap();
+
+    // Move to "10" at (0, 1), type "x", commit with Enter.
+    app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
+    type_into_sheet(&mut app, "x");
+    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "x");
+    assert!(app.editor.dirty);
+
+    // Ctrl+Z restores "10", returns cursor to (0, 1), and clears dirty.
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(app.status, "Undo");
+    {
+        let sheet = &app.editor.sheet.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.cell(0, 1), "10");
+        assert_eq!((sheet.cur_row, sheet.cur_col), (0, 1));
+    }
+    assert!(!app.editor.dirty);
+
+    // Nothing left to undo.
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(app.status, "Nothing to undo");
+
+    // Ctrl+Y redoes "x".
+    app.handle_sheet_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    assert_eq!(app.status, "Redo");
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "x");
+    assert!(app.editor.dirty);
+
+    // Command Palette Undo / Redo route through the sheet stack too.
+    app.run_command(Command::Undo);
+    assert_eq!(app.status, "Undo");
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1),
+        "10"
+    );
+    assert!(!app.editor.dirty);
+    app.run_command(Command::Redo);
+    assert_eq!(app.status, "Redo");
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "x");
+    assert!(app.editor.dirty);
+
+    // Delete clears the cell and is undoable via Cmd+Z and redoable via Cmd+Shift+Z.
+    app.handle_sheet_key(key(KeyCode::Delete, KeyModifiers::NONE));
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "");
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::SUPER));
+    assert_eq!(app.status, "Undo");
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "x");
+    app.handle_sheet_key(key(
+        KeyCode::Char('Z'),
+        KeyModifiers::SUPER | KeyModifiers::SHIFT,
+    ));
+    assert_eq!(app.status, "Redo");
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "");
+
+    // Ctrl+Z while typing uncommitted text cancels the open cell editor first.
+    type_into_sheet(&mut app, "mistake");
+    assert!(app.editor.sheet.as_ref().unwrap().editing.is_some());
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert!(app.editor.sheet.as_ref().unwrap().editing.is_none());
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "");
+
+    // Revert both prior edits back to clean saved state before testing structure ops.
+    app.run_command(Command::Undo);
+    app.run_command(Command::Undo);
+    assert!(!app.editor.dirty);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1),
+        "10"
+    );
+
+    // Row delete, row insert, col delete, col insert, and sort all undo cleanly.
+    app.sheet_structure_op(Command::SheetDeleteRow);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].row_count(), 1);
+    app.run_command(Command::Undo);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].row_count(), 2);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 0),
+        "north"
+    );
+    assert!(!app.editor.dirty);
+
+    app.sheet_structure_op(Command::SheetInsertRowBelow);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].row_count(), 3);
+    app.run_command(Command::Undo);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].row_count(), 2);
+    assert!(!app.editor.dirty);
+
+    app.sheet_structure_op(Command::SheetDeleteCol);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].col_count(), 2);
+    app.run_command(Command::Undo);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].col_count(), 3);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].headers[1],
+        "q1"
+    );
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1),
+        "10"
+    );
+    assert!(!app.editor.dirty);
+
+    app.sheet_structure_op(Command::SheetInsertColRight);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].col_count(), 4);
+    app.run_command(Command::Undo);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].col_count(), 3);
+    assert!(!app.editor.dirty);
+
+    app.run_command(Command::SheetSortByColumn);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 0),
+        "south"
+    );
+    app.run_command(Command::Undo);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 0),
+        "north"
+    );
+    assert!(!app.editor.dirty);
+}
+
 /// #1140: saving an unedited sheet writes nothing, Esc discards an edit before
 /// save, and saving with a cell still being typed commits it whether or not
 /// prior cells were already edited.
@@ -855,104 +579,18 @@ fn sheet_save_commits_in_progress_cell_and_handles_unedited_or_cancelled() {
     assert!(app.editor.sheet.as_ref().unwrap().editing.is_none());
 }
 
+/// #1141: a cell committed by a click on another one is saved too.
 #[test]
-fn xlsx_save_all_never_confirms_the_active_manual_workbook() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = crate::sheet::tests::formatted_report_with_calc(
-        dir.path(),
-        "manual.xlsx",
-        false,
-        "",
-        Some(
-            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
-        <row r="1"><c r="A1"><v>1</v></c></row>
-        <row r="2"><c r="A2"><v>3</v></c><c r="B2"><f>A2*2</f><v>6</v></c></row>
-        </sheetData></worksheet>"#,
-        ),
-        true,
-    );
-    let original = std::fs::read(&path).unwrap();
-    let mut app = App::new(dir.path().to_path_buf()).unwrap();
-    app.editor.open(&path).unwrap();
-    app.handle_sheet_key(key(KeyCode::Char('4'), KeyModifiers::NONE));
-    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(app.editor.dirty);
-    for _ in 0..2 {
-        app.save_all();
-        assert!(app.editor.dirty);
-        assert!(!app.editor.sheet.as_ref().unwrap().confirm_manual);
-        assert!(app.status.contains("Manual calculation"), "{}", app.status);
-        assert_eq!(std::fs::read(&path).unwrap(), original);
-    }
-    app.save();
-    assert!(app.editor.dirty);
-    assert_eq!(std::fs::read(&path).unwrap(), original);
-    app.save();
-    assert!(!app.editor.dirty);
-    assert_eq!(
-        crate::sheet::open_sheet(&path).unwrap().sheets[0].cell(0, 0),
-        "4"
-    );
-}
-
-/// #178 / #1141: XLSX grid editing writes plain cells on first Cmd+S while
-/// holding formula overwrites until a second confirming Cmd+S, and clicking
-/// another cell commits the active edit.
-#[test]
-fn xlsx_grid_editing_click_commit_and_formula_consent() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path().join("book.xlsx");
-    let mut book = umya_spreadsheet::new_file();
-    let ws = book.sheet_mut(0).unwrap();
-    ws.cell_mut((1u32, 1u32)).set_value("name");
-    ws.cell_mut((2u32, 1u32)).set_value("qty");
-    ws.cell_mut((1u32, 2u32)).set_value("apples");
-    ws.cell_mut((2u32, 2u32)).set_value_number(3);
-    ws.cell_mut((2u32, 3u32))
-        .set_formula("SUM(B2)")
-        .set_formula_result_default("3");
-    umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
-
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&p).unwrap();
-    assert!(app.editor.sheet.is_some());
-
-    app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
-    app.handle_sheet_key(key(KeyCode::Char('4'), KeyModifiers::NONE));
-    app.handle_sheet_key(key(KeyCode::Char('2'), KeyModifiers::NONE));
-    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(app.editor.dirty);
-    app.handle_sheet_key(key(KeyCode::Char('8'), KeyModifiers::NONE));
-    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
-
-    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
-        .unwrap();
-    assert!(app.editor.dirty, "formula held back: {}", app.status);
-    assert!(app.status.contains("formula"), "{}", app.status);
-    let book2 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
-    let ws2 = book2.sheet_by_name("Sheet1").unwrap();
-    assert_eq!(ws2.cell((2u32, 2u32)).unwrap().value(), "42");
-    assert!(ws2.cell((2u32, 3u32)).unwrap().is_formula());
-
-    // Second Cmd+S consents to overwrite the formula.
-    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
-        .unwrap();
-    assert!(!app.editor.dirty, "everything saved: {}", app.status);
-    let book3 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
-    let ws3 = book3.sheet_by_name("Sheet1").unwrap();
-    assert!(!ws3.cell((2u32, 3u32)).unwrap().is_formula());
-    assert_eq!(ws3.cell((2u32, 3u32)).unwrap().value(), "8");
-
-    // #1141: committing an xlsx cell by clicking another cell persists on save.
-    let (_tmp2, p2, mut app) = prices_xlsx_app();
+fn a_click_on_another_cell_commits_the_one_being_typed_into() {
+    let (_tmp, p, mut app) = prices_app();
     app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
     type_into_sheet(&mut app, "5");
     let (x, y) = sheet_cell_on_screen(&app, 2, 0);
     left_click(&mut app, x, y);
     assert!(app.editor.dirty, "click commits the edit");
     app.save();
-    assert_eq!(xlsx_value(&p2, 2, 2), "5", "{}", app.status);
-    assert!(app.status.ends_with("(1 cell)"), "{}", app.status);
+    let saved = std::fs::read_to_string(&p).unwrap();
+    assert_eq!(saved, "item,price\nbolt,5\nnut,9\nwasher,25\n");
     assert!(!app.editor.dirty);
 }
 
@@ -994,8 +632,11 @@ fn sheet_explorer_open_navigation_wheel_sort_and_close() {
         .unwrap();
     assert!(app.editor.sheet.is_none(), "Cmd+W closes sheet tab");
 
-    // Single-click in Explorer also focuses the grid for arrow keys.
+    // Enter on a previewed sheet hands the keys to the grid.
     click_open_in_explorer(&mut app, "data.csv");
+    assert!(app.is_explorer_focused());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(sheet_cursor(&app).0, 1);
@@ -1039,6 +680,7 @@ fn sheet_preview_tab_pins_on_committed_or_in_progress_cell_edit() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     click_open_in_explorer(&mut app, "data.csv");
     assert_eq!(app.editor.preview_index(), Some(0));
+    app.focus_pane(Pane::Editor);
     app.handle_key(key(KeyCode::Char('9'), KeyModifiers::NONE))
         .unwrap();
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
@@ -1053,6 +695,7 @@ fn sheet_preview_tab_pins_on_committed_or_in_progress_cell_edit() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     click_open_in_explorer(&mut app, "data.csv");
     assert_eq!(app.editor.preview_index(), Some(0));
+    app.focus_pane(Pane::Editor);
     app.handle_key(key(KeyCode::Char('9'), KeyModifiers::NONE))
         .unwrap();
     assert!(app.editor.sheet_pending_cell().is_some());
@@ -1230,26 +873,55 @@ fn hex_find_handles_quoted_text_column_focus_and_hex_bytes() {
     assert_eq!(app.status, "Not found: text \"no such text\"");
 }
 
-/// A zip past the listing cap opens as hex, and the status says why (#2711),
+/// The editor's CSV grid fallback must reach the app status, including
+/// at launch and when revisiting a tab with a different status (#1003).
+#[test]
+fn oversized_csv_explains_text_fallback_on_each_open_route() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sales.csv");
+    let line = "123,2026-06-01,export,12.30\n";
+    std::fs::write(
+        &path,
+        line.repeat(crate::sheet::CSV_BYTES_CAP as usize / line.len() + 1),
+    )
+    .unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let why = "sales.csv as text: CSV over 25 MB grid limit";
+    assert!(app.open_file_at_launch(&path));
+    assert!(app.status.contains(why), "launch: {:?}", app.status);
+    assert!(app.editor.sheet.is_none() && app.editor.hex.is_none());
+    app.editor.status.clear();
+    let _ = app.apply_view_request(&path);
+    assert!(app.status.contains(why), "croft view: {:?}", app.status);
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::SUPER))
+        .unwrap();
+    type_keys(&mut app, "sales.csv");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains(why), "Quick Open: {:?}", app.status);
+}
+
+/// A sheet past the size cap that is no text opens as hex, and the status says why (#2711),
 /// whichever way it was opened: Quick Open and `croft <file>` from croft's
-/// terminal wrote their own "Opened big.zip" over the reason the Explorer
+/// terminal wrote their own "Opened big.csv" over the reason the Explorer
 /// shows.
 #[test]
 fn every_open_route_says_why_a_file_landed_in_hex() {
     let tmp = tempfile::tempdir().unwrap();
-    let big = tmp.path().join("big.zip");
-    std::fs::write(&big, b"").unwrap();
+    let big = tmp.path().join("big.csv");
+    // Sparse, so what follows its first line is no text.
+    std::fs::write(&big, b"a,b\n").unwrap();
     std::fs::OpenOptions::new()
         .write(true)
         .open(&big)
         .unwrap()
-        .set_len(crate::archive::ZIP_LIST_CAP + 1)
+        .set_len(crate::sheet::CSV_BYTES_CAP + 1)
         .unwrap();
-    let why = "in the hex viewer: Archive open failed: zip too large to list";
+    let why = "in the hex viewer: Spreadsheet open failed: CSV/TSV too large";
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let _ = app.apply_view_request(&big);
-    assert!(app.editor.hex.is_some(), "staging: the zip opens as hex");
+    assert!(app.editor.hex.is_some(), "staging: it opens as hex");
     assert!(app.status.contains(why), "croft <file>: {:?}", app.status);
     // Asking again only switches to the tab, whose status line has moved on
     // since (a hex save or undo writes there): the reason still comes back.
@@ -1264,23 +936,23 @@ fn every_open_route_says_why_a_file_landed_in_hex() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.handle_key(key(KeyCode::Char('p'), KeyModifiers::SUPER))
         .unwrap();
-    type_keys(&mut app, "big.zip");
+    type_keys(&mut app, "big.csv");
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
-    assert!(app.editor.hex.is_some(), "staging: the zip opens as hex");
+    assert!(app.editor.hex.is_some(), "staging: it opens as hex");
     assert!(app.status.contains(why), "Quick Open: {:?}", app.status);
 
     // A line hint is for text: the reason wins over it too.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.handle_key(key(KeyCode::Char('p'), KeyModifiers::SUPER))
         .unwrap();
-    type_keys(&mut app, "big.zip:1");
+    type_keys(&mut app, "big.csv:1");
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
-    assert!(app.editor.hex.is_some(), "staging: the zip opens as hex");
+    assert!(app.editor.hex.is_some(), "staging: it opens as hex");
     assert!(
         app.status.contains(why),
-        "Quick Open big.zip:1: {:?}",
+        "Quick Open big.csv:1: {:?}",
         app.status
     );
 }
@@ -1356,12 +1028,16 @@ fn markdown_preview_then_one_click(
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     click_open_in_explorer(&mut app, "notes.md");
+    app.focus_pane(Pane::Editor);
     app.toggle_markdown_preview();
     assert!(
         app.editor.markdown_preview.is_some(),
         "setup: the rendered Markdown must be showing"
     );
     click_open_in_explorer(&mut app, next);
+    assert!(app.is_explorer_focused());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     assert_eq!(
         app.editor.tab_count(),
         1,
@@ -1390,6 +1066,7 @@ fn markdown_preview_images_scroll_cmd_w_and_viewer_handoff() {
     )
     .unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
     app.editor.open(&tmp.path().join("doc.md")).unwrap();
     assert!(app.editor.toggle_markdown_preview());
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
@@ -1406,6 +1083,35 @@ fn markdown_preview_images_scroll_cmd_w_and_viewer_handoff() {
         }
     }
     assert!(!all.contains("(pic.png)"), "no labelled placeholder");
+
+    // #970: on a terminal without inline-image protocol (tmux, Alacritty,
+    // etc.), local images must not reserve blank rows or hide alt text; they
+    // render on one line as labelled placeholders like remote images.
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::None;
+    term.draw(|f| app.render(f)).unwrap();
+    let md = app.editor.markdown_preview.as_ref().unwrap();
+    assert!(
+        md.images.is_empty(),
+        "no blank reserved image blocks without an inline protocol"
+    );
+    let mut plain = String::new();
+    for y in 0..30 {
+        for x in 0..100 {
+            plain.push_str(term.backend().buffer()[(x, y)].symbol());
+        }
+    }
+    assert!(
+        plain.contains("(pic.png) p"),
+        "alt text and path render on a single placeholder line: {plain}"
+    );
+
+    assert!(md.anchor_rows.is_empty());
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(
+        app.editor.markdown_preview.as_ref().unwrap().images.len(),
+        1
+    );
 
     // Wheel scroll + #2069 Cmd+W closes rendered Markdown.
     let notes = tmp.path().join("notes.md");
@@ -1621,6 +1327,116 @@ fn preview_links_follow_on_click_and_ctrl_click() {
     );
 }
 
+/// Keyboard focus follows document order, including backwards wrap, and
+/// Enter goes through the same file, anchor and scheme checks as a click.
+#[test]
+fn preview_links_tab_backtab_escape_and_enter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let doc = tmp.path().join("README.md");
+    let code = tmp.path().join("hello world.rs");
+    std::fs::write(&code, "a\nb\nc\nd\n").unwrap();
+    let filler = "Some text.\n\n".repeat(44);
+    std::fs::write(&doc,format!(
+        "[Open **code**](hello%20world.rs#L3) [Usage](#usage-notes) [Unsafe](file:///private)\n\n{filler}## Usage notes\n"
+    )).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&doc).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.toggle_markdown_preview();
+    draw(&mut app, 120, 25);
+    let press = |app: &mut App, code| app.handle_key(key(code, KeyModifiers::NONE)).unwrap();
+    let focus = |app: &App| app.editor.markdown_preview.as_ref().unwrap().links.focused;
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(focus(&app), Some(0));
+    assert!(app.status.contains("hello%20world.rs#L3"));
+    app.handle_key(key(KeyCode::BackTab, KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(focus(&app), Some(2));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.status.contains("Refused"), "{}", app.status);
+    assert_eq!(app.editor.path.as_ref(), Some(&doc));
+    assert_eq!(focus(&app), None);
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(focus(&app), Some(2));
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(focus(&app), Some(0));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(focus(&app), None);
+    assert_eq!(app.editor.path.as_ref(), Some(&doc));
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    assert!(app.status.contains("#usage-notes"));
+    press(&mut app, KeyCode::Enter);
+    draw(&mut app, 120, 25);
+    let md = app.editor.markdown_preview.as_ref().unwrap();
+    assert!(md.scroll > 0 && md.rows.concat().concat().contains("Usage notes"));
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.editor.path.as_ref(), Some(&code));
+    assert_eq!(app.editor.cursor_row, 2);
+}
+
+/// A link low in a single wrapped paragraph is scrolled into view and
+/// highlighted as a whole. A rebuild cannot give its index to a new URL.
+#[test]
+fn preview_link_keyboard_focus_reveals_wrapped_text_and_expires_on_rebuild() {
+    let tmp = tempfile::tempdir().unwrap();
+    let doc = tmp.path().join("README.md");
+    let text = format!(
+        "{}[guide](https://example.org/manual)\n\n{}",
+        "long paragraph ".repeat(250),
+        "more\n\n".repeat(50)
+    );
+    std::fs::write(&doc, &text).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&doc).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.toggle_markdown_preview();
+    draw(&mut app, 108, 26);
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.status.contains("https://example.org/manual"),
+        "{}",
+        app.status
+    );
+    for width in [108, 140] {
+        let buf = draw_buffer(&mut app, width, 26);
+        let md = app.editor.markdown_preview.as_ref().unwrap();
+        let (x, y) = md
+            .rows
+            .iter()
+            .enumerate()
+            .find_map(|(y, cells)| Some((cells.concat().find("guide")?, y)))
+            .expect("focused link on screen");
+        let x = md.last_area.x + x as u16;
+        let y = md.last_area.y + y as u16;
+        assert_eq!(md.link_at(x, y), Some(0));
+        let bg = crate::widgets::hover::hover_bg(app.theme);
+        assert!((x..x + 5).all(|col| buf[(col, y)].bg == bg));
+    }
+    app.editor
+        .rebuild_markdown_preview_from("[another](else.md)", None);
+    assert!(
+        app.editor
+            .markdown_preview
+            .as_ref()
+            .unwrap()
+            .links
+            .focused
+            .is_none()
+    );
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.path.as_ref(), Some(&doc));
+    app.editor.rebuild_markdown_preview_from("No links", None);
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains("No links"), "{}", app.status);
+}
+
 /// #1939: the preview link under the pointer lifts to the hover background,
 /// the whole link and nothing else, and drops it once the pointer moves off.
 /// The view is scrolled to start partway through a wrapped paragraph, where
@@ -1774,10 +1590,13 @@ fn pdf_keyboard_paging_explorer_open_overlay_rebake_and_handoff() {
         .unwrap();
     assert_eq!(current_pdf_page(&mut app), 1);
 
-    // One-click in Explorer focuses the editor so Right and Space turn pages.
+    // After Enter on the preview, Right and Space turn PDF pages.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     click_open_in_explorer(&mut app, "doc.pdf");
     assert_eq!(current_pdf_page(&mut app), 1);
+    assert!(app.is_explorer_focused());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     assert!(matches!(app.focus, Pane::Editor));
     app.handle_key(key(KeyCode::Right, KeyModifiers::NONE))
         .unwrap();
@@ -3003,7 +2822,12 @@ fn an_http_file_runs_requests_and_keeps_secrets_out_of_history_and_the_tab() {
 
     // Concurrent send refused; dead worker reported on drain.
     let (dummy_tx, dummy_rx) = std::sync::mpsc::channel();
-    app.http_run = Some(dummy_rx);
+    app.http_run = Some(HttpRun {
+        rx: dummy_rx,
+        raw_line: String::from("GET {{host}}/users"),
+        started: std::time::Instant::now(),
+        cancel: crate::net::RequestCancel::default(),
+    });
     app.editor.open_pinned(&http).unwrap();
     app.editor.cursor_row = 0;
     app.send_http_request_under_caret();
@@ -3192,6 +3016,131 @@ fn http_environment_picker_handles_named_flat_and_jetbrains_env_files() {
     assert_eq!(resolved.url, "http://local.test/a");
 }
 
+/// #1086: an in-flight `.http` request shows a clickable status-bar chip and
+/// can be cancelled via HTTP: Cancel Request, `Esc`, or clicking the chip,
+/// without opening a late response tab; and a per-request `# @timeout 1`
+/// reports a timeout rather than "Network Error".
+#[test]
+fn an_in_flight_http_request_can_be_cancelled_and_timeouts_say_so() {
+    use crate::widgets::command_palette::Command;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let start = |app: &mut App| {
+        app.send_http_request_under_caret();
+        assert!(app.http_run.is_some());
+        let mut peer = None;
+        crate::test_budget::await_spawned(Duration::from_secs(2), "HTTP worker connected", || {
+            peer = listener.accept().ok();
+            peer.is_some()
+        });
+        let (stream, _) = peer.unwrap();
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        loop {
+            let mut header = String::new();
+            assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+            if header == "\r\n" {
+                break;
+            }
+        }
+        reader.into_inner()
+    };
+    let disconnected = |mut peer: std::net::TcpStream| {
+        let result = peer.read(&mut [0]);
+        assert!(
+            matches!(result, Ok(0))
+                || result.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset),
+            "cancellation must interrupt socket I/O even with no timeout"
+        );
+    };
+
+    let http = tmp.path().join("slow.http");
+    std::fs::write(
+        &http,
+        format!("### Slow\n# @timeout 0\nGET http://127.0.0.1:{port}/slow\n### Short\n# @timeout 1\nGET http://127.0.0.1:{port}/short\n"),
+    )
+    .unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&http).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.editor.cursor_row = 2;
+
+    // Idle cancel says nothing is in flight.
+    app.run_command(Command::CancelHttpRequest);
+    assert_eq!(app.status, "No HTTP request is in flight");
+
+    // 1. Cancel via palette command.
+    let peer = start(&mut app);
+    app.run_command(Command::CancelHttpRequest);
+    assert!(app.http_run.is_none());
+    assert!(app.status.contains("cancelled"), "{}", app.status);
+    disconnected(peer);
+    assert!(!app.drain_http_responses());
+
+    // 2. Cancel via Esc in the editor.
+    let mut peer = start(&mut app);
+    peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\npart")
+        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.http_run.is_none(),
+        "Esc must cancel the in-flight request"
+    );
+    assert!(app.status.contains("cancelled"), "{}", app.status);
+    disconnected(peer);
+    assert!(!app.drain_http_responses());
+
+    // 3. Cancel by clicking the status-bar chip.
+    let peer = start(&mut app);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let chip = app.status_hits.http;
+    assert!(chip.width > 0, "the Sending chip must be clickable");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: chip.x + 1,
+        row: chip.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.http_run.is_none(), "clicking the chip must cancel");
+    assert!(app.status.contains("cancelled"), "{}", app.status);
+    disconnected(peer);
+    assert!(!app.drain_http_responses());
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.status_hits.http, ratatui::layout::Rect::default());
+
+    // 4. Letting `# @timeout 1` expire reports "timed out after 1 s".
+    app.editor.cursor_row = 5;
+    app.http_request_timeout_secs = Some(0);
+    let mut peer = start(&mut app);
+    peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\npart")
+        .unwrap();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "1 s HTTP timeout",
+        || {
+            app.drain_http_responses();
+            app.http_run.is_none()
+        },
+    );
+    assert!(
+        app.status.contains("timed out after 1 s"),
+        "expected explicit timeout error, got: {}",
+        app.status
+    );
+    disconnected(peer);
+    assert_eq!(app.editor.path.as_ref(), Some(&http));
+}
+
 /// #465: a viewer runs the declared program on the file in a pane of its own,
 /// with `{file}` replaced by the file's path, and the pane takes focus. The
 /// program here is `sh`, so nothing has to be installed for the test.
@@ -3216,6 +3165,8 @@ fn opening_a_file_in_a_viewer_runs_the_tool_on_it_in_a_new_terminal_pane() {
         ],
         extensions: vec!["csv".into()],
         provision: None,
+        program: None,
+        manifest_sha256: String::new(),
     };
     app.open_in_viewer(&viewer, &data);
     assert_eq!(app.terminals.len(), before + 1);
@@ -3250,6 +3201,8 @@ fn a_viewer_refuses_a_path_it_cannot_pass_faithfully() {
         args: vec!["-c".into(), "sleep 30".into(), "sh".into(), "{file}".into()],
         extensions: vec!["csv".into()],
         provision: None,
+        program: None,
+        manifest_sha256: String::new(),
     };
     let before = app.terminals.len();
     app.open_in_viewer(&viewer, &odd);
@@ -3418,6 +3371,8 @@ extensions = ["csv"]
         args: vec!["-c".into(), "sleep 30".into()],
         extensions: vec!["csv".into(), "tsv".into()],
         provision: None,
+        program: None,
+        manifest_sha256: String::new(),
     };
     let before = app.terminals.len();
     app.editor.path = None;
@@ -3515,53 +3470,4 @@ tool = "now"
     app.status.clear();
     app.run_extension_command("tcmd.now");
     assert!(!app.status.contains("unavailable"), "{}", app.status);
-}
-
-/// #1125 (review): after a save, every formula whose cached total was
-/// cleared shows its formula in the open grid, the header row's included
-/// (a total above its inputs), and the columns widen for it.
-#[test]
-fn an_xlsx_save_shows_formulas_in_place_of_stale_totals_header_row_included() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path().join("totals.xlsx");
-    let mut book = umya_spreadsheet::new_file();
-    let ws = book.sheet_mut(0).unwrap();
-    ws.cell_mut((1u32, 1u32)).set_value("Total");
-    ws.cell_mut((2u32, 1u32))
-        .set_formula("SUM(B2:B3)")
-        .set_formula_result_default("5");
-    ws.cell_mut((1u32, 2u32)).set_value("a");
-    ws.cell_mut((2u32, 2u32)).set_value_number(2);
-    ws.cell_mut((1u32, 3u32)).set_value("b");
-    ws.cell_mut((2u32, 3u32)).set_value_number(3);
-    ws.cell_mut((1u32, 4u32)).set_value("double");
-    ws.cell_mut((2u32, 4u32))
-        .set_formula("B2*2")
-        .set_formula_result_default("4");
-    umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
-
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&p).unwrap();
-    {
-        let s = &app.editor.sheet.as_ref().unwrap().sheets[0];
-        assert_eq!(s.headers, ["Total", "5"]);
-        assert_eq!(s.cell(2, 1), "4");
-    }
-    // a's amount (0,1) becomes 7.
-    app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
-    app.handle_sheet_key(key(KeyCode::Char('7'), KeyModifiers::NONE));
-    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
-        .unwrap();
-    assert!(!app.editor.dirty, "saved: {}", app.status);
-
-    let s = &app.editor.sheet.as_ref().unwrap().sheets[0];
-    assert_eq!(
-        s.headers,
-        ["Total", "=SUM(B2:B3)"],
-        "the header row's total"
-    );
-    assert_eq!(s.cell(0, 1), "7");
-    assert_eq!(s.cell(2, 1), "=B2*2");
-    assert!(s.col_widths[1] as usize >= "=SUM(B2:B3)".len());
 }

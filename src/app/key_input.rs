@@ -18,6 +18,7 @@ pub(super) const CMD_K_MISS_NOTE_FOR: std::time::Duration = std::time::Duration:
 /// An armed `Cmd+K` leader: when it was pressed, and how it reads in the
 /// status bar while croft waits for the second key (`Ctrl+K`, `Cmd+K`).
 pub(super) struct CmdKLeader {
+    pub(super) key: crate::keymap::Chord,
     pub(super) at: std::time::Instant,
     pub(super) label: String,
 }
@@ -38,7 +39,7 @@ impl App {
     /// unless another message has replaced it since. True when either went,
     /// so the frame without it is drawn.
     pub(super) fn expire_cmd_k(&mut self, now: std::time::Instant) -> bool {
-        let mut changed = false;
+        let mut changed = self.expire_shortcut_capture(now);
         if self
             .cmd_k_leader
             .as_ref()
@@ -90,6 +91,50 @@ impl App {
         // Linux `Ctrl+K Ctrl+S` is the Keyboard Shortcuts editor.
         let cmd_held = has_cmd_or_linux_ctrl(key.modifiers);
         match key.code {
+            KeyCode::F(6) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::BrowserOpen);
+                true
+            }
+            KeyCode::F(12) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::BrowserConsole);
+                true
+            }
+            KeyCode::F(10) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::BrowserSnapshot);
+                true
+            }
+            KeyCode::F(8) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::SheetChart);
+                true
+            }
+            KeyCode::F(7) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::NotebookInteractive);
+                true
+            }
+            KeyCode::F(5) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::PreviewInteractiveFile);
+                true
+            }
+            KeyCode::F(9) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::PreviewStorybook);
+                true
+            }
+            KeyCode::F(11) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::NavigatorVisualize);
+                true
+            }
+            KeyCode::F(2) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::PreviewDoctor);
+                true
+            }
+            KeyCode::F(3) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::GitCompareImage);
+                true
+            }
+            KeyCode::F(4) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::OpenExtensionWebview);
+                true
+            }
             // Cmd+K N in the editor: leave a sticky note on this line (#367).
             // In a terminal the same chord keeps its meaning (below).
             KeyCode::Char(c)
@@ -99,6 +144,21 @@ impl App {
                     && self.focus == Pane::Editor =>
             {
                 self.open_sticky_note_prompt();
+                true
+            }
+            // Ctrl+K Ctrl+Shift+C / Cmd+K Cmd+Shift+C in the Explorer (#1028):
+            // VS Code's Copy Relative Path chord (supports multi-selection).
+            // Requires Cmd/Ctrl held on the second key so `Cmd+K Shift+C` stays
+            // Git: Show Commit Actions below.
+            KeyCode::Char(c)
+                if plain
+                    && shifted
+                    && cmd_held
+                    && c.eq_ignore_ascii_case(&'c')
+                    && self.is_explorer_focused() =>
+            {
+                let paths = self.tree.action_paths();
+                self.copy_paths_to_clipboard(paths, true);
                 true
             }
             // Cmd+K Shift+C anywhere but the terminal's shell: Git: Show
@@ -261,6 +321,12 @@ impl App {
                 self.drop_to_local_if_remote();
                 true
             }
+            // Cmd+K Cmd+Shift+X: Extensions: Update All, beside Cmd+Shift+X for
+            // the Extensions view. Must precede the Shift+X arm below.
+            KeyCode::Char(c) if shifted && plain && cmd_held && c.eq_ignore_ascii_case(&'x') => {
+                self.update_extensions();
+                true
+            }
             // Cmd+K Shift+X: close the other tabs of the focused group, as the
             // tab menu's Close Others and View: Close Other Editors in Group
             // do (#2072). The menu's old ⌥⌘T hint was iTerm2's New Tab and a
@@ -303,6 +369,12 @@ impl App {
                     }
                 };
                 self.open_ask_navigator(range, selection);
+                true
+            }
+            // Cmd+K Shift+Y: run a CodeQL variant analysis with a published
+            // pack (#578). Before the Y arm below, which ignores Shift.
+            KeyCode::Char(c) if shifted && plain && c.eq_ignore_ascii_case(&'y') => {
+                self.run_command(crate::command_registry::Command::CodeqlRunVariantPack);
                 true
             }
             // Cmd+K Y: yield the turn — the navigator reviews the active
@@ -419,6 +491,11 @@ impl App {
                 self.close_all_tabs();
                 true
             }
+            // Cmd+K Cmd+U: the last refactoring, even from an unrelated file.
+            KeyCode::Char(c) if plain && cmd_held && !shifted && c.eq_ignore_ascii_case(&'u') => {
+                self.undo_last_refactoring();
+                true
+            }
             // Cmd+K U: close all saved (non-dirty) editor tabs.
             KeyCode::Char(c) if plain && c.eq_ignore_ascii_case(&'u') => {
                 self.close_saved_tabs();
@@ -462,6 +539,12 @@ impl App {
                 self.open_symbol_tab();
                 true
             }
+            // Cmd+K Cmd+Shift+P selects a Python interpreter. Keep the
+            // unmodified leader's Shift+P available for Keep Editor.
+            KeyCode::Char(c) if plain && shifted && cmd_held && c.eq_ignore_ascii_case(&'p') => {
+                self.open_python_interpreter_picker();
+                true
+            }
             // Cmd+K P: pin / unpin the active tab. This chord was Cmd+K
             // Shift+Enter (and Keep Open bare Cmd+K Enter) — both silently
             // SHADOWED the later, documented Cmd+K Enter run-test-at-cursor
@@ -477,6 +560,16 @@ impl App {
                 self.toggle_tab_pin(self.editor.active_index());
                 true
             }
+            // Hold the primary modifier for path pickers. Releasing it
+            // keeps the Copy and Move into New Window shortcuts.
+            KeyCode::Char(c) if plain && cmd_held && c.eq_ignore_ascii_case(&'o') => {
+                if shifted {
+                    self.open_folder_picker();
+                } else {
+                    self.open_file_picker();
+                }
+                true
+            }
             // Cmd+K Shift+O: move the active tab into a new window. Must precede
             // the plain Cmd+K O (Copy) arm, which ignores Shift.
             KeyCode::Char(c)
@@ -488,6 +581,12 @@ impl App {
             // Cmd+K O: copy the active tab into a new window (VS Code's binding).
             KeyCode::Char(c) if plain && c.eq_ignore_ascii_case(&'o') => {
                 self.copy_into_new_window(self.editor.active_index());
+                true
+            }
+            // Cmd+K Cmd+Z: undo the most recent Search Replace All (#983). Must
+            // precede the plain Cmd+K Z (Zen Mode) arm below.
+            KeyCode::Char(c) if plain && cmd_held && !shifted && c.eq_ignore_ascii_case(&'z') => {
+                self.undo_last_replace_all();
                 true
             }
             // Cmd+K Z: toggle Zen Mode (VS Code's binding).
@@ -728,6 +827,12 @@ impl App {
         } else {
             key
         };
+        let key = latin_for_layout(
+            key,
+            self.cmd_k_leader
+                .as_ref()
+                .is_some_and(|leader| leader.at.elapsed() <= CMD_K_LEADER_TIMEOUT),
+        );
         self.editor.sync_occurrence_word_sel();
 
         // A key press means the status message has been seen: the right-hand
@@ -767,6 +872,9 @@ impl App {
         let capture = self.macro_recording.is_some()
             && !self.macro_replaying
             && self.focus == Pane::Editor
+            // Passwords, including a notebook getpass(), must never be
+            // recorded into a replayable macro.
+            && !self.screencast_hides_typing()
             && self.message_card.is_none();
         let palette_before = self.command_palette.is_some();
         // Esc Esc leaves Zen Mode (#1585), counting only Escapes in the
@@ -872,35 +980,8 @@ impl App {
         // Keyboard Shortcuts editor (#612): the next key is the new chord.
         // Only the key that answers the prompt: once the user has clicked
         // away or let it sit, a later Cmd+S must save, not become a binding.
-        match self.shortcut_capture.take() {
-            Some(ShortcutCapture::Recording { cmd, since })
-                if since.elapsed() < SHORTCUT_RECORD_WINDOW =>
-            {
-                self.record_shortcut(cmd, key);
-                return Ok(());
-            }
-            // A chord that was taken (#1482): Enter reassigns it, any other
-            // key keeps both shortcuts as they were. The recorded chord's own
-            // key repeat, from holding it a moment too long, is not an answer.
-            Some(ShortcutCapture::Confirming { cmd, chord, owners }) => {
-                if key.kind == KeyEventKind::Repeat
-                    && crate::keymap::Chord::from_event(key)
-                        == crate::keymap::Chord::from_event(chord)
-                {
-                    self.shortcut_capture =
-                        Some(ShortcutCapture::Confirming { cmd, chord, owners });
-                    return Ok(());
-                }
-                if key.code == KeyCode::Enter && key.modifiers.is_empty() {
-                    self.write_shortcut(cmd, chord, &owners);
-                } else {
-                    self.status = String::from("Shortcut unchanged");
-                }
-                return Ok(());
-            }
-            // A recording left to sit past its window is dropped, and this
-            // key does what it would anyway.
-            Some(ShortcutCapture::Recording { .. }) | None => {}
+        if self.capture_shortcut_key(key) {
+            return Ok(());
         }
         self.hover.popup = None;
         self.hover.diagnostic = None;
@@ -924,7 +1005,19 @@ impl App {
                     // Mode names it.
                     let secret =
                         screencast::types_a_character(key) && self.screencast_hides_typing();
-                    let ran = self.handle_cmd_k_chord(key);
+                    let chord = crate::keymap::Shortcut {
+                        leader: Some(leader.key),
+                        key: crate::keymap::Chord::from_event(key),
+                    };
+                    let ran = if let Some(cmd) =
+                        self.keymap.shortcut_command(chord, self.key_context())
+                        && (self.focus != Pane::Terminal || cmd.skips_the_shell())
+                    {
+                        self.run_command(cmd);
+                        true
+                    } else {
+                        self.handle_cmd_k_chord(key)
+                    };
                     if !ran {
                         let second = if secret { "\u{2022}" } else { &second };
                         self.status = cmd_k_miss_text(&leader.label, second);
@@ -966,7 +1059,10 @@ impl App {
             self.handle_shortcuts_modal_key(key);
             return Ok(());
         }
-        if self.settings_editor.is_some() && self.input_prompt.is_none() {
+        if self.settings_editor.is_some()
+            && self.input_prompt.is_none()
+            && self.list_picker.is_none()
+        {
             self.handle_settings_editor_key(key);
             return Ok(());
         }
@@ -1053,6 +1149,7 @@ impl App {
             let plain = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
             match key.code {
                 KeyCode::Char('s' | 'S') if plain => self.confirm_lossy_save(),
+                KeyCode::Char('u' | 'U') if plain => self.confirm_save_as_utf8(),
                 KeyCode::Char('n' | 'N') if plain => self.cancel_lossy_save(),
                 KeyCode::Enter | KeyCode::Esc => self.cancel_lossy_save(),
                 _ => {}
@@ -1192,6 +1289,12 @@ impl App {
             }
             return Ok(());
         }
+        // A popup keeps its own Esc. Otherwise the current workspace
+        // stays usable while it is waiting on an incoming folder (#3121).
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() && self.cancel_workspace_load() {
+            self.status = String::from("Workspace load cancelled");
+            return Ok(());
+        }
         // History scrubber (#371): arrows step, Home returns to the working
         // tree, Esc closes.
         //
@@ -1322,16 +1425,28 @@ impl App {
             self.open_shortcuts_modal();
             return Ok(());
         }
-        if key.code == KeyCode::F(8) && key.modifiers == KeyModifiers::SHIFT {
-            self.toggle_screencast_mode();
-            return Ok(());
-        }
-        if matches!(key.code, KeyCode::F(8)) {
-            self.perf.toggle();
-            return Ok(());
+        if key.code == KeyCode::F(8) {
+            use crate::widgets::command_palette::Command;
+            let command = match key.modifiers {
+                KeyModifiers::NONE => Some(Command::GoToNextProblem),
+                KeyModifiers::SHIFT => Some(Command::GoToPrevProblem),
+                KeyModifiers::ALT => Some(Command::GoToNextProblemInFile),
+                mods if mods == KeyModifiers::ALT | KeyModifiers::SHIFT => {
+                    Some(Command::GoToPrevProblemInFile)
+                }
+                mods if mods == KeyModifiers::CONTROL | KeyModifiers::SHIFT => {
+                    Some(Command::ToggleScreencastMode)
+                }
+                _ => None,
+            };
+            if let Some(cmd) = command {
+                self.run_command(cmd);
+                return Ok(());
+            }
         }
         // Debugger chords (VS Code defaults). F5 start/continue, Shift+F5 stop,
-        // Shift+Cmd+F5 restart, Ctrl+F5 attach to a Python process, F9 toggle
+        // Shift+Cmd+F5 restart, Alt+F5 run without debugging,
+        // Ctrl+F5 attach to a Python process, F9 toggle
         // breakpoint, F10 step over, F11/Shift+F11 step in/out. Cmd is SUPER on
         // macOS, Ctrl on Linux/Termux.
         //
@@ -1345,11 +1460,18 @@ impl App {
             && matches!(self.bottom_panel_tab, BottomPanelTab::Terminal)
             && self.debug.sessions.is_empty()
             && key.modifiers.is_empty();
+        if self.web_preview_focused() && !self.popup_open() && web_preview::is_browser_shortcut(key)
+        {
+            self.web_preview_key(key);
+            return Ok(());
+        }
         if matches!(key.code, KeyCode::F(5)) && !terminal_owns_fkeys {
             let shift = key.modifiers.contains(KeyModifiers::SHIFT);
             let cmd = key.modifiers.contains(KeyModifiers::SUPER)
                 || key.modifiers.contains(KeyModifiers::CONTROL);
-            if shift && cmd {
+            if key.modifiers == KeyModifiers::ALT {
+                self.debug_run_without_debugging();
+            } else if shift && cmd {
                 self.debug_restart();
             } else if key.modifiers.contains(KeyModifiers::CONTROL)
                 && !shift
@@ -1403,6 +1525,10 @@ impl App {
             }
             return Ok(());
         }
+        if is_jump_to_cursor_key(key) && !terminal_owns_fkeys {
+            self.debug_jump_to_cursor();
+            return Ok(());
+        }
         if is_run_to_cursor_key(key) && !terminal_owns_fkeys {
             self.debug_run_to_cursor();
             return Ok(());
@@ -1433,6 +1559,7 @@ impl App {
         // except in a focused shell and the vim-mode editor (`ctrl_k_leads`).
         if is_cmd_k_leader_key(key, self.ctrl_k_leads_here()) {
             self.cmd_k_leader = Some(CmdKLeader {
+                key: crate::keymap::Chord::from_event(key),
                 at: std::time::Instant::now(),
                 label: screencast::key_label(key, cfg!(target_os = "macos"))
                     .unwrap_or_else(|| String::from("Cmd+K")),
@@ -1576,6 +1703,18 @@ impl App {
         if self.is_explorer_focused() && self.handle_explorer_shortcut(key) {
             return Ok(());
         }
+        // File: Open Recent… (`Ctrl+R`, #1498): VS Code's chord, yielding to
+        // Explorer rename (handled above), a focused terminal's shell history
+        // search, Search input, and Vim Normal mode redo.
+        let search_focused = self.focus == Pane::Tree && self.sidebar_view == SidebarView::Search;
+        if is_open_recent_key(key)
+            && self.focus != Pane::Terminal
+            && !search_focused
+            && !(self.vim.enabled && self.focus == Pane::Editor)
+        {
+            self.open_recent_picker();
+            return Ok(());
+        }
         if is_search_jump_key(key) {
             // Jumping to global Search supersedes the in-file find: tear the
             // local find bar down first, otherwise its overlay keeps painting
@@ -1681,7 +1820,7 @@ impl App {
         let terminal_owns_ctrl = self.focus == Pane::Terminal
             && matches!(self.bottom_panel_tab, BottomPanelTab::Terminal)
             && key.modifiers == KeyModifiers::CONTROL;
-        if is_sidebar_toggle_key(key) && !terminal_owns_ctrl {
+        if is_sidebar_toggle_key(key) && !terminal_owns_ctrl && !self.vim_owns_ctrl_key(key) {
             self.toggle_side_bar();
             return Ok(());
         }
@@ -1713,25 +1852,8 @@ impl App {
                 // lands (a keystroke now would race the owner's canonical
                 // text). One gate at the dispatch covers every editor edit
                 // path; the window is the bootstrap round-trip.
-                if let Some(session) = self.collab.session.as_ref()
-                    && let Some(file) = self
-                        .editor
-                        .path
-                        .as_ref()
-                        .and_then(|p| collab_file_key(&self.tree.root, p))
-                {
-                    if session.is_bootstrapping(&file) {
-                        self.status = format!("{file}: joining the shared session, one moment");
-                        return Ok(());
-                    }
-                    // Same gate for a not-yet-attached pane of a LIVE file
-                    // (a fresh split or reopen holding stale disk text): a
-                    // keystroke absorbed now would be silently wiped when
-                    // the attach pass seeds the pane one tick later.
-                    if session.is_live(&file) && self.editor.collab_doc_gen == 0 {
-                        self.status = format!("{file}: syncing this pane, one moment");
-                        return Ok(());
-                    }
+                if self.editor_blocked_by_collab() {
+                    return Ok(());
                 }
                 // Settle edits that landed since the last pass first (an
                 // LSP rename or quick fix applied to the file's tab): with
@@ -1759,6 +1881,76 @@ impl App {
             },
         }
         Ok(())
+    }
+
+    /// True while `path` is a shared collaboration file whose bootstrap or
+    /// buffer attachment (`collab_doc_gen == 0`) has not completed yet.
+    pub(super) fn buffer_blocked_by_collab(&mut self, path: &Path, collab_doc_gen: u64) -> bool {
+        if let Some(session) = self.collab.session.as_ref()
+            && let Some(file) = collab_file_key(&self.tree.root, path)
+        {
+            if session.is_bootstrapping(&file) {
+                self.status = format!("{file}: joining the shared session, one moment");
+                return true;
+            }
+            // Same gate for a not-yet-attached pane of a LIVE file
+            // (a fresh split or reopen holding stale disk text): a
+            // keystroke absorbed now would be silently wiped when
+            // the attach pass seeds the pane one tick later.
+            if session.is_live(&file) && collab_doc_gen == 0 {
+                self.status = format!("{file}: syncing this pane, one moment");
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True while the active editor holds a shared file whose collaboration
+    /// bootstrap or pane attachment has not completed yet. Updates
+    /// `self.status` so keyboard, menu and palette edits refuse uniformly.
+    /// For a diff tab (whose own `collab_doc_gen` always stays 0), resolve the
+    /// readiness check against the backing right-side text buffer.
+    pub(super) fn editor_blocked_by_collab(&mut self) -> bool {
+        if let Some(diff) = self.editor.diff.as_ref() {
+            let right_path = diff.right_path.clone();
+            if let Ok(Some((group, tab))) = self.right_tab() {
+                let doc_gen = self
+                    .editor_layout
+                    .all_groups(&self.editor)
+                    .nth(group)
+                    .map(|tabs| tabs.editors[tab].collab_doc_gen)
+                    .unwrap_or(0);
+                return self.buffer_blocked_by_collab(&right_path, doc_gen);
+            }
+            // No backing text tab yet: block immediately during bootstrap; for
+            // a live file, let `edit_right` open the backing tab so collab can
+            // attach it while `edit_right` itself refuses unattached edits.
+            if let Some(session) = self.collab.session.as_ref()
+                && let Some(file) = collab_file_key(&self.tree.root, &right_path)
+                && session.is_bootstrapping(&file)
+            {
+                self.status = format!("{file}: joining the shared session, one moment");
+                return true;
+            }
+            return false;
+        }
+        let Some(path) = self.editor.path.clone() else {
+            return false;
+        };
+        let doc_gen = self.editor.collab_doc_gen;
+        self.buffer_blocked_by_collab(&path, doc_gen)
+    }
+
+    /// True while a history scrubber view is on screen so palette, menu and
+    /// shortcut edits refuse to mutate the hidden live buffer.
+    pub(super) fn editor_blocked_by_history(&mut self) -> bool {
+        if self.scrub.view.is_some() {
+            self.status = String::from(
+                "Looking at history - Esc returns to your working tree before editing",
+            );
+            return true;
+        }
+        false
     }
 }
 
@@ -2063,6 +2255,10 @@ pub(super) fn is_terminal_find_key(key: KeyEvent) -> bool {
 /// Linux kitty-protocol terminals report Ctrl+Alt+F as ALT|CONTROL.
 /// Shift excluded: `Cmd+Opt+Shift+F` is Format Document.
 pub(super) fn is_editor_replace_key(key: KeyEvent) -> bool {
+    // A terminal that reports Backspace as a named key keeps it.
+    if !cfg!(target_os = "macos") && editor_ctrl(key, 'h') {
+        return true;
+    }
     let KeyCode::Char(c) = key.code else {
         return false;
     };
@@ -2073,6 +2269,14 @@ pub(super) fn is_editor_replace_key(key: KeyEvent) -> bool {
         return false;
     }
     key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::SUPER)
+}
+
+/// VS Code-style `Ctrl+R`: open **File: Open Recent…** (#1498). Bare
+/// `Control` only (no Shift / Alt / Super), matching VS Code on both macOS
+/// and Linux, and yielded to Explorer rename, Terminal shell history, Search,
+/// and Vim Normal mode redo at the dispatch site.
+pub(super) fn is_open_recent_key(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('r' | 'R')) && key.modifiers == KeyModifiers::CONTROL
 }
 
 /// VS Code-style `Cmd+P` / `Ctrl+P`: open the Quick Open file finder.
@@ -2283,8 +2487,7 @@ pub(super) fn align_command_for(key: KeyEvent) -> Option<crate::widgets::command
 /// `Ctrl+Z` counts on every platform, as the Make Root chords do (#1294):
 /// xterm, GNOME Terminal, Konsole and tmux never deliver Super, and this
 /// predicate only runs while the Explorer is focused, so a `Ctrl+Z` here is
-/// never a shell's suspend or the editor's undo. The Explorer has no undo
-/// of its own to clash with.
+/// never a shell's suspend or the editor's undo.
 /// SHIFT is rejected because `Cmd+Shift+Z` is the reserved redo chord.
 /// Editor-pane `Cmd+Z` is untouched: this predicate is only consulted from
 /// `handle_explorer_shortcut`, which runs solely when the Explorer is
@@ -2297,6 +2500,21 @@ pub(super) fn is_tree_zoxide_jump_key(key: KeyEvent) -> bool {
         return false;
     }
     if key.modifiers.contains(KeyModifiers::SHIFT) || key.modifiers.contains(KeyModifiers::ALT) {
+        return false;
+    }
+    key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::SUPER)
+}
+
+/// Explorer-pane shortcut: `Cmd+Shift+Z` / `Ctrl+Shift+Z` — redo the last
+/// undone Explorer file operation (#984).
+pub(super) fn is_tree_redo_key(key: KeyEvent) -> bool {
+    let KeyCode::Char(c) = key.code else {
+        return false;
+    };
+    if !c.eq_ignore_ascii_case(&'z') {
+        return false;
+    }
+    if !key.modifiers.contains(KeyModifiers::SHIFT) || key.modifiers.contains(KeyModifiers::ALT) {
         return false;
     }
     key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::SUPER)
@@ -2784,21 +3002,55 @@ pub(super) fn is_navigate_forward_key(key: KeyEvent) -> bool {
         && !key.modifiers.contains(KeyModifiers::ALT)
 }
 
-/// `Ctrl+T`: Transpose Characters around the Cursor (VS Code's
-/// `editor.action.transpose`). A raw control byte, so it needs no iTerm2 /
-/// Ghostty forwarder; the editor intercepts it only when focused, leaving the
-/// shell's own `Ctrl+T` intact when the terminal is focused.
-pub(super) fn is_transpose_key(key: KeyEvent) -> bool {
-    let KeyCode::Char(c) = key.code else {
-        return false;
-    };
-    if !c.eq_ignore_ascii_case(&'t') {
-        return false;
+/// Exact editor control chords. Leave Shift, Alt and Super combinations
+/// to their own commands and named keys (such as Backspace) alone.
+pub(super) fn editor_ctrl(key: KeyEvent, letter: char) -> bool {
+    key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&letter))
+}
+
+/// Crossterm decodes the legacy byte 0x08 as Ctrl+H even on a tty
+/// configured with `stty erase ^H`. Only consult the tty for that one
+/// ambiguous event. Enhanced keyboards report Backspace separately.
+pub(super) fn editor_erase_key(key: KeyEvent, enhanced: bool) -> KeyEvent {
+    if cfg!(target_os = "macos") || enhanced || !editor_ctrl(key, 'h') {
+        return key;
     }
-    key.modifiers.contains(KeyModifiers::CONTROL)
-        && !key.modifiers.contains(KeyModifiers::SUPER)
-        && !key.modifiers.contains(KeyModifiers::ALT)
-        && !key.modifiers.contains(KeyModifiers::SHIFT)
+    #[cfg(unix)]
+    let verase = {
+        let mut tty = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: tcgetattr initializes tty on success. Only read it then.
+        (unsafe { libc::tcgetattr(libc::STDIN_FILENO, tty.as_mut_ptr()) } == 0)
+            .then(|| unsafe { tty.assume_init() }.c_cc[libc::VERASE])
+    };
+    #[cfg(not(unix))]
+    let verase = None;
+    editor_erase_key_for_verase(key, enhanced, verase)
+}
+
+pub(super) fn editor_erase_key_for_verase(
+    key: KeyEvent,
+    enhanced: bool,
+    verase: Option<u8>,
+) -> KeyEvent {
+    if !cfg!(target_os = "macos") && !enhanced && editor_ctrl(key, 'h') && verase == Some(0x08) {
+        return KeyEvent {
+            code: KeyCode::Backspace,
+            modifiers: KeyModifiers::NONE,
+            ..key
+        };
+    }
+    key
+}
+
+/// Ctrl+T opens workspace symbols off macOS. Keep transpose available on
+/// Alt+T there without consuming any shell input.
+pub(super) fn is_transpose_key(key: KeyEvent) -> bool {
+    if cfg!(target_os = "macos") {
+        editor_ctrl(key, 't')
+    } else {
+        key.modifiers == KeyModifiers::ALT && matches!(key.code, KeyCode::Char('t' | 'T'))
+    }
 }
 
 /// `Cmd+Opt+Shift+S`: Convert Indentation to Spaces
@@ -3234,11 +3486,12 @@ pub(super) fn is_rebindable_chord(key: KeyEvent) -> bool {
 }
 
 /// Whether a key should keep an active snippet tab-stop session alive: plain
-/// typing (an unmodified char), Backspace, and Tab (which advances the session).
-/// Every other key ends it so Tab reverts to indenting.
+/// typing (an unmodified char), Backspace, Delete, and Tab (which advances the
+/// session). Every other key ends it so Tab reverts to indenting.
 pub(super) fn snippet_key_continues(key: KeyEvent) -> bool {
     match key.code {
-        KeyCode::Tab | KeyCode::Backspace => true,
+        KeyCode::Tab => key.modifiers.is_empty(),
+        KeyCode::Backspace | KeyCode::Delete => key.modifiers.is_empty(),
         KeyCode::Char(_) => !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER),
@@ -3384,6 +3637,9 @@ pub(super) fn is_editor_undo_key(key: KeyEvent) -> bool {
 /// Redo: `Shift+Cmd+Z` / `Shift+Ctrl+Z` (VS Code's default). `Cmd+Y` is not a
 /// redo alias here because it is already the `Cmd+y y` yank-line leader.
 pub(super) fn is_editor_redo_key(key: KeyEvent) -> bool {
+    if !cfg!(target_os = "macos") && editor_ctrl(key, 'y') {
+        return true;
+    }
     let KeyCode::Char(c) = key.code else {
         return false;
     };
@@ -3522,6 +3778,11 @@ pub(super) fn is_show_context_menu_key(key: KeyEvent) -> bool {
     }
 }
 
+/// Move execution directly to the caret, Visual Studio's Set Next Statement (#1403).
+pub(super) fn is_jump_to_cursor_key(key: KeyEvent) -> bool {
+    key.code == KeyCode::F(10) && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+}
+
 /// Debug: Run to Cursor, `Ctrl+F10` (#611), Visual Studio's binding. Checked
 /// before the bare F10 step-over, which accepts any modifier.
 pub(super) fn is_run_to_cursor_key(key: KeyEvent) -> bool {
@@ -3599,30 +3860,6 @@ pub(super) fn is_vim_toggle_key(key: KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E'))
         && key.modifiers.contains(KeyModifiers::SUPER)
         && !key.modifiers.contains(KeyModifiers::SHIFT)
-}
-
-pub(super) fn is_editor_line_home_key(key: KeyEvent) -> bool {
-    let KeyCode::Char(c) = key.code else {
-        return false;
-    };
-    if !c.eq_ignore_ascii_case(&'a') {
-        return false;
-    }
-    key.modifiers.contains(KeyModifiers::CONTROL)
-        && !key.modifiers.contains(KeyModifiers::SUPER)
-        && !key.modifiers.contains(KeyModifiers::ALT)
-}
-
-pub(super) fn is_editor_line_end_key(key: KeyEvent) -> bool {
-    let KeyCode::Char(c) = key.code else {
-        return false;
-    };
-    if !c.eq_ignore_ascii_case(&'e') {
-        return false;
-    }
-    key.modifiers.contains(KeyModifiers::CONTROL)
-        && !key.modifiers.contains(KeyModifiers::SUPER)
-        && !key.modifiers.contains(KeyModifiers::ALT)
 }
 
 pub(super) fn is_editor_kill_to_eol_key(key: KeyEvent) -> bool {
@@ -3709,6 +3946,44 @@ pub(super) fn jump_to_tab_index(key: KeyEvent) -> Option<usize> {
         return None;
     }
     Some((d - 1) as usize)
+}
+
+/// The Latin key under a Russian (ЙЦУКЕН) letter: the same physical key on
+/// the US layout.
+fn latin_under_russian(c: char) -> Option<char> {
+    const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбюё";
+    const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
+    let lower = c.to_lowercase().next()?;
+    let at = RU.chars().position(|r| r == lower)?;
+    let latin = EN.chars().nth(at)?;
+    Some(if c != lower {
+        latin.to_ascii_uppercase()
+    } else {
+        latin
+    })
+}
+
+/// `key` as the US layout would have sent it, for a Russian layout that sends
+/// the Cyrillic letter even with Ctrl, Alt or Cmd held, so `Ctrl+л` is
+/// `Ctrl+k`. A bare letter is left alone (it is text) unless it answers a
+/// `Cmd+K` leader, whose second key is a command key whatever the layout.
+pub(super) fn latin_for_layout(key: KeyEvent, second_of_chord: bool) -> KeyEvent {
+    let KeyCode::Char(c) = key.code else {
+        return key;
+    };
+    let held = key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+    if !(held || second_of_chord) {
+        return key;
+    }
+    match latin_under_russian(c) {
+        Some(latin) => KeyEvent {
+            code: KeyCode::Char(latin),
+            ..key
+        },
+        None => key,
+    }
 }
 
 /// `key` as VS Code means it on a terminal without the kitty keyboard

@@ -368,6 +368,7 @@ impl App {
             label: format!("Note on line {}", self.editor.cursor_row + 1),
             buffer: String::new(),
             caret: usize::MAX,
+            anchor: None,
             kind: PromptKind::StickyNote,
             target_dir: self.tree.root.clone(),
             error: None,
@@ -494,6 +495,7 @@ impl App {
             label: format!("Comment on {rel}:{}", self.editor.cursor_row + 1),
             buffer: String::new(),
             caret: usize::MAX,
+            anchor: None,
             kind: PromptKind::ReviewComment,
             // Carries the repo-relative path, so the comment lands on the
             // file it was asked about.
@@ -1600,7 +1602,7 @@ impl App {
                     label: String::from("Another pull request by number or URL…"),
                 });
                 self.status.clear();
-                self.list_picker = Some(ListPicker::new(
+                self.replace_list_picker(ListPicker::new(
                     ListPurpose::ReviewPullRequest,
                     String::from("Review Pull Request"),
                     rows,
@@ -1813,11 +1815,8 @@ impl App {
                     }
                     None => {}
                 }
-                if !self.roots.iter().any(|r| r == fresh.path) {
-                    self.add_workspace_folder(fresh.path.clone());
-                }
                 let short: String = fresh.oid.chars().take(8).collect();
-                self.status = if fresh.created {
+                let message = if fresh.created {
                     format!(
                         "PR #{number} checked out at {short} in {} — leaving review removes it if nothing changed",
                         fresh.path.display()
@@ -1828,6 +1827,15 @@ impl App {
                         fresh.path.display()
                     )
                 };
+                if self.roots.iter().any(|r| r == fresh.path) {
+                    self.status = message;
+                } else {
+                    self.load_workspace(
+                        workspace_load::Request::Add(fresh.path.clone()),
+                        true,
+                        Some(Box::new(move |app| app.status = message)),
+                    );
+                }
                 self.review.pr_checkout = Some(fresh);
             }
             Err(why) => self.status = format!("Could not check out PR #{number}: {why}"),
@@ -1843,6 +1851,11 @@ impl App {
         let PrCheckout {
             path, oid, created, ..
         } = checkout;
+        if matches!(self.workspace_load.as_ref().map(|load| &load.request),
+            Some(workspace_load::Request::Add(p)) if p == &path)
+        {
+            self.cancel_workspace_load();
+        }
         if !path.exists() {
             return String::from("its checkout is already gone");
         }

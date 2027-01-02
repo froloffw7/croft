@@ -2,6 +2,7 @@
 //! fixes, delete, drag targets), Explorer sections, workspace folders and
 //! .code-workspace files, re-rooting, file watching and outside changes, zoxide jump.
 
+use super::workspace_load::Request as WorkspaceRequest;
 use super::*;
 use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 
@@ -180,6 +181,33 @@ pub(super) fn build_tree_context_menu_items_with(
         } else {
             vec![p.clone()]
         };
+        let single_file_target = paths_for_action
+            .first()
+            .filter(|_| paths_for_action.len() == 1)
+            .filter(|pp| pp.is_file());
+        let single_folder_target: Option<&PathBuf> = paths_for_action
+            .first()
+            .filter(|_| paths_for_action.len() == 1)
+            .filter(|_| node.map(|n| n.is_dir).unwrap_or(false))
+            .filter(|pp| pp.as_path() != root);
+        if let Some(file) = single_file_target {
+            items.push((
+                String::from("Open to the Side"),
+                MenuAction::OpenToSide(file.clone()),
+            ));
+        }
+        if let Some(folder) = single_folder_target {
+            items.push((
+                String::from("Find in Folder\u{2026}"),
+                MenuAction::FindInFolder(folder.clone()),
+            ));
+        }
+        if paths_for_action.len() == 1 {
+            items.push((
+                String::from("Open in Integrated Terminal"),
+                MenuAction::OpenInTerminal(target_dir.to_path_buf()),
+            ));
+        }
         items.push((
             String::from("Cut"),
             MenuAction::Cut(paths_for_action.clone()),
@@ -195,13 +223,34 @@ pub(super) fn build_tree_context_menu_items_with(
             ));
         }
         if paths_for_action.len() == 1 {
+            items.push((
+                String::from("Copy Path"),
+                MenuAction::CopyTabPath(p.clone()),
+            ));
+            items.push((
+                String::from("Copy Relative Path"),
+                MenuAction::CopyTabRelativePath(p.clone()),
+            ));
+        } else {
+            items.push((
+                String::from("Copy Path"),
+                MenuAction::CopyExplorerPaths {
+                    paths: paths_for_action.clone(),
+                    relative: false,
+                },
+            ));
+            items.push((
+                String::from("Copy Relative Path"),
+                MenuAction::CopyExplorerPaths {
+                    paths: paths_for_action.clone(),
+                    relative: true,
+                },
+            ));
+        }
+        if paths_for_action.len() == 1 {
             items.push((String::from("Rename"), MenuAction::Rename(p.clone())));
         }
         // Compare actions only make sense for a single regular file.
-        let single_file_target = paths_for_action
-            .first()
-            .filter(|_| paths_for_action.len() == 1)
-            .filter(|pp| pp.is_file());
         if let Some(file) = single_file_target {
             // An installed viewer for this file kind (#465): `Open in csvlens`
             // on a .csv, once the csvlens extension has been added.
@@ -246,11 +295,6 @@ pub(super) fn build_tree_context_menu_items_with(
         // "Make root" appears only for non-root folders. Re-roots the
         // workspace at the clicked folder so the user can dive into a
         // nested git repo without relaunching croft.
-        let single_folder_target: Option<&PathBuf> = paths_for_action
-            .first()
-            .filter(|_| paths_for_action.len() == 1)
-            .filter(|_| node.map(|n| n.is_dir).unwrap_or(false))
-            .filter(|pp| pp.as_path() != root);
         if let Some(folder) = single_folder_target {
             items.push((
                 String::from("Make root"),
@@ -277,6 +321,23 @@ pub(super) fn build_tree_context_menu_items_with(
             String::from("New Folder"),
             MenuAction::Create(CreateKind::Folder),
         ));
+        if let Some(n) = node {
+            items.extend([
+                (
+                    "Find in Folder…".into(),
+                    MenuAction::FindInFolder(n.path.clone()),
+                ),
+                (
+                    "Open in Integrated Terminal".into(),
+                    MenuAction::OpenInTerminal(n.path.clone()),
+                ),
+                ("Copy Path".into(), MenuAction::CopyTabPath(n.path.clone())),
+                (
+                    "Copy Relative Path".into(),
+                    MenuAction::CopyTabRelativePath(n.path.clone()),
+                ),
+            ]);
+        }
         // Root section rows (multi-root, #147): grow the folder set from
         // any root row; drop a SECONDARY root from its own row. The
         // primary is the launch identity — Make Root changes it, never a
@@ -303,25 +364,27 @@ pub(super) fn build_tree_context_menu_items_with(
     items
 }
 
-/// Insert "Reveal in Finder" into a freshly-built tree context menu, but only
-/// when the action can actually do something: `enabled` is true (a local macOS
-/// session) and a concrete entry was clicked (`clicked`). On a remote SSH
-/// session croft runs on the headless host where there is no Finder, so the
-/// item is omitted entirely rather than shown as a dead no-op, keeping the
-/// local and remote menus honest. The entry lands directly beneath the New
-/// File / New Folder block to mirror VS Code's top "reveal" placement.
-pub(super) fn maybe_add_reveal_in_finder(
+/// Insert "Reveal in Finder" (macOS) or "Open Containing Folder" (Linux) into
+/// a freshly-built tree context menu when running locally and a concrete entry
+/// was clicked (#1028). On remote SSH sessions the entry is withheld so the
+/// menu never advertises a dead local host bridge.
+pub(super) fn maybe_add_reveal_in_file_manager(
     items: &mut Vec<(String, MenuAction)>,
     clicked: Option<&Path>,
-    enabled: bool,
+    local: bool,
+    macos: bool,
+    linux: bool,
 ) {
-    let Some(path) = clicked.filter(|_| enabled) else {
+    let label = if local && macos {
+        "Reveal in Finder"
+    } else if local && linux {
+        "Open Containing Folder"
+    } else {
         return;
     };
-    // Insert directly after the leading New File / New Folder block: find the
-    // first non-Create entry and slot in ahead of it. Deriving the position
-    // this way (rather than a literal index) keeps the placement correct even
-    // if the Create block grows or the empty-area menu shape changes.
+    let Some(path) = clicked else {
+        return;
+    };
     let pos = items
         .iter()
         .position(|(_, a)| !matches!(a, MenuAction::Create(_)))
@@ -329,7 +392,7 @@ pub(super) fn maybe_add_reveal_in_finder(
     items.insert(
         pos,
         (
-            String::from("Reveal in Finder"),
+            String::from(label),
             MenuAction::RevealInFinder(path.to_path_buf()),
         ),
     );
@@ -349,6 +412,10 @@ pub(super) fn zoxide_jump_status(jump: &crate::widgets::zoxide_jump::ZoxideJump)
     format!("Jump: {}", msg.lines().next().unwrap_or_default())
 }
 
+/// What a TIMELINE lookup brings back: the file, the canonical target its rows
+/// are for (`None` when a link in it moved on during the lookup), and the rows.
+pub(super) type TimelineFetched = (PathBuf, Option<PathBuf>, Vec<crate::git::FileHistoryEntry>);
+
 impl App {
     /// The Explorer's right-click menu (see [`build_tree_context_menu_items`]),
     /// with the viewer row read from the extensions under the app's config
@@ -361,7 +428,7 @@ impl App {
         selection: &[PathBuf],
         target_dir: &Path,
     ) -> Vec<(String, MenuAction)> {
-        build_tree_context_menu_items_with(
+        let mut items = build_tree_context_menu_items_with(
             node,
             &self.tree.root,
             selection,
@@ -376,11 +443,18 @@ impl App {
                 )
                 .map(|v| (v.label.clone(), v.key()))
             },
-        )
+        );
+        if let Some(label) = self.explorer_undo.undo_label() {
+            items.push((format!("Undo {label}"), MenuAction::ExplorerUndo));
+        }
+        if let Some(label) = self.explorer_undo.redo_label() {
+            items.push((format!("Redo {label}"), MenuAction::ExplorerRedo));
+        }
+        items
     }
 
-    /// What the poll stats for open tabs: each tab's file, and for a SQLite
-    /// tab its write-ahead log too, where a WAL-mode app's commits land
+    /// What the poll stats for open tabs: each tab's file, and for an
+    /// extension's tables, a SQLite file's write-ahead log too, where a WAL-mode app's commits land
     /// while the database file stays untouched (#1643). The log may not
     /// exist yet; its appearing is a change like any other.
     pub(super) fn polled_open_file_paths(&self) -> Vec<PathBuf> {
@@ -389,11 +463,7 @@ impl App {
             .editor_layout
             .all_groups(&self.editor)
             .flat_map(|g| g.editors.iter())
-            .filter(|e| {
-                e.sheet
-                    .as_ref()
-                    .is_some_and(|s| s.kind == crate::sheet::SheetKind::Sqlite)
-            })
+            .filter(|e| e.sheet.as_ref().is_some_and(|s| s.kind.paged()))
             .filter_map(|e| {
                 e.path
                     .as_deref()
@@ -413,6 +483,21 @@ impl App {
                 .cloned(),
         );
         paths
+    }
+
+    /// Ancestor `.editorconfig` paths for open tabs, polled separately from
+    /// open files so ordinary file reloads never wipe pending config diffs
+    /// and startup skips statting them before the first frame (#992).
+    pub(super) fn polled_editorconfig_paths(&self) -> Vec<PathBuf> {
+        let mut editorconfigs = std::collections::BTreeSet::new();
+        for p in self.open_tab_paths() {
+            for dir in p.ancestors().skip(1) {
+                if !editorconfigs.insert(dir.join(".editorconfig")) {
+                    break;
+                }
+            }
+        }
+        editorconfigs.into_iter().collect()
     }
 
     /// Every file backing an open tab, across all editor groups. The poll
@@ -606,12 +691,16 @@ impl App {
             return false;
         }
         let open_paths = self.polled_open_file_paths();
-        let poll = self.fs_watch.poll(&mut self.tree, &open_paths);
+        let ec_paths = self.polled_editorconfig_paths();
+        let poll = self.fs_watch.poll(&mut self.tree, &open_paths, &ec_paths);
         // Any directory change can also be a write to a file open in some
         // tab (background or active), so sweep all tabs whenever the poll
         // saw activity, not only when the active file's own stat moved.
         if poll.open_file_changed || poll.dirs_changed {
             self.reload_open_file_after_external_change();
+        }
+        if poll.editorconfig_changed {
+            self.refresh_open_tabs_editorconfig();
         }
         if poll.dirs_changed {
             self.refresh_git_status_debounced();
@@ -663,6 +752,55 @@ impl App {
         changed
     }
 
+    /// Resolve queued Explorer symlink targets off the UI thread (#985) so a
+    /// link to a slow or unavailable mount never stalls startup or frame draws.
+    /// Waits for `startup_gate` before starting filesystem I/O so the first
+    /// frame renders unhindered.
+    pub(super) fn spawn_tree_symlink_probe(paths: Vec<PathBuf>) -> Option<TreeSymlinkRx> {
+        if paths.is_empty() {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name(String::from("croft-tree-links"))
+            .spawn(move || {
+                crate::startup_gate::wait();
+                let resolved: Vec<(PathBuf, Option<bool>)> = paths
+                    .into_iter()
+                    .map(|path| {
+                        let is_dir = std::fs::metadata(&path).ok().map(|m| m.is_dir());
+                        (path, is_dir)
+                    })
+                    .collect();
+                let _ = tx.send(resolved);
+                crate::idle_wait::notify();
+            });
+        Some(rx)
+    }
+
+    /// Apply any completed off-thread Explorer symlink target probes and start
+    /// a follow-up batch if expanding or refreshing queued additional links.
+    fn poll_tree_symlink_targets(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = self.tree_symlink_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(resolved) => {
+                    self.tree_symlink_rx = None;
+                    changed |= self.tree.apply_symlink_targets(&resolved);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.tree_symlink_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.tree_symlink_rx.is_none() && self.tree.has_pending_symlinks() {
+            self.tree_symlink_rx =
+                Self::spawn_tree_symlink_probe(self.tree.take_pending_symlinks());
+        }
+        changed
+    }
+
     /// Keep the Explorer's non-OUTLINE stacked sub-views current: re-project the
     /// OPEN EDITORS list from the tabs, kick off the TIMELINE / DEPENDENCIES
     /// background fetches when their input (active file / workspace root) changed,
@@ -671,7 +809,7 @@ impl App {
     /// `cargo metadata`) runs on spawned threads — never on this tick.
     #[inline(never)]
     pub(super) fn sync_explorer_panels(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_tree_symlink_targets();
 
         // --- OPEN EDITORS: a pure projection of the focused group's tabs,
         // rebuilt only when what the rows are made of changed (#2062). ---
@@ -733,12 +871,21 @@ impl App {
                                 // history only exists inside the workspace, but
                                 // snapshots are path-keyed and repo-free, so a
                                 // file outside the root still lists its versions.
+                                let resolved = crate::history::resolved_path(&abs);
                                 let commits = rel
                                     .map(|rel| crate::git::file_history(&root, &rel, 50))
                                     .unwrap_or_default();
-                                let snaps = crate::history::entries_in(&history_root, &abs);
+                                let snaps = crate::history::entries_in_resolved(
+                                    &history_root,
+                                    &abs,
+                                    &resolved,
+                                );
                                 let entries = crate::history::merged_timeline(commits, &snaps, now);
-                                (path, entries)
+                                // A link that moved on meanwhile is listed
+                                // again. Asked here, as the first frame can
+                                // wait for neither (#983).
+                                let settled = crate::history::resolved_path(&abs) == resolved;
+                                (path, settled.then_some(resolved), entries)
                             },
                         );
                         // A lookup still running, for this file or the one
@@ -747,6 +894,7 @@ impl App {
                             Ok(job) => self.timeline_fetch = Some(job),
                             Err(e) => {
                                 self.timeline_fetch = None;
+                                self.timeline_target = None;
                                 self.timeline.set_failed();
                                 self.status = format!("Could not load the file's history: {e}");
                             }
@@ -756,6 +904,7 @@ impl App {
                 None => {
                     if self.timeline_fetched.is_some() {
                         self.timeline_fetched = None;
+                        self.timeline_target = None;
                         self.timeline_fetch = None;
                         self.timeline.clear();
                         changed = true;
@@ -770,7 +919,13 @@ impl App {
                 continue;
             }
             match hit {
-                Some((path, line)) => self.go_to_definition(path, line, 0),
+                Some((path, line)) => {
+                    self.go_to_definition(path, line, 0);
+                    if let Some(reason) = self.testing.failure_reason(&name) {
+                        self.status =
+                            format!("Failed {}: {reason}", crate::testing::leaf_name(&name));
+                    }
+                }
                 None => self.status = format!("No source found for test {name}"),
             }
             changed = true;
@@ -781,8 +936,12 @@ impl App {
         // look at its history again, which now holds the snapshot and who
         // typed each line of it (#2925).
         while let Ok(path) = self.history_done_rx.try_recv() {
-            if self.editor.path.as_deref() == Some(path.as_path()) {
+            if self.editor.path.as_deref().is_some_and(|active| {
+                active == path.as_path()
+                    || crate::history::resolved_path(active) == crate::history::resolved_path(&path)
+            }) {
                 self.timeline_fetched = None;
+                self.timeline_target = None;
                 changed = true;
             }
             for ed in self
@@ -856,13 +1015,22 @@ impl App {
         if let Some(reply) = settled {
             self.timeline_fetch = None;
             match reply {
-                Some((path, entries)) => {
-                    if self.editor.path.as_deref() == Some(path.as_path()) {
+                Some((path, resolved, entries)) => {
+                    if self.editor.path.as_deref() == Some(path.as_path())
+                        && let Some(resolved) = resolved
+                    {
+                        self.timeline_target = Some(resolved);
                         self.timeline.set_history(path, entries);
+                        changed = true;
+                    } else if self.editor.path.as_deref() == Some(path.as_path()) {
+                        self.timeline_fetched = None;
+                        self.timeline_target = None;
+                        self.timeline.clear();
                         changed = true;
                     }
                 }
                 None => {
+                    self.timeline_target = None;
                     self.timeline.set_failed();
                     changed = true;
                 }
@@ -1004,6 +1172,7 @@ impl App {
         // Disarm first: every early exit below must leave "Restore Snapshot"
         // pointing at nothing, never at whatever snapshot was viewed before.
         self.history_restore = None;
+        self.history_restore_target = None;
         let rel = match path.strip_prefix(&self.tree.root) {
             Ok(r) => r.to_string_lossy().into_owned(),
             Err(_) => path.display().to_string(),
@@ -1011,9 +1180,38 @@ impl App {
         // A local-history row: diff the snapshot against the working file and
         // remember it so "Restore Snapshot" can write it back.
         if let Some(millis) = crate::history::snapshot_millis(&hash) {
-            let Some(snap_file) =
-                crate::history::snapshot_file_in(&self.history_root, &path, millis)
-            else {
+            let current_target = crate::history::resolved_path(&path);
+            if self.timeline_fetched.as_deref() == Some(path.as_path())
+                && self
+                    .timeline_target
+                    .as_deref()
+                    .is_some_and(|listed| listed != current_target.as_path())
+            {
+                self.timeline_fetched = None;
+                self.timeline_target = None;
+                self.timeline_fetch = None;
+                self.timeline.clear();
+                self.status = String::from("File target changed; refresh TIMELINE");
+                return;
+            }
+            if self.timeline_fetched.as_deref() == Some(path.as_path())
+                && self.timeline_fetch.is_some()
+                && self.timeline_target.is_none()
+            {
+                self.status = String::from("TIMELINE is still refreshing; try again once loaded");
+                return;
+            }
+            // The very snapshot the row was made from, when the row says so.
+            let snap_file = crate::history::snapshot_file_of_row(&self.history_root, &hash)
+                .unwrap_or_else(|| {
+                    crate::history::snapshot_file_in_resolved(
+                        &self.history_root,
+                        &path,
+                        &current_target,
+                        millis,
+                    )
+                });
+            let Some(snap_file) = snap_file else {
                 self.status = String::from("Snapshot no longer available");
                 return;
             };
@@ -1037,7 +1235,10 @@ impl App {
                 return;
             }
             self.tag_open_diff(crate::widgets::diff::DiffSource::FixedLeft { left_text: text });
+            self.history_restore_seats =
+                crate::history::seats_beside(&snap_file).unwrap_or_default();
             self.history_restore = Some((path, millis, content));
+            self.history_restore_target = Some(current_target);
             self.focus_pane(Pane::Editor);
             self.status = format!("Showing {rel} at a local snapshot");
             return;
@@ -1080,10 +1281,25 @@ impl App {
     /// contents back to the file and reload the buffer. Reachable from the
     /// Command Palette once a snapshot diff is open (which records the target).
     pub(super) fn restore_history_snapshot(&mut self) {
-        let Some((file, millis, content)) = self.history_restore.clone() else {
+        let Some((file, _, content)) = self.history_restore.clone() else {
             self.status = String::from("Open a local snapshot from the TIMELINE first");
             return;
         };
+        let current_target = crate::history::resolved_path(&file);
+        if self
+            .history_restore_target
+            .as_deref()
+            .is_some_and(|expected| current_target != expected)
+        {
+            self.history_restore = None;
+            self.history_restore_target = None;
+            self.timeline_fetched = None;
+            self.timeline_target = None;
+            self.timeline_fetch = None;
+            self.timeline.clear();
+            self.status = String::from("Restore cancelled: file target changed");
+            return;
+        }
         // What is on disk now is kept first: it may never have been
         // snapshotted (an agent's write, a checkout), and the restore
         // overwrites it. Refused if it cannot be kept.
@@ -1103,9 +1319,10 @@ impl App {
         // restore records below. No open tab's map can serve instead: a
         // reverted tab has just had its map cleared, and an unreverted one
         // still describes the text the restore replaced. A snapshot with no
-        // sidecar restores every line unknown, which is what it knows.
-        let seats =
-            crate::history::seats_for(&self.history_root, &file, millis).unwrap_or_default();
+        // sidecar restores every line unknown, which is what it knows. They
+        // were read along with the snapshot: by now it may be pruned, and
+        // another one of that time and text have seats of its own (#983).
+        let seats = self.history_restore_seats.clone();
         // If that file is the active tab (the snapshot diff opened it), reload
         // so the editor shows the restored contents and the disk stamp resyncs.
         // `holds_exactly` re-checks rather than assuming the reload landed the
@@ -1191,7 +1408,10 @@ impl App {
         let now_visible = self.explorer_views.toggle(view);
         if now_visible {
             match view {
-                ExplorerView::Timeline => self.timeline_fetched = None,
+                ExplorerView::Timeline => {
+                    self.timeline_fetched = None;
+                    self.timeline_target = None;
+                }
                 ExplorerView::Dependencies => self.invalidate_dependencies(),
                 _ => {}
             }
@@ -1541,9 +1761,11 @@ impl App {
             }
         }
         self.forward_disk_changes_to_lsp(&drain);
+        self.search_files_changed(drain.changed_files.iter().chain(&drain.vanished));
         if drain.dirs_changed {
             self.refresh_git_status_debounced();
             if drain.finder_relevant {
+                self.add_new_files_to_finder_index(drain.created_files.union(&drain.moved_in));
                 self.kick_file_finder_index_rebuild();
             }
         }
@@ -1555,6 +1777,16 @@ impl App {
         // events never get here: `FsWatch::drain` drops them (#898).
         if drain.got_any {
             self.reload_open_file_after_external_change();
+            if drain
+                .changed_files
+                .iter()
+                .chain(&drain.created_files)
+                .chain(&drain.moved_in)
+                .chain(&drain.vanished)
+                .any(|path| path.file_name() == Some(std::ffi::OsStr::new(".editorconfig")))
+            {
+                self.refresh_open_tabs_editorconfig();
+            }
             // An open diff view follows the file the same way a buffer does
             // (#471): an agent rewriting the working file, or a save from a
             // sibling tab, re-diffs it in place.
@@ -1651,6 +1883,27 @@ impl App {
         }
     }
 
+    /// Click and Right preview while the tree keeps the keys. Double-click
+    /// and Enter pin the same tab and hand the keys to its editor or viewer.
+    pub(super) fn open_explorer_file(&mut self, path: &Path, pin: bool) {
+        let result = if pin {
+            self.editor.open_pinned(path)
+        } else {
+            self.editor.open_preview(path)
+        };
+        if let Err(e) = result {
+            self.status = format!("Error: {e}");
+            return;
+        }
+        self.sync_open_file_poll_mtime();
+        self.status = self.editor.status.clone();
+        // The editor otherwise has no visible rows when previewing over a
+        // maximized terminal, even though focus stays in the Explorer.
+        self.terminal_maximized = false;
+        self.explorer_preview_on_move = !pin;
+        self.focus_pane(if pin { Pane::Editor } else { Pane::Tree });
+    }
+
     pub(super) fn handle_tree_key(&mut self, key: KeyEvent) {
         // Delete key (or Cmd+Backspace) trashes every selected node.
         if is_delete_node_key(key) {
@@ -1685,18 +1938,27 @@ impl App {
         }
         let extending = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
-            KeyCode::Up => {
-                if extending {
-                    self.tree.move_up_extend();
-                } else {
-                    self.tree.move_up();
+            KeyCode::Up | KeyCode::Down => {
+                let previous = self.tree.selected;
+                match (key.code, extending) {
+                    (KeyCode::Up, true) => self.tree.move_up_extend(),
+                    (KeyCode::Up, false) => self.tree.move_up(),
+                    (_, true) => self.tree.move_down_extend(),
+                    (_, false) => self.tree.move_down(),
                 }
-            }
-            KeyCode::Down => {
-                if extending {
-                    self.tree.move_down_extend();
-                } else {
-                    self.tree.move_down();
+                // Moving the selection never toggles folders. Shift is a
+                // range selection, so it leaves the preview alone.
+                if self.explorer_preview_on_move
+                    && key.modifiers.is_empty()
+                    && previous != self.tree.selected
+                    && let Some(file) = self
+                        .tree
+                        .nodes
+                        .get(self.tree.selected)
+                        .filter(|n| !n.is_dir)
+                        .map(|n| n.path.clone())
+                {
+                    self.open_explorer_file(&file, false);
                 }
             }
             KeyCode::PageUp => {
@@ -1729,37 +1991,8 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(path) = self.tree.activate() {
-                    // Ctrl+Enter is the primary "open in new tab" gesture — it
-                    // reaches the app on every terminal. Cmd+Enter is also
-                    // accepted but iTerm2 binds it to Toggle Fullscreen by
-                    // default and never forwards it to the app unless the user
-                    // has remapped that shortcut in iTerm Preferences →
-                    // Profiles → Keys.
-                    let in_new_tab = key.modifiers.intersects(
-                        KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::META,
-                    );
-                    let result = if in_new_tab {
-                        self.editor.open_pinned(&path)
-                    } else {
-                        self.editor.open_preview(&path)
-                    };
-                    match result {
-                        Ok(()) => {
-                            self.sync_open_file_poll_mtime();
-                            self.status = self.editor.status.clone();
-                            // Hand the keyboard to the editor, as VS Code does
-                            // on Enter. Without this every navigation key the
-                            // new tab defines is dead on arrival - arrows walk
-                            // the file list while a PDF sits frozen on page 1
-                            // and a spreadsheet never scrolls. Right-arrow
-                            // (below) is the gesture that previews *without*
-                            // leaving the tree.
-                            self.focus_pane(Pane::Editor);
-                        }
-                        Err(e) => {
-                            self.status = format!("Error: {e}");
-                        }
-                    }
+                    // Ctrl+Enter already opened to the side in the shortcut handler.
+                    self.open_explorer_file(&path, true);
                 }
             }
             KeyCode::Right => {
@@ -1771,16 +2004,7 @@ impl App {
                 if selected_is_dir {
                     self.tree.expand_selected();
                 } else if let Some(path) = self.tree.activate() {
-                    let result = self.editor.open_preview(&path);
-                    match result {
-                        Ok(()) => {
-                            self.sync_open_file_poll_mtime();
-                            self.status = self.editor.status.clone();
-                        }
-                        Err(e) => {
-                            self.status = format!("Error: {e}");
-                        }
-                    }
+                    self.open_explorer_file(&path, false);
                 }
             }
             KeyCode::Left => {
@@ -1807,6 +2031,10 @@ impl App {
         let dest_dir = self.paste_target_dir();
         let total = paths.len();
         let mut placed: Vec<PathBuf> = Vec::new();
+        // Items that landed under another name, as the one they had was
+        // taken: (old name, new name).
+        let mut renamed: Vec<(String, String)> = Vec::new();
+        let mut moved_entries = Vec::new();
         let mut errors: Vec<String> = Vec::new();
         let mut affected: BTreeSet<PathBuf> = BTreeSet::new();
         affected.insert(dest_dir.clone());
@@ -1814,11 +2042,19 @@ impl App {
             if let Some(parent) = src.parent() {
                 affected.insert(parent.to_path_buf());
             }
+            let pending = super::explorer_undo::PendingMoveStamp::capture(src.clone());
             match crate::widgets::file_tree::move_into(&dest_dir, src) {
-                Ok(p) => placed.push(p),
+                Ok(p) => {
+                    if &p != src {
+                        moved_entries.push(pending.into_moved(p.clone()));
+                    }
+                    renamed.extend(landed_as(src, &p));
+                    placed.push(p);
+                }
                 Err(e) => errors.push(format!("{}: {e}", src.display())),
             }
         }
+        self.explorer_undo.record_moves("Move", moved_entries);
         for dir in &affected {
             if let Some(idx) = self.tree.index_of_dir(dir) {
                 self.tree.refresh_children(idx);
@@ -1853,6 +2089,7 @@ impl App {
                 self.status_path(&dest_dir)
             )
         };
+        self.status.push_str(&renamed_note(&renamed));
     }
 
     /// Open the zoxide jump popup and seed it with the full frecency list
@@ -1862,12 +2099,24 @@ impl App {
         if self.zoxide_jump.is_some() {
             return;
         }
+        // A second jump must not disappear when the previous root finishes.
+        if matches!(
+            self.workspace_load.as_ref().map(|load| &load.request),
+            Some(
+                WorkspaceRequest::Root(_) | WorkspaceRequest::Folder(_) | WorkspaceRequest::File(_)
+            )
+        ) {
+            self.cancel_workspace_load();
+        }
         let mut jump = crate::widgets::zoxide_jump::ZoxideJump::new();
-        jump.install_state = crate::zoxide::install_state();
-        jump.install_note = crate::zoxide::install_outcome();
         jump.termux = crate::iterm2_inline::detect_termux();
         jump.rc_hint = crate::zoxide::shell_rc_hint();
         jump.set_results(crate::zoxide::query(""));
+        if !jump.available {
+            crate::zoxide::restore_install_failure(jump.termux);
+        }
+        jump.install_state = crate::zoxide::install_state();
+        jump.install_note = crate::zoxide::install_outcome();
         // Snapshot the full frecency list so the typo-tolerant fuzzy
         // fallback can rank against it without re-spawning zoxide on every
         // missed keystroke.
@@ -2266,26 +2515,7 @@ impl App {
     /// changes). Session/collab identity deliberately stays keyed on the
     /// PRIMARY root: adding a folder never changes what the window IS.
     pub fn add_workspace_folder(&mut self, path: PathBuf) {
-        let path = path.canonicalize().unwrap_or(path);
-        if !path.is_dir() {
-            self.status = format!("Not a folder: {}", path.display());
-            return;
-        }
-        if !self.roots.add(path.clone()) {
-            self.status = String::from("Folder is already in the workspace");
-            return;
-        }
-        self.tree.add_root(path.clone());
-        crate::file_encoding::set_workspace_default(&path, self.files_encoding);
-        self.reload_project_snippets();
-        self.git_extra
-            .push((path.clone(), GitWorker::spawn(path.clone())));
-        self.rebind_workspace_watchers();
-        self.sync_workspace_fanout();
-        self.refresh_workspace_title();
-        self.save_workspace_folders();
-        self.install_file_associations(self.files_associations.clone());
-        self.status = format!("Added folder: {}", path.display());
+        self.load_workspace(WorkspaceRequest::Add(path), true, None);
     }
 
     /// Remove a SECONDARY workspace root (#147). The primary is refused —
@@ -2299,9 +2529,16 @@ impl App {
             );
             return;
         }
+        self.reset_explorer_history();
         self.tree.remove_root(&path);
+        // A pending listing was prepared with the old folder set.
+        self.cancel_workspace_load();
+        self.forget_refactorings_under(&path);
         self.install_file_associations(self.files_associations.clone());
         crate::file_encoding::set_workspace_default(&path, None);
+        crate::python_env::clear_workspace(&path);
+        self.python_interpreters_by_root.remove(&path);
+        self.python_interpreter_statuses.remove(&path);
         self.snippets = load_all_snippets(self.roots.iter());
         // The removed folder's review queue goes with it (#345). Its rows
         // leave the tree, so no stale DOT renders — but the status chip
@@ -2328,7 +2565,7 @@ impl App {
         self.rebind_workspace_watchers();
         self.sync_workspace_fanout();
         self.refresh_workspace_title();
-        self.save_workspace_folders();
+        self.change_saved_folders(&[], std::slice::from_ref(&path), None);
         self.status = format!("Removed folder: {}", path.display());
     }
 
@@ -2352,6 +2589,7 @@ impl App {
     /// the LSP project-root bound.
     pub(super) fn sync_workspace_fanout(&mut self) {
         self.file_finder_index = None;
+        self.file_finder_new = Default::default();
         self.file_finder = None;
         self.kick_file_finder_index_rebuild();
         let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
@@ -2395,56 +2633,56 @@ impl App {
         }
     }
 
+    /// Add and remove single entries of the saved folder set, leaving the
+    /// others as they are on disk.
+    /// With `read`, `remove` counts only while that is still the saved list.
+    pub(super) fn change_saved_folders(
+        &mut self,
+        add: &[PathBuf],
+        remove: &[PathBuf],
+        read: Option<&[PathBuf]>,
+    ) {
+        let primary = self.roots.primary().display().to_string();
+        if let Err(e) = crate::workspace::change_folders_for_root(
+            &self.workspace_folders_path,
+            &primary,
+            add,
+            remove,
+            read,
+        ) {
+            self.status = format!("Workspace folders not saved: {e}");
+        }
+    }
+
     /// Restore the saved folder set for the current primary root (#153):
     /// each surviving folder re-joins through the normal add fan-out; a
     /// folder that no longer exists on disk is dropped from the record
     /// rather than restored.
-    pub fn restore_workspace_folders(&mut self) -> usize {
-        let map = crate::workspace::load_folders(&self.workspace_folders_path);
-        let primary = self.roots.primary().display().to_string();
-        let Some(saved) = map.get(&primary).cloned() else {
-            return 0;
-        };
-        let before = self.roots.iter().count();
-        for folder in saved {
-            if folder.is_dir() {
-                self.add_workspace_folder(folder);
-            }
+    pub fn restore_workspace_folders(&mut self) {
+        let mut map = crate::workspace::load_folders(&self.workspace_folders_path);
+        if let Some(saved) = map.remove(&self.roots.primary().display().to_string()) {
+            self.load_workspace(WorkspaceRequest::Restore(saved), true, None);
         }
-        // Rewrites the record from what actually restored, dropping
-        // vanished folders (and pruning the key if none survived).
-        self.save_workspace_folders();
-        // The caller composes the user-facing message: setting status
-        // here was immediately overwritten on the re-root path (#156
-        // review).
-        self.roots.iter().count() - before
     }
 
     /// Apply a `.code-workspace` file (#163): re-root to its first folder
-    /// and install its folder set exactly (the pending set suppresses the
-    /// automatic store restore for this re-root).
+    /// and use its exact folder set in place of the automatic restore.
     pub(super) fn open_workspace_file(&mut self, path: &Path) {
-        match crate::workspace::parse_workspace_file(path) {
-            Ok(folders) => {
-                let mut it = folders.into_iter();
-                let primary = it.next().expect("parse guarantees a folder");
-                if !primary.is_dir() {
-                    // Refuse before touching the workspace: re-rooting
-                    // into a vanished folder would strand the window
-                    // (#164 review).
-                    self.status = format!("Workspace file: missing folder {}", primary.display());
-                    return;
-                }
-                self.pending_workspace_folders = Some(it.collect());
-                self.change_workspace_root(primary);
-            }
-            Err(e) => self.status = format!("Workspace file: {e}"),
-        }
+        self.load_workspace(WorkspaceRequest::File(path.to_path_buf()), true, None);
     }
 
     /// Save the folder set to the `.code-workspace` at `dest`: a new file,
     /// or the `folders` of an existing one (#1012), and say where.
     pub(super) fn save_workspace_file(&mut self, dest: &Path) {
+        if self
+            .workspace_load
+            .as_ref()
+            .is_some_and(|load| load.opens_startup_folders())
+        {
+            self.status =
+                String::from("Workspace not saved: its folders are still opening; try again");
+            return;
+        }
         let new_folder = dest.parent().filter(|p| !p.exists()).map(Path::to_path_buf);
         let folders: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
         match crate::workspace::write_workspace_file(dest, &folders) {
@@ -2489,18 +2727,23 @@ impl App {
     /// Compare anchor / clipboard / marks are reset because they point
     /// into the old workspace.
     pub fn change_workspace_root(&mut self, new_root: PathBuf) {
-        self.change_workspace_root_inner(new_root, true);
+        self.load_workspace(WorkspaceRequest::Root(new_root), true, None);
     }
 
-    /// Re-root the workspace without seeding `cd` into the user's terminals,
-    /// saving or restoring terminal layouts. Used by the guided tour so it
-    /// never touches existing user shells or writes scratch paths into the
-    /// terminal session store.
-    pub(super) fn change_workspace_root_without_terminal_sync(&mut self, new_root: PathBuf) {
-        self.change_workspace_root_inner(new_root, false);
-    }
-
-    fn change_workspace_root_inner(&mut self, new_root: PathBuf, sync_terminals: bool) {
+    /// Commit a validated primary. The guided tour skips terminal sync so
+    /// its scratch paths never enter the user's terminal session store.
+    pub(super) fn apply_workspace_root(
+        &mut self,
+        listing: crate::widgets::file_tree::RootListing,
+        ledger: crate::agent_lane::AgentLedger,
+        python: &crate::python_env::FolderPython,
+        sync_terminals: bool,
+    ) -> bool {
+        let new_root = listing.path.clone();
+        let incoming = listing.canonical.display().to_string();
+        if self.tree.root != new_root {
+            self.run_debug.clear_repl();
+        }
         let leaving = agent_ledger_key(self.workspace_root());
         if self
             .pre_agent_jobs
@@ -2508,12 +2751,20 @@ impl App {
             .any(|(owner, _, _)| *owner == leaving)
         {
             self.pending_ledgers
-                .insert(leaving, self.agent_ledger.clone());
+                .insert(leaving.clone(), self.agent_ledger.clone());
         }
         self.pre_agent_buffers.clear();
         self.pre_agent_dirs = None;
         self.lane_change_counts.clear();
         self.lane_count_job = None;
+        // The incoming queue may still wait here for a save that failed. It
+        // is newer than what the worker read, also when the save below, which
+        // tries again, lets go of it.
+        let ledger = self
+            .pending_ledgers
+            .get(&incoming)
+            .cloned()
+            .unwrap_or(ledger);
         // The review queue being left is saved under its own root first.
         self.persist_agent_ledger(true);
         // A jump or Add Folder popup open over the workspace being left
@@ -2522,7 +2773,6 @@ impl App {
         // relative path read against its root), and must not fill the
         // popup or add a folder in the new one (#949).
         self.close_zoxide_jump();
-        let display = new_root.display().to_string();
         // The remembered task belongs to the old workspace; Rerun Last Task
         // must rediscover, not rerun the old project's command here.
         self.last_task = None;
@@ -2561,10 +2811,21 @@ impl App {
         // every file of a nested new root and decode it in the old encoding.
         for root in self.roots.iter() {
             crate::file_encoding::set_workspace_default(root, None);
+            crate::python_env::clear_workspace(root);
         }
+        self.python_interpreters_by_root.clear();
+        self.python_interpreter_statuses.clear();
+        self.python_interpreter_status = String::from(" python3 ");
+        self.python_interpreter_jobs.clear();
         self.roots.replace_primary(new_root.clone());
+        self.reset_explorer_history();
         // The old repository's snippets go, the new one's apply (#1484).
-        self.reload_project_snippets();
+        // install_workspace has the complete set, including the extra
+        // folders, ready to swap in once it has installed their listings.
+        self.install_folder_python(python);
+        if !cfg!(test) {
+            self.kick_python_interpreter_discovery_for(&new_root);
+        }
         // A panel the user never touched — the startup default, one unnamed
         // shell with no input ever typed and no launched program — is swapped
         // for the incoming workspace's saved layout, the same restore startup
@@ -2585,7 +2846,7 @@ impl App {
         // reported goes with them: the next sync_lsp() re-opens every live
         // tab against the new servers, and their questions, whose answers
         // would go back to a server that is gone, are dropped (#2880).
-        if let Some(msg) = self.lsp.rebind(&new_root) {
+        if let Some(msg) = self.lsp.rebind(&new_root, &self.disabled_extensions) {
             // Not stderr: the TUI owns the screen here, and text written
             // around ratatui stays on it (#537's class of leak).
             crate::output::push("Language Servers", crate::output::OutputLevel::Error, &msg);
@@ -2610,7 +2871,12 @@ impl App {
             let _ = out.write_all(&set_title_seq(&build_title(&new_root)));
             let _ = out.flush();
         }
-        self.tree.set_root(new_root.clone());
+        // Results from a pending link probe belong to the old workspace.
+        self.tree_symlink_rx = None;
+        self.tree.set_root(listing);
+        if sync_terminals {
+            self.record_recent_folder(&new_root);
+        }
         self.arm_startup_project_check();
         self.tree_clipboard = None;
         self.compare_anchor = None;
@@ -2619,9 +2885,14 @@ impl App {
         // clears the ledger it is drawn from, so the two cannot come back
         // apart the moment an agent writes under the new root. The new
         // root's own saved queue comes back in its place.
-        let parked = self.pending_ledgers.remove(&agent_ledger_key(&new_root));
+        let parked = self.pending_ledgers.remove(&incoming);
         let retry = parked.is_some();
-        self.agent_ledger = parked.unwrap_or_else(|| self.load_agent_ledger(&new_root));
+        if incoming == leaving {
+            // A reload of the same root must keep changes made while loading.
+            self.agent_ledger = parked.unwrap_or_else(|| self.agent_ledger.clone());
+        } else {
+            self.agent_ledger = parked.unwrap_or(ledger);
+        }
         let generation = self.agent_ledger.generation();
         self.agent_ledger_saved = (
             if retry {
@@ -2631,7 +2902,6 @@ impl App {
             },
             std::time::Instant::now(),
         );
-        self.fs_watch.rebind(&new_root, &self.tree);
         // A re-root collapses the workspace to one folder: the secondary
         // watchers go with their roots (#147).
         self.fs_watch_extra.clear();
@@ -2643,11 +2913,12 @@ impl App {
         // in front, re-discover right away; otherwise the now-empty panel
         // discovers on its next open.
         self.reset_testing_to(new_root.clone());
-        self.forget_workspace_launches();
         if self.sidebar_view == SidebarView::Testing {
             self.discover_tests();
         }
         self.rebind_search(&new_root);
+        self.workspace_undo_stack.clear();
+        self.workspace_redo_stack.clear();
         self.restart_file_index();
         // Rebind the resident navigator: the activation record, relay
         // socket, and single-host lock are all keyed by workspace root, so
@@ -2659,6 +2930,7 @@ impl App {
         // torn down here; if this window had self-appointed the old root's
         // collab owner, that session goes too (a fresh activation
         // self-appoints against the new root).
+        self.clear_navigator_visuals();
         let (host, host_lock) = self.pair.rebind(&new_root);
         if let Some(_host) = host {
             self.status = String::from("Navigator unseated (workspace changed)");
@@ -2679,39 +2951,7 @@ impl App {
             }
         }
         drop(host_lock);
-        // The new primary's saved folder set comes back with it (#153),
-        // the same way its terminal layout does: re-rooting into a
-        // workspace restores that workspace's arrangement.
-        let restored = match self.pending_workspace_folders.take() {
-            Some(folders) => {
-                let before = self.roots.iter().count();
-                for folder in folders {
-                    self.add_workspace_folder(folder);
-                }
-                self.roots.iter().count() - before
-            }
-            None => self.restore_workspace_folders(),
-        };
-        let folders_note = if restored > 0 {
-            format!(
-                " (+{restored} workspace folder{})",
-                if restored == 1 { "" } else { "s" }
-            )
-        } else {
-            String::new()
-        };
-        // The workspace settings layers follow the primary root (#251): the
-        // old repo's .croft/config.json must stop applying and the new one
-        // start, without a relaunch. Runs after the root swap above so the
-        // merge reads the new primary. The status write below is deliberate:
-        // remerge_settings sets its own status, and the re-root message is
-        // the one that should win here.
-        self.remerge_settings();
-        self.status = if shell_synced {
-            format!("Workspace root: {display}{folders_note}")
-        } else {
-            format!("Workspace root: {display}{folders_note} (terminal busy; shell not moved)")
-        };
+        shell_synced
     }
 
     pub(super) fn is_explorer_focused(&self) -> bool {
@@ -2723,8 +2963,16 @@ impl App {
     /// target node is whichever row the user has highlighted; folder-only
     /// actions (Make root) are no-ops on file selections.
     pub(super) fn handle_explorer_shortcut(&mut self, key: KeyEvent) -> bool {
+        if is_tree_redo_key(key) {
+            self.redo_explorer_op();
+            return true;
+        }
         if is_tree_zoxide_jump_key(key) {
-            self.open_zoxide_jump();
+            if self.explorer_undo.can_undo() {
+                self.undo_explorer_op();
+            } else {
+                self.open_zoxide_jump();
+            }
             return true;
         }
         if is_tree_new_file_key(key) {
@@ -2743,10 +2991,49 @@ impl App {
             }
             return true;
         }
-        // Reveal in Finder is a local-macOS-only host bridge: on a remote SSH
-        // session croft runs on a headless host with no Finder, so the chord
-        // falls through there exactly as the menu entry is withheld.
-        if !self.session.is_remote && cfg!(target_os = "macos") && is_reveal_in_finder_key(key) {
+        if key.code == KeyCode::Enter
+            && key.modifiers == KeyModifiers::CONTROL
+            && let Some(file) = self
+                .tree
+                .nodes
+                .get(self.tree.selected)
+                .filter(|n| !n.is_dir)
+        {
+            self.open_file_to_side(file.path.clone());
+            return true;
+        }
+        // Copy Path (`Cmd+Opt+C` / `Ctrl+Alt+C`, or VS Code Linux `Shift+Alt+C`)
+        // and Copy Relative Path (`Cmd+Opt+Shift+C` / `Ctrl+Alt+Shift+C`) in
+        // the Explorer (#1028). Runs before `handle_tree_key` so plain Copy
+        // (`Cmd/Ctrl+C`) never swallows these chords.
+        let is_shift_alt_c = key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT)
+            && matches!(key.code, KeyCode::Char('c' | 'C'));
+        if is_copy_path_key(key) || is_shift_alt_c {
+            let paths = self.tree.action_paths();
+            self.copy_paths_to_clipboard(paths, false);
+            return true;
+        }
+        if is_copy_relative_path_key(key) {
+            let paths = self.tree.action_paths();
+            self.copy_paths_to_clipboard(paths, true);
+            return true;
+        }
+        // Find in Folder (`Shift+Alt+F`) on the selected Explorer folder (#1028).
+        if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT)
+            && matches!(key.code, KeyCode::Char('f' | 'F'))
+        {
+            if let Some(folder) = self.tree.nodes.get(self.tree.selected).filter(|n| n.is_dir) {
+                self.find_in_folder(folder.path.clone());
+            }
+            return true;
+        }
+        // Reveal in Finder (macOS) / Open Containing Folder (Linux) is a local
+        // host bridge: on a remote SSH session the chord falls through just as
+        // the menu entry is withheld (#1028).
+        if !self.session.is_remote
+            && cfg!(any(target_os = "macos", target_os = "linux"))
+            && is_reveal_in_finder_key(key)
+        {
             if let Some(path) = self.explorer_selected_path() {
                 self.reveal_in_finder(path);
             }
@@ -2791,6 +3078,65 @@ impl App {
             Some(n.path.clone())
         } else {
             None
+        }
+    }
+
+    /// A relative glob is readable for simple names in one root. A directory
+    /// URL keeps punctuation literal and distinguishes identically named
+    /// folders in different roots, including during Replace All (#1028).
+    pub(super) fn find_in_folder(&mut self, folder: PathBuf) {
+        let relative = folder
+            .strip_prefix(self.workspace_root())
+            .ok()
+            .and_then(Path::to_str)
+            .filter(|s| {
+                !self.roots.is_multi()
+                    && s.trim_end() == *s
+                    && !s.contains([',', '*', '?', '[', ']', '{', '}', '\\', '\r', '\n'])
+            });
+        let include = match relative {
+            Some("") => String::new(),
+            Some(s) => format!("./{s}"),
+            None => match url::Url::from_directory_path(&folder) {
+                Ok(url) => url.into(),
+                Err(()) => {
+                    self.status = format!("Cannot scope search to {}", folder.display());
+                    return;
+                }
+            },
+        };
+        self.show_tree = true;
+        self.set_sidebar_view(SidebarView::Search);
+        self.focus_pane(Pane::Tree);
+        self.search.details_open = true;
+        self.search.seed(
+            self.search.query.clone(),
+            include,
+            self.search.exclude.clone(),
+        );
+        self.submit_search_query();
+        self.status = format!("Find in folder: {}", folder.display());
+    }
+
+    /// The clicked file's parent or the clicked directory, as resolved when
+    /// opening the menu. Don't fall back to another folder if it disappeared.
+    pub(super) fn open_in_integrated_terminal(&mut self, dir: PathBuf) {
+        if !dir.is_dir() {
+            self.status = format!("Folder no longer available: {}", dir.display());
+            return;
+        }
+        match PtyTerminal::new(&dir) {
+            Ok(term) => {
+                if self.terminal_session_unrestored {
+                    self.restore_terminal_session();
+                }
+                self.bottom_panel_tab = BottomPanelTab::Terminal;
+                self.insert_terminal(term);
+                self.terminal_status(format!("Opened terminal in {}", dir.display()));
+            }
+            Err(e) => {
+                self.status = format!("Failed to open terminal: {e}");
+            }
         }
     }
 
@@ -2931,6 +3277,34 @@ impl App {
         ));
     }
 
+    /// The tabs of [`Self::rename_open_path_everywhere`], and the bookmarks
+    /// and breakpoints of every file under `old`, open or not (#3310).
+    fn rename_marks_everywhere(&mut self, old: &Path, new: &Path) {
+        use crate::widgets::editor::{path_moved, rekey_moved};
+        // Marks a closed tab just left are still under the old name.
+        self.settle_bookmarks();
+        let with_breakpoints: Vec<(PathBuf, PathBuf)> = self
+            .all_breakpoints()
+            .into_keys()
+            .filter_map(|p| path_moved(&p, old, new).map(|to| (p, to)))
+            .collect();
+        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
+            group.rename_open_path(old, new);
+        }
+        rekey_moved(&mut self.closed_bookmarks, old, new);
+        rekey_moved(&mut self.closed_breakpoints, old, new);
+        if let Some((path, _)) = &mut self.debug.temp_breakpoint
+            && let Some(moved) = path_moved(path, old, new)
+        {
+            *path = moved;
+        }
+        for (from, to) in with_breakpoints {
+            self.resend_breakpoints(&from);
+            self.resend_breakpoints(&to);
+        }
+        self.schedule_marks_save();
+    }
+
     /// Re-point the tabs of a renamed or moved path in every editor group,
     /// not just the focused one: a tab in the other split kept the old path,
     /// raised a disk conflict, and a save brought the old file back. When
@@ -2938,9 +3312,7 @@ impl App {
     /// and broadcasts the rename so guests retarget their tabs instead of
     /// dropping subsequent edits.
     pub(super) fn rename_open_path_everywhere(&mut self, old: &Path, new: &Path) {
-        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
-            group.rename_open_path(old, new);
-        }
+        self.rename_marks_everywhere(old, new);
         let root = self.tree.root.clone();
         if let (Some(from), Some(to)) = (collab_file_key(&root, old), collab_file_key(&root, new))
             && self
@@ -2958,70 +3330,7 @@ impl App {
 
     /// Perform the confirmed trash of `paths` (the popup's Enter path).
     pub(super) fn perform_delete_paths(&mut self, paths: Vec<PathBuf>) {
-        let total = paths.len();
-        if total == 0 {
-            return;
-        }
-        let mut affected_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-        for path in &paths {
-            let parent = path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| self.tree.root.clone());
-            affected_dirs.insert(parent);
-        }
-        // One trash call for the whole batch — on macOS this routes through
-        // Finder so the trash sound effect fires once for the operation
-        // instead of once per file. The single-path path keeps the cheaper
-        // NSFileManager backend.
-        let result = if total == 1 {
-            crate::widgets::file_tree::move_to_trash(&paths[0])
-        } else {
-            crate::widgets::file_tree::move_to_trash_bulk(&paths)
-        };
-        match result {
-            Ok(()) => {
-                // Every group's tabs, and files under a deleted folder too.
-                // A tab with unsaved edits is kept open: closing it threw the
-                // edits away while the trash only held the saved copy.
-                let mut kept = 0;
-                for path in &paths {
-                    for group in self.editor_layout.all_groups_mut(&mut self.editor) {
-                        kept += group.close_clean_tabs_under(path);
-                    }
-                }
-                self.sync_open_file_poll_mtime();
-                for dir in &affected_dirs {
-                    if let Some(idx) = self.tree.index_of_dir(dir) {
-                        self.tree.refresh_children(idx);
-                    }
-                }
-                self.tree.clear_marks();
-                self.status = if total == 1 {
-                    format!("Moved {} to Trash", paths[0].display())
-                } else {
-                    format!("Moved {total} items to Trash")
-                };
-                if kept > 0 {
-                    self.status.push_str(&format!(
-                        "; {kept} tab{} with unsaved changes kept open",
-                        if kept == 1 { "" } else { "s" }
-                    ));
-                }
-            }
-            Err(e) => {
-                for dir in &affected_dirs {
-                    if let Some(idx) = self.tree.index_of_dir(dir) {
-                        self.tree.refresh_children(idx);
-                    }
-                }
-                self.status = if total == 1 {
-                    format!("Delete failed: {e}")
-                } else {
-                    format!("Bulk delete failed: {e}")
-                };
-            }
-        }
+        self.trash_explorer_entries(paths);
     }
 
     /// Stash the current action paths into the explorer clipboard. The
@@ -3170,7 +3479,7 @@ impl App {
     pub(super) fn start_file_move(
         &mut self,
         op: FileMove,
-        renames: Vec<crate::lsp::manager::FileRenameOp>,
+        mut renames: Vec<crate::lsp::manager::FileRenameOp>,
     ) {
         // A second move while one is pending runs the first now: two moves
         // must not reorder, and the first has waited long enough.
@@ -3183,10 +3492,12 @@ impl App {
             .as_mut()
             .filter(|l| l.any_server_wants_file_renames())
         else {
-            if self.run_file_move(op)
-                && let Some(lsp) = self.lsp.manager.as_mut()
-            {
-                lsp.did_rename_files(renames);
+            let revision = self.explorer_undo.revision();
+            if self.run_file_move(op) {
+                let _ = self.explorer_undo.landed_renames(revision, &mut renames);
+                if let Some(lsp) = self.lsp.manager.as_mut() {
+                    lsp.did_rename_files(renames);
+                }
             }
             return;
         };
@@ -3195,6 +3506,7 @@ impl App {
         self.pending_file_move = Some(PendingFileMove {
             request_id,
             op,
+            sources: explorer_undo::MoveSources::capture(renames.iter().map(|r| r.old.clone())),
             renames,
             deadline: std::time::Instant::now() + FILE_MOVE_DEADLINE,
             baseline: self.edit_seqs_in_every_group(),
@@ -3231,14 +3543,33 @@ impl App {
     /// their old paths, so they are carried to where the move put them.
     pub(super) fn finish_file_move(
         &mut self,
-        pending: PendingFileMove,
+        mut pending: PendingFileMove,
         edits: Vec<(PathBuf, Vec<crate::widgets::editor::TextSpanEdit>)>,
     ) {
+        // Another file has come to the path meanwhile, by an undo for one. It
+        // was never picked to move, and the edits are for its predecessor.
+        if let Some(path) = pending.sources.replaced() {
+            self.status = format!(
+                "Nothing moved: {} was replaced while the server was working",
+                self.status_path(path)
+            );
+            return;
+        }
+        let revision = self.explorer_undo.revision();
         if !self.run_file_move(pending.op) {
             return;
         }
         let moved_status = self.status.clone();
-        if !edits.is_empty() {
+        // The edits name the item as planned. With that name taken since, by
+        // an undo for one, they would point its importers at another file.
+        let elsewhere = self
+            .explorer_undo
+            .landed_renames(revision, &mut pending.renames);
+        if elsewhere && !edits.is_empty() {
+            self.status = format!(
+                "{moved_status}; references not updated: the name was taken while the server was working"
+            );
+        } else if !edits.is_empty() {
             let edits: Vec<_> = edits
                 .into_iter()
                 .map(|(path, e)| (moved_path(&path, &pending.renames), e))
@@ -3255,7 +3586,24 @@ impl App {
                     "{moved_status}; references not updated: {file} changed while the server was working"
                 );
             } else {
-                match self.apply_rename_edits(&edits) {
+                let mut seen = std::collections::HashSet::new();
+                let before: Vec<_> = edits
+                    .iter()
+                    .filter(|(path, e)| !e.is_empty() && seen.insert(path.clone()))
+                    .filter_map(|(path, _)| Some((path.clone(), self.ref_version(path).ok()?)))
+                    .collect();
+                let result = self.apply_move_edits(&edits);
+                // On an error too: the files edited before it changed all the
+                // same, and undoing the move has to change them back.
+                let ref_edits = before
+                    .into_iter()
+                    .filter_map(|(path, before)| {
+                        let after = self.ref_version(&path).ok()?;
+                        explorer_undo::RefEdit::reverting(path, before, after)
+                    })
+                    .collect();
+                self.explorer_undo.attach_move_ref_edits(ref_edits);
+                match result {
                     Ok((files, _)) => {
                         self.status =
                             format!("{moved_status}, references updated in {files} file(s)");
@@ -3286,17 +3634,23 @@ impl App {
                     self.status = String::from("Workspace roots cannot be renamed");
                     return false;
                 }
-                match crate::widgets::file_tree::rename_in(&parent, &old, &new_name) {
+                let root = self.roots.owning_root(&old).unwrap_or(&parent);
+                let pending_stamp = explorer_undo::PendingMoveStamp::capture(old.clone());
+                match crate::widgets::file_tree::rename_in(root, &old, &new_name) {
                     Ok(new_path) => {
-                        self.status = format!("Renamed to {}", self.status_path(&new_path));
-                        if let Some(idx) = self.tree.index_of_dir(&parent) {
-                            self.tree.refresh_children(idx);
-                            if let Some(new_idx) =
-                                self.tree.nodes.iter().position(|n| n.path == new_path)
-                            {
-                                self.tree.select(new_idx);
-                            }
+                        if new_path != old {
+                            self.explorer_undo.record_moves(
+                                "Rename",
+                                vec![pending_stamp.into_moved(new_path.clone())],
+                            );
                         }
+                        self.status = format!("Renamed to {}", self.status_path(&new_path));
+                        if new_path.parent() != Some(&parent)
+                            && let Some(idx) = self.tree.index_of_dir(&parent)
+                        {
+                            self.tree.refresh_children(idx);
+                        }
+                        self.tree.refresh_and_reveal(&new_path);
                         self.rename_open_path_everywhere(&old, &new_path);
                         self.rename_review_boxes_path(&old, &new_path);
                         crate::history::move_path(&self.history_root, &old, &new_path);
@@ -3324,8 +3678,12 @@ impl App {
         let mut affected: BTreeSet<PathBuf> = BTreeSet::new();
         affected.insert(dest_dir.to_path_buf());
         let mut placed: Vec<PathBuf> = Vec::new();
+        let mut renamed: Vec<(String, String)> = Vec::new();
+        let mut moved_entries = Vec::new();
         let mut errors: Vec<String> = Vec::new();
         for src in paths {
+            let pending_stamp = matches!(mode, ExplorerClipMode::Cut)
+                .then(|| explorer_undo::PendingMoveStamp::capture(src.clone()));
             let result = match mode {
                 ExplorerClipMode::Cut => {
                     let parent = src
@@ -3342,14 +3700,24 @@ impl App {
                     // Every tab, not just the active one: a background tab of
                     // a moved file kept the old path and recreated it on save.
                     if matches!(mode, ExplorerClipMode::Cut) {
+                        if &p != src
+                            && let Some(stamp) = pending_stamp
+                        {
+                            moved_entries.push(stamp.into_moved(p.clone()));
+                        }
                         self.rename_open_path_everywhere(src, &p);
                         self.rename_review_boxes_path(src, &p);
                         crate::history::move_path(&self.history_root, src, &p);
                     }
+                    renamed.extend(landed_as(src, &p));
                     placed.push(p);
                 }
                 Err(e) => errors.push(format!("{}: {e}", src.display())),
             }
+        }
+        match mode {
+            ExplorerClipMode::Cut => self.explorer_undo.record_moves("Move", moved_entries),
+            ExplorerClipMode::Copy => self.explorer_undo.record_created("Copy", &placed),
         }
         for dir in &affected {
             if let Some(idx) = self.tree.index_of_dir(dir) {
@@ -3386,8 +3754,42 @@ impl App {
                 self.status_path(dest_dir)
             );
         }
+        self.status.push_str(&renamed_note(&renamed));
         errors.is_empty()
     }
+}
+
+/// The old and new name of an item that had to land under another one, as a
+/// name like its own was already there.
+fn landed_as(src: &Path, placed: &Path) -> Option<(String, String)> {
+    let name = |p: &Path| Some(p.file_name()?.to_string_lossy().into_owned());
+    let (from, to) = (name(src)?, name(placed)?);
+    (from != to).then_some((from, to))
+}
+
+/// What a name clash did, for the end of a move or copy's status line: the
+/// new name goes unnoticed otherwise (#3313).
+fn renamed_note(renamed: &[(String, String)]) -> String {
+    match renamed {
+        [] => String::new(),
+        [(from, to)] => format!("; {from} was already there, so it is now {to}"),
+        many => {
+            let names: Vec<&str> = many.iter().map(|(_, to)| to.as_str()).collect();
+            format!(
+                "; {} names were already there, so those are now {}",
+                many.len(),
+                names.join(", ")
+            )
+        }
+    }
+}
+
+/// Remap `path` across `renames` for Explorer undo/redo reference updates.
+pub(super) fn moved_path_for_undo(
+    path: &Path,
+    renames: &[crate::lsp::manager::FileRenameOp],
+) -> PathBuf {
+    moved_path(path, renames)
 }
 
 /// Map a screen row to the tree row that should be highlighted as a drop

@@ -381,10 +381,14 @@ impl App {
         if self.quick_input_owns_caret() {
             return self.quick_input_caret().is_some();
         }
-        // Any other pop-up has the keys: a pane's caret behind it would only
-        // point at text it is not about to edit (#2669).
+        // Any other pop-up has the keys: a pane's or Find bar's caret behind it
+        // would only point at text it is not about to edit (#2669).
         if self.popup_open() || self.thinking_popup.is_some() {
             return false;
+        }
+        // A Find bar lends the terminal's caret to its field.
+        if self.find_bar_has_keys() {
+            return self.find_bar_caret().is_some();
         }
         let editor_caret = if self.editor.diff.is_some() {
             self.editor.diff_caret_screen_pos()
@@ -413,6 +417,24 @@ impl App {
             return true;
         }
         false
+    }
+
+    /// Whether an editor or terminal Find bar is open and focused: it takes
+    /// the keys and the terminal's caret, so no pane's caret may show.
+    pub(super) fn find_bar_has_keys(&self) -> bool {
+        (self.focus == Pane::Editor && self.editor_find.is_some())
+            || (self.focus == Pane::Terminal && self.terminal_find.is_some())
+    }
+
+    /// Where the terminal's caret goes while a Find bar has the keys: its
+    /// field's caret cell, as the bar's last render placed it.
+    pub(super) fn find_bar_caret(&self) -> Option<(u16, u16)> {
+        let bar = match self.focus {
+            Pane::Editor => self.editor_find.as_ref(),
+            Pane::Terminal => self.terminal_find.as_ref(),
+            _ => None,
+        };
+        bar.and_then(|f| f.last_caret)
     }
 
     /// Whether a quick input (the Command Palette, Go to File, a list
@@ -930,29 +952,31 @@ impl App {
                 group.cell_images = cell_images;
                 group.hover_pointer = pointer;
             }
-            // Breadcrumb bar: recompute the path + symbol trail for the active
-            // file each frame so it tracks caret moves and outline updates.
-            self.editor.breadcrumbs = self.build_breadcrumbs();
-            // Sticky scroll: recompute the pinned scope headers from the top
-            // visible line each frame so they track scrolling.
-            self.editor.sticky_lines = self.build_sticky_lines();
+            // Breadcrumb bar and sticky scroll: rebuild only when their inputs
+            // (active tab, path, outline revision, caret/scroll) changed (#2062).
+            self.sync_breadcrumbs_and_sticky();
             // Multiplayer ghost carets: other participants' parked carets in
             // the active file, in their colors. The current typist's caret is
             // the live cursor, so it never ghosts; departed participants drop
             // out with the roster.
-            self.editor.ghost_carets = match self.editor.path.clone() {
-                Some(path) if !self.session_carets.is_empty() => self
-                    .session_carets
-                    .iter()
-                    .filter(|(id, parked)| {
-                        Some(**id) != self.session_typist
-                            && parked.path == path
-                            && self.session_participants.iter().any(|p| p.id == **id)
-                    })
-                    .map(|(id, parked)| (parked.row, parked.col, participant_color(*id)))
-                    .collect(),
-                _ => Vec::new(),
-            };
+            self.editor.ghost_carets.clear();
+            if !self.session_carets.is_empty() {
+                let ed = self.editor.active_editor_mut();
+                if let Some(path) = ed.path.as_deref() {
+                    let typist = self.session_typist;
+                    let participants = &self.session_participants;
+                    ed.ghost_carets.extend(
+                        self.session_carets
+                            .iter()
+                            .filter(|(id, parked)| {
+                                Some(**id) != typist
+                                    && parked.path.as_path() == path
+                                    && participants.iter().any(|p| p.id == **id)
+                            })
+                            .map(|(id, parked)| (parked.row, parked.col, participant_color(*id))),
+                    );
+                }
+            }
             // Collab peers' carets (Phase D independent viewports): same
             // ghost rendering, keyed by workspace-relative file, plus a name
             // tag while the caret is inside its fade window. The seated
@@ -991,30 +1015,32 @@ impl App {
             self.editor.stream_stop_line = self.stream_stop_row();
             // The navigator's comment boxes for the active file, same
             // hoisting rule (rows come from poll_pair's per-tick snapshot).
-            let author = self
-                .pair
-                .host
-                .as_ref()
-                .map(|h| h.name().to_string())
-                .unwrap_or_default();
-            self.editor.comment_boxes = self
-                .editor
-                .path
-                .as_ref()
-                .and_then(|p| collab_file_key(&self.tree.root, p))
-                .and_then(|file| self.pair.navigator_notes.get(&file))
-                .map(|notes| {
-                    notes
-                        .iter()
-                        .map(|(id, row, body)| crate::widgets::editor::CommentBox {
+            self.editor.comment_boxes.clear();
+            if !self.pair.navigator_notes.is_empty()
+                && let Some(file) = self
+                    .editor
+                    .path
+                    .as_ref()
+                    .and_then(|p| collab_file_key(&self.tree.root, p))
+                && let Some(notes) = self.pair.navigator_notes.get(&file)
+            {
+                let author = self
+                    .pair
+                    .host
+                    .as_ref()
+                    .map(|h| h.name())
+                    .unwrap_or_default();
+                self.editor
+                    .comment_boxes
+                    .extend(notes.iter().map(|(id, row, body)| {
+                        crate::widgets::editor::CommentBox {
                             id: *id,
                             line: *row,
-                            author: author.clone(),
+                            author: author.to_string(),
                             body: body.clone(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+                        }
+                    }));
+            }
             // Review threads (#366) join the navigator's rather than
             // replacing them: both are comments on the same lines, and a
             // reviewer reading a PR with a navigator session open wants
@@ -1035,7 +1061,9 @@ impl App {
             }
             // Sticky notes (#367) on this file, at their re-found lines.
             self.note_box_ids.clear();
-            if let Some(file) = self.note_file_key() {
+            if !self.notes.all().is_empty()
+                && let Some(file) = self.note_file_key()
+            {
                 let lines = &self.editor.lines;
                 let boxes: Vec<(u64, String, crate::widgets::editor::CommentBox)> = self
                     .notes
@@ -1109,7 +1137,6 @@ impl App {
             // Lay the leaves out and paint each at its rect (depth-first order),
             // reporting the active group's rect so popups anchor there.
             self.editor_layout_area = editor_area;
-            let rects = self.editor_layout.leaf_rects(editor_area, EDITOR_SPLIT_MIN);
             // The layout icons sit over the right end of the editor area's top
             // row; any group's tab strip that reaches it stops short of them.
             let icons_left = if editor_area.width >= LAYOUT_ICONS_W {
@@ -1130,7 +1157,7 @@ impl App {
             let paint_history = self.scrub.view.is_some();
             let active_idx = self.editor_layout.active_dfs_index();
             let focused_area = if self.editor_layout.is_split() {
-                let mut rects = rects;
+                let mut rects = self.editor_layout.leaf_rects(editor_area, EDITOR_SPLIT_MIN);
                 // The active group carries the minimap (#1231).
                 let minimap = self.carve_minimap(rects[active_idx]);
                 if let Some((ed_rect, full_strip, _)) = minimap {
@@ -1314,7 +1341,7 @@ impl App {
             // The panel's views draw with this frame's pointer, so the row
             // under the mouse lights up on every move and goes dark when the
             // pointer leaves (#2068), and with the panel's focus.
-            let panel_cx = self.view_cx(self.focus == Pane::Terminal);
+            let panel_cx = self.view_cx(self.focus == Pane::Terminal && !self.find_bar_has_keys());
             match self.bottom_panel_tab {
                 BottomPanelTab::Terminal => {
                     let n = self.terminals.len().max(1);
@@ -1755,7 +1782,7 @@ impl App {
             left.paint_str(
                 &format!(
                     " ⟳ croft {} < repo {current} - {UPDATE_CROFT_CHORD} to rebuild ",
-                    env!("CROFT_GIT_HASH")
+                    crate::build_commit::git_hash()
                 ),
                 Style::default()
                     .bg(self.theme.ui(Color::Rgb(0x8a, 0x60, 0x00)))
@@ -1778,8 +1805,9 @@ impl App {
                 .unwrap_or_default();
             left.paint_str(
                 &format!(
-                    " {} Updating croft{target} in the background ",
-                    self.update_spinner_glyph()
+                    " {} Updating croft{target} in the background{} ",
+                    self.update_spinner_glyph(),
+                    self.update_stage_label()
                 ),
                 Style::default()
                     .fg(self.theme.ui(Color::Rgb(0xff, 0x45, 0x4d)))
@@ -1850,6 +1878,19 @@ impl App {
             codeql_chip = Some((x, left.col - x));
             left.paint_str(" ", Style::default());
         }
+        // An in-flight `.http` request (#1086): elapsed clock and click to cancel.
+        let mut http_chip: Option<(u16, u16)> = None;
+        if let Some(run) = &self.http_run {
+            let secs = run.started.elapsed().as_secs();
+            let x = left.col;
+            left.paint_spans(status_pill(
+                &format!("\u{27f3} Sending {}:{:02} \u{2715}", secs / 60, secs % 60),
+                self.theme.ui(Color::Rgb(0x2b, 0x5d, 0x8a)),
+                Color::White,
+            ));
+            http_chip = Some((x, left.col - x));
+            left.paint_str(" ", Style::default());
+        }
         if let Some(rec) = &self.recording {
             // A terminal recording (#356, #961) is the other state a user can
             // leave on; it is not the macro recorder, so it has its own
@@ -1892,7 +1933,9 @@ impl App {
                     let label = self.vim.mode_label().unwrap_or("NORMAL");
                     let bg = match self.vim.mode() {
                         crate::vim::VimMode::Insert => self.theme.ui(Color::Rgb(0x1f, 0x7a, 0x33)),
-                        crate::vim::VimMode::Visual | crate::vim::VimMode::VisualLine => {
+                        crate::vim::VimMode::Visual
+                        | crate::vim::VimMode::VisualLine
+                        | crate::vim::VimMode::VisualBlock => {
                             self.theme.ui(Color::Rgb(0x8a, 0x4f, 0xbf))
                         }
                         _ => self.theme.ui(Color::Rgb(0x4e, 0x9a, 0xff)),
@@ -2097,23 +2140,53 @@ impl App {
         } else {
             None
         };
-        let widths: [u16; 6] = [
-            status_cells(pos_str),
-            status_cells(indent_label) + 2,
-            status_cells(encoding_label) + 2,
-            status_cells(eol_label) + 2,
-            status_cells(PILL_CAP_L)
-                + status_cells(lang_glyph_str)
-                + 1
-                + status_cells(lang_label)
-                + status_cells(PILL_CAP_R),
-            agents_seg.as_deref().map_or(0, status_cells),
+        let python_seg = (lang_label == "Python").then(|| {
+            let root = self
+                .editor
+                .path
+                .as_deref()
+                .and_then(|p| self.roots.owning_root(p))
+                .unwrap_or_else(|| self.roots.primary());
+            self.python_interpreter_statuses
+                .get(root)
+                .map(String::as_str)
+                .unwrap_or(&self.python_interpreter_status)
+        });
+        #[derive(Clone, Copy)]
+        enum RightSeg {
+            Position,
+            Indent,
+            Encoding,
+            Eol,
+            Python,
+            Language,
+            Agents,
+        }
+        let segs = [
+            Some((RightSeg::Position, status_cells(pos_str))),
+            Some((RightSeg::Indent, status_cells(indent_label) + 2)),
+            Some((RightSeg::Encoding, status_cells(encoding_label) + 2)),
+            Some((RightSeg::Eol, status_cells(eol_label) + 2)),
+            python_seg.map(|py| (RightSeg::Python, status_cells(py))),
+            Some((
+                RightSeg::Language,
+                status_cells(PILL_CAP_L)
+                    + status_cells(lang_glyph_str)
+                    + 1
+                    + status_cells(lang_label)
+                    + status_cells(PILL_CAP_R),
+            )),
+            agents_seg
+                .as_deref()
+                .map(|agents| (RightSeg::Agents, status_cells(agents))),
         ];
-        let seg_count: usize = if agents_seg.is_some() { 6 } else { 5 };
-        // One cell of margin after the last segment, so the language pill's
-        // rounded end does not touch the frame edge.
-        let mut right_total: u16 =
-            widths[..seg_count].iter().sum::<u16>() + (seg_count as u16 - 1) + STATUS_RIGHT_MARGIN;
+        let mut right_total = segs
+            .iter()
+            .flatten()
+            .enumerate()
+            .fold(STATUS_RIGHT_MARGIN, |n, (i, (_, w))| {
+                n.saturating_add(*w).saturating_add(u16::from(i > 0))
+            });
 
         // Transient status message (e.g. "Saved editor.rs"), no keybinding
         // cheat-sheet — those live in F1 / the Command Palette now.
@@ -2184,6 +2257,7 @@ impl App {
             let hits = &mut self.status_hits;
             hits.message = msg_hit;
             hits.codeql = codeql_chip.and_then(chip).unwrap_or_default();
+            hits.http = http_chip.and_then(chip).unwrap_or_default();
             hits.update = update_chip.and_then(chip).unwrap_or_default();
             hits.offer = offer_chip.and_then(chip).unwrap_or_default();
             hits.diagnostics = Rect {
@@ -2205,6 +2279,7 @@ impl App {
             let hits = &mut self.status_hits;
             for area in [
                 &mut hits.codeql,
+                &mut hits.http,
                 &mut hits.update,
                 &mut hits.offer,
                 &mut hits.diagnostics,
@@ -2233,7 +2308,7 @@ impl App {
             let hover_style = Style::default().bg(lift).fg(tones.text);
             let mut right = StatusPainter::new(frame.buffer_mut(), right_rect);
             let mut cx = rx;
-            for (i, &w) in widths[..seg_count].iter().enumerate() {
+            for (i, &(seg, w)) in segs.iter().flatten().enumerate() {
                 if i > 0 {
                     right.paint_str(div, zone_div);
                     cx = cx.saturating_add(1);
@@ -2248,8 +2323,8 @@ impl App {
                     .pointer_cell
                     .is_some_and(|(pc, pr)| rect_contains(r, pc, pr));
                 let style = if hovered { hover_style } else { seg_style };
-                match i {
-                    0 if !hovered => {
+                match seg {
+                    RightSeg::Position if !hovered => {
                         // Numbers in the text tone, the words around them dim.
                         let mut run_start = 0;
                         let mut run_digit = false;
@@ -2275,23 +2350,28 @@ impl App {
                             );
                         }
                     }
-                    0 => right.paint_str(pos_str, hover_style),
-                    1 => {
+                    RightSeg::Position => right.paint_str(pos_str, hover_style),
+                    RightSeg::Indent => {
                         right.paint_str(" ", style);
                         right.paint_str(indent_label, style);
                         right.paint_str(" ", style);
                     }
-                    2 => {
+                    RightSeg::Encoding => {
                         right.paint_str(" ", style);
                         right.paint_str(encoding_label, style);
                         right.paint_str(" ", style);
                     }
-                    3 => {
+                    RightSeg::Eol => {
                         right.paint_str(" ", style);
                         right.paint_str(eol_label, style);
                         right.paint_str(" ", style);
                     }
-                    4 => {
+                    RightSeg::Python => {
+                        if let Some(py) = python_seg {
+                            right.paint_str(py, style);
+                        }
+                    }
+                    RightSeg::Language => {
                         // The language pill: lit in the selection tint under
                         // the pointer, so it hovers like the workspace cap reads.
                         let fill = if hovered {
@@ -2312,21 +2392,20 @@ impl App {
                         right.paint_str(lang_label, text_style);
                         right.paint_str(PILL_CAP_R, cap_style);
                     }
-                    5 => {
+                    RightSeg::Agents => {
                         if let Some(ref agents) = agents_seg {
                             right.paint_str(agents, style);
                         }
                     }
-                    _ => {}
                 }
-                match i {
-                    0 => self.status_hits.position = r,
-                    1 => self.status_hits.indent = r,
-                    2 => self.status_hits.encoding = r,
-                    3 => self.status_hits.eol = r,
-                    4 => self.status_hits.language = r,
-                    5 => self.status_hits.agents = r,
-                    _ => {}
+                match seg {
+                    RightSeg::Position => self.status_hits.position = r,
+                    RightSeg::Indent => self.status_hits.indent = r,
+                    RightSeg::Encoding => self.status_hits.encoding = r,
+                    RightSeg::Eol => self.status_hits.eol = r,
+                    RightSeg::Python => self.status_hits.python_interpreter = r,
+                    RightSeg::Language => self.status_hits.language = r,
+                    RightSeg::Agents => self.status_hits.agents = r,
                 }
                 cx = cx.saturating_add(w);
             }
@@ -2515,6 +2594,19 @@ impl App {
             self.set_frame_cursor(frame, (cx, cy));
         }
 
+        // A Find bar paints no caret of its own: it has the terminal's, on the
+        // cell where its typing lands, as a block (see `sync_caret_style_to`).
+        if self.find_bar_has_keys()
+            && self.context_menu.is_none()
+            && self.prompt.is_none()
+            && !self.popup_open()
+            && self.thinking_popup.is_none()
+            && self.cursor_visible_phase()
+            && let Some((cx, cy)) = self.find_bar_caret()
+        {
+            self.set_frame_cursor(frame, (cx, cy));
+        }
+
         // A pane's caret shows only while no pop-up or right-click menu is
         // open: an open one has the keys, and a caret blinking through it
         // would point at text it is not about to edit (#2669). The quick
@@ -2522,6 +2614,7 @@ impl App {
         let pane_caret = self.context_menu.is_none()
             && !self.popup_open()
             && self.thinking_popup.is_none()
+            && !self.find_bar_has_keys()
             && self.cursor_visible_phase();
 
         // Show the host terminal's hardware caret when the editor is focused.
@@ -2531,6 +2624,11 @@ impl App {
         if self.focus == Pane::Editor && pane_caret {
             let pos = if self.editor.diff.is_some() {
                 self.editor.diff_caret_screen_pos()
+            } else if let Some(md) = self.editor.markdown_preview.as_ref()
+                && md.notebook
+                && md.notebook_editing.is_some()
+            {
+                md.notebook_caret_screen_pos()
             } else {
                 self.editor.cursor_screen_pos()
             };
@@ -2716,6 +2814,7 @@ impl App {
             || self.input_prompt.is_some()
             || self.list_picker.is_some()
             || self.shortcuts_modal.is_some()
+            || self.shortcut_capture.is_some()
             || self.connect_dialog.is_some()
             || self.approval_ui.is_some()
             || self.message_card.is_some()
@@ -2783,6 +2882,7 @@ impl App {
         // The startup unsupported-terminal nudge renders last so it sits above
         // every other overlay until the user dismisses it.
         self.render_approval_popup(frame);
+        self.render_shortcut_capture(frame);
         self.render_message_card(frame);
         self.render_terminal_warning(frame);
         self.drop_covered_update_controls(frame.buffer_mut());
@@ -2838,13 +2938,7 @@ impl App {
         if let Some(p) = &self.branch_picker {
             use super::scm::BranchPurpose;
             use crate::widgets::branch_picker::BranchAction;
-            let title = match self.branch_purpose {
-                BranchPurpose::Checkout => "Checkout / Create Branch",
-                BranchPurpose::CreateFrom => "Create Branch from",
-                BranchPurpose::Delete => "Delete Branch",
-                BranchPurpose::Merge => "Merge Branch",
-                BranchPurpose::Rebase => "Rebase onto Branch",
-            };
+            let title = self.branch_purpose.title();
             let item = if self.branch_purpose == BranchPurpose::Checkout {
                 p.selected_action().map(|a| match a {
                     BranchAction::Checkout(name) | BranchAction::Track { name, .. } => name,
@@ -3070,6 +3164,9 @@ impl App {
                 &[tr("Escape closes. C copies")],
             ));
         }
+        if let Some((body, action)) = self.shortcut_capture_text() {
+            return Some(said("Keyboard Shortcut", &[body], &[action]));
+        }
         if self.pending_terminal_warning {
             return Some(said(
                 "Unsupported terminal",
@@ -3146,7 +3243,11 @@ impl App {
                 .unwrap_or_else(|| String::from("Enter to confirm, Escape to cancel"));
             return Some(said(&p.title, &[tr(&p.placeholder)], &[tr(&hint)]));
         }
-        if let Some(ed) = &self.settings_editor {
+        // A choice picker opened from the Settings editor sits on top of it;
+        // let `a11y_snapshot` speak the picker instead of the setting behind it.
+        if self.list_picker.is_none()
+            && let Some(ed) = &self.settings_editor
+        {
             let target = if ed.target == crate::config_layers::LayerKind::Workspace {
                 tr("Settings, writing to workspace")
             } else {

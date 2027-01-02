@@ -769,7 +769,7 @@ fn outline_sync_settlement_tree_sitter_and_staleness_guards() {
     // Replies match exact outstanding request seq, not the larger seq from a prior group.
     let mut seq_app = app_with_open_file(tmp.path(), "seq.rs", "fn a() {}\n");
     let seq_active = seq_app.editor.path.clone().unwrap();
-    seq_app.outline_synced = Some((seq_active.clone(), Some(1)));
+    seq_app.outline_synced = Some((seq_active.clone(), OutlineSeq::Server(1)));
     let stale_group = vec![outline_sym(
         "from_the_old_group",
         OutlineKind::Function,
@@ -1329,6 +1329,21 @@ fn breadcrumb_symbol_chain_and_sibling_symbols_computation() {
     assert_eq!(sibling_symbols(&grouped, 4), [4]);
     assert_eq!(sibling_symbols(&grouped, 0), [0, 3, 5]);
     assert!(sibling_symbols(&grouped, 9).is_empty());
+}
+
+#[test]
+fn breadcrumbs_mark_an_external_launch_path_as_absolute() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    let external = dir.path().join("notes.txt");
+    std::fs::write(&external, "outside").unwrap();
+    let mut app = App::new(workspace).unwrap();
+    assert!(app.open_file_at_launch(&external));
+    let crumbs = app.build_breadcrumbs();
+    assert!(crumbs[0].label.starts_with(std::path::MAIN_SEPARATOR));
+    assert_eq!(crumbs.last().unwrap().label, "notes.txt");
+    assert_eq!(crumbs.len(), app.breadcrumb_targets().len());
 }
 
 /// #1608: `build_breadcrumbs`, file/folder/symbol crumb pickers, keyboard bar
@@ -2893,5 +2908,110 @@ fn a_resting_caret_asks_for_its_highlights_once() {
         app.occurrences_request.as_ref().map(|r| r.id),
         Some(id),
         "and none after it, while the caret stays put"
+    );
+}
+
+/// #3311: a jump past the end of the file names the line it landed on.
+#[test]
+fn a_jump_past_the_last_line_says_where_it_landed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("five.txt");
+    std::fs::write(&f, "1\n2\n3\n4\n5\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&f).unwrap();
+    let go = |app: &mut App, typed: &str| {
+        app.open_go_to_symbol();
+        for c in typed.chars() {
+            app.handle_go_to_symbol_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_go_to_symbol_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        (app.editor.cursor_row + 1, app.status.clone())
+    };
+    assert_eq!(
+        go(&mut app, ":3"),
+        (3, String::from("Jumped to five.txt line 3"))
+    );
+    let (row, status) = go(&mut app, ":999");
+    assert_eq!(row, 5);
+    assert_eq!(
+        status,
+        "Jumped to five.txt line 5, the last one (there is no line 999)"
+    );
+
+    use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
+    for (typed, said) in [
+        ("2", "Line 2"),
+        ("40", "Line 5, the last one (there is no line 40)"),
+        ("2:9", "Line 2, column 2"),
+    ] {
+        app.open_input_prompt(InputPrompt::new(InputPurpose::GoToLine, "Go to Line", ""));
+        for c in typed.chars() {
+            app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+                .unwrap();
+        }
+        app.submit_input_prompt();
+        assert_eq!(app.status, said, "{typed}");
+    }
+}
+
+/// #3310: bookmarks and breakpoints follow their file through a rename, of
+/// the file or its folder, open or not, and through its undo.
+#[test]
+fn marks_follow_a_renamed_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("dir");
+    std::fs::create_dir(&dir).unwrap();
+    let (a, b) = (dir.join("a.py"), dir.join("b.py"));
+    std::fs::write(&a, "1\n2\n3\n").unwrap();
+    std::fs::write(&b, "1\n2\n3\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.focus_pane(Pane::Tree);
+    for f in [&b, &a] {
+        app.editor.open(f).unwrap();
+        app.toggle_bookmark_at(2);
+        app.editor.cursor_row = 2;
+        app.debug_toggle_breakpoint();
+    }
+    let marks = |app: &App| {
+        let mut all: Vec<(PathBuf, Vec<usize>)> = app
+            .all_bookmarks()
+            .into_iter()
+            .map(|(p, set)| (p, set.into_iter().collect()))
+            .collect();
+        all.sort();
+        let mut stops: Vec<PathBuf> = app.all_breakpoints().into_keys().collect();
+        stops.sort();
+        assert_eq!(
+            all.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+            stops
+        );
+        all
+    };
+    let at = |paths: [&PathBuf; 2]| paths.map(|p| (p.clone(), vec![2])).to_vec();
+    assert_eq!(marks(&app), at([&a, &b]));
+
+    let to = tmp.path().join("to");
+    std::fs::create_dir(&to).unwrap();
+    assert!(app.apply_paste_or_drop(&to, std::slice::from_ref(&a), ExplorerClipMode::Cut));
+    let moved = to.join("a.py");
+    assert_eq!(marks(&app), at([&b, &moved]));
+    assert_eq!(app.editor.path.as_deref(), Some(moved.as_path()));
+    assert_eq!(app.editor.bookmarked_lines(), [2]);
+    // Edits keep moving the marks at the new name.
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 0;
+    app.editor.insert_str("0\n");
+    assert_eq!(app.editor.bookmarked_lines(), [3]);
+    assert!(app.editor.undo());
+    assert_eq!(app.editor.bookmarked_lines(), [2]);
+
+    app.undo_explorer_op();
+    assert_eq!(marks(&app), at([&a, &b]));
+
+    // A folder takes the marks of every file in it.
+    assert!(app.apply_paste_or_drop(&to, std::slice::from_ref(&dir), ExplorerClipMode::Cut));
+    assert_eq!(
+        marks(&app),
+        at([&to.join("dir/a.py"), &to.join("dir/b.py")])
     );
 }

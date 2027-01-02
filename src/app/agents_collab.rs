@@ -176,6 +176,7 @@ pub(super) struct PairState {
     /// one comment box at the turn's origin when the turn ends (boxes are
     /// the navigator's single voice — there is no OUTPUT channel for it).
     pub(super) commentary_buf: String,
+    pub(super) visuals: super::web_preview::Visualizations,
     /// The reasoning of the navigator's last turn (replaced each turn).
     pub(super) thinking: String,
     /// Where the current turn was invoked: (collab file key, 0-based row).
@@ -258,6 +259,7 @@ impl PairState {
             last_check: None,
             navigator_notes: std::collections::HashMap::new(),
             commentary_buf: String::new(),
+            visuals: Default::default(),
             thinking: String::new(),
             turn_origin: None,
             reply_note: None,
@@ -453,7 +455,7 @@ pub(super) fn read_pre_agent_baseline(
             && read.before_hash.is_none_or(|want| hash == want)
     };
     let capture = |bytes: &[u8]| {
-        App::record_review_baseline(store, &read.path, bytes)
+        App::record_agent_copy(store, &read.path, bytes)
             .map_or(PreAgentBaseline::Unavailable, |millis| {
                 PreAgentBaseline::Captured { millis }
             })
@@ -471,7 +473,12 @@ pub(super) fn read_pre_agent_baseline(
         .cutoff
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    for snap in crate::history::entries_in(history_root, &read.path) {
+    let candidates = crate::history::candidates_in(history_root, &read.path);
+    let known = |file: &Path| {
+        read.before_hash
+            .is_some_and(|want| std::fs::read(file).is_ok_and(|bytes| content_hash(&bytes) == want))
+    };
+    for (i, snap) in candidates.iter().enumerate() {
         let timely = u128::from(snap.millis) < cutoff.as_millis();
         if !timely && read.before_hash.is_none() {
             continue;
@@ -480,6 +487,16 @@ pub(super) fn read_pre_agent_baseline(
             continue;
         };
         let hash = content_hash(&bytes);
+        // Of two from one time (a link's own store and its target's), the one
+        // known to be what the agent wrote over.
+        if read.before_hash.is_some_and(|want| want != hash)
+            && candidates[i + 1..]
+                .iter()
+                .take_while(|s| s.millis == snap.millis)
+                .any(|s| known(&s.file))
+        {
+            continue;
+        }
         // A second edit can share a millisecond with the review of the
         // first. An exact hash match independently verifies it.
         let saved_after_prior = read.prior_millis.is_none_or(|t| t > 0 && snap.millis > t);
@@ -489,7 +506,7 @@ pub(super) fn read_pre_agent_baseline(
         {
             // A normal save can replace this timeline entry. Archive the
             // exact bytes just checked before handing the row its anchor.
-            return App::record_review_baseline(store, &read.path, &bytes).map_or(
+            return App::record_agent_copy(store, &read.path, &bytes).map_or(
                 PreAgentBaseline::Unavailable,
                 |copy_millis| PreAgentBaseline::HistoryCopy {
                     millis: snap.millis,
@@ -568,12 +585,25 @@ impl App {
         let Some(lsp) = self.lsp.manager.as_ref() else {
             return;
         };
-        if crate::lsp::Language::from_path(&path).is_none() {
+        // An open file is checked under the mode picked for it, and not at
+        // all under one with no server, Plain Text (#1066).
+        let picked = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|group| group.editors.iter())
+            .find(|tab| {
+                tab.path.as_deref() == Some(path.as_path())
+                    && tab.language_picked_by_hand()
+                    && !tab.has_non_text_view()
+            })
+            .map(tab_lsp_language);
+        let language = picked.unwrap_or_else(|| crate::lsp::Language::from_path(&path));
+        if language.is_none() {
             return;
         }
         let opened = !self.lsp.last_seen.contains_key(&path);
         if opened {
-            lsp.open_doc(path.clone(), after);
+            lsp.open_doc_with_language(path.clone(), after, picked.flatten(), None);
         } else {
             lsp.change_doc(path.clone(), after);
         }
@@ -597,12 +627,14 @@ impl App {
             // tick, over the proposal's. (A tab opened during a check of a
             // file the check had opened needs the same: the server has it
             // open already, with the proposal.)
+            self.lsp.last_seen_tab.remove(&check.path);
             self.lsp.last_seen.insert(check.path, u64::MAX);
         } else if check.opened {
             if let Some(lsp) = self.lsp.manager.as_ref() {
                 lsp.close_doc(check.path.clone());
             }
             self.lsp.last_seen.remove(&check.path);
+            self.lsp.last_seen_tab.remove(&check.path);
         }
     }
 
@@ -1101,12 +1133,14 @@ impl App {
         let ok = match verb {
             ParticipantVerb::Grant => channel.set_control(id, true),
             ParticipantVerb::Revoke => channel.set_control(id, false),
+            ParticipantVerb::Deny => channel.deny_control(id),
             ParticipantVerb::Kick => channel.kick(id),
         };
         self.status = if ok {
             match verb {
                 ParticipantVerb::Grant => format!("Granted write control to {name}"),
                 ParticipantVerb::Revoke => format!("Revoked write control from {name}"),
+                ParticipantVerb::Deny => format!("Denied write control request from {name}"),
                 ParticipantVerb::Kick => format!("Disconnected {name}"),
             }
         } else {
@@ -1187,7 +1221,13 @@ impl App {
             &roster,
             reference,
         );
-        self.session_stale_notice = crate::session_host::stale_client_notice(&roster, reference);
+        let notice = crate::session_host::stale_client_notice(&roster, reference);
+        // Once no client is old, the line that says one is goes too (#3322).
+        if notice.is_none() && self.session_stale_notice.as_ref() == Some(&self.status) {
+            self.status.clear();
+            host_stale_raised = true;
+        }
+        self.session_stale_notice = notice;
         if roster == self.session_participants {
             // Unchanged roster: redraw only for a newly raised notice.
             let Some(notice) = stale else {
@@ -1303,9 +1343,7 @@ impl App {
                 String::from("Reattached to the session")
             };
         } else if after > before && before > 0 {
-            self.status = format!(
-                "A participant attached read-only ({after} attached). Manage via Session: Participants (Cmd+K A)"
-            );
+            self.status = format!("A participant attached read-only ({after} attached)");
         } else if after < before && after > 0 {
             self.status = format!("A participant detached ({after} attached)");
         }
@@ -1314,23 +1352,49 @@ impl App {
         }
     }
 
-    /// Drain typing attribution from the session host: when the typing
-    /// participant changes, hand the shared cursor over (stash the previous
-    /// typist's caret, restore the new one's).
+    /// Drain typing attribution and write-control requests from the session
+    /// host: when the typing participant changes, hand the shared cursor over
+    /// (stash the previous typist's caret, restore the new one's); when a
+    /// read-only participant requests control, notify the holder and offer a
+    /// Grant / Deny picker (#1044).
     pub(super) fn poll_session_typing(&mut self) -> bool {
         let Some(channel) = self.session_channel.as_mut() else {
             return false;
         };
         let typists = channel.drain_typing();
-        if typists.is_empty() {
-            return false;
-        }
         let mut changed = false;
         for id in typists {
             if self.session_typist != Some(id) {
                 self.apply_typist_change(id);
                 changed = true;
             }
+        }
+        if !self.popup_open()
+            && let Some((id, name)) = self
+                .session_channel
+                .as_mut()
+                .and_then(|c| c.next_control_request())
+        {
+            use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+            let name: String = name.chars().filter(|c| !c.is_control()).take(48).collect();
+            // Enter may already be on its way to the editor when an unsolicited
+            // request arrives. Sharing write access needs a deliberate choice.
+            let picker = ListPicker::new(
+                ListPurpose::SessionParticipantAction,
+                format!("{name} wants write control"),
+                vec![
+                    ListRow {
+                        id: format!("deny:{id}"),
+                        label: String::from("Deny"),
+                    },
+                    ListRow {
+                        id: format!("grant:{id}"),
+                        label: String::from("Grant write control"),
+                    },
+                ],
+            );
+            self.open_list_picker(picker, "No actions");
+            changed = true;
         }
         changed
     }
@@ -1371,6 +1435,7 @@ impl App {
         self.collab.carets.retain(|s, _| !sites.contains(s));
         drop(host);
         self.pair.navigator_notes.clear();
+        self.clear_navigator_visuals();
         self.pair.commentary_buf.clear();
         self.pair.turn_origin = None;
         self.pair.thinking.clear();
@@ -1861,7 +1926,7 @@ impl App {
         let mut died = false;
         for event in events {
             match event {
-                crate::pair_host::PairEvent::Commentary(text) => {
+                crate::pair::PairEvent::Commentary(text) => {
                     // The navigator's voice is its comment boxes: prose
                     // accumulates and lands as one box when the turn ends.
                     if !text.trim().is_empty() {
@@ -1871,20 +1936,20 @@ impl App {
                         self.pair.commentary_buf.push_str(text.trim_end());
                     }
                 }
-                crate::pair_host::PairEvent::Thinking(text) => {
+                crate::pair::PairEvent::Thinking(text) => {
                     if let Some(popup) = self.thinking_popup.as_mut() {
                         popup.set_text(&text);
                     }
                     self.pair.thinking = text;
                 }
-                crate::pair_host::PairEvent::NoteAdded { file, row, body } => {
+                crate::pair::PairEvent::NoteAdded { file, row, body } => {
                     let snippet: String = body.chars().take(60).collect();
                     self.status = format!("{name} commented on {file}:{}: {snippet}", row + 1);
                     self.pair.notes_this_turn += 1;
                     self.pair.noted_files.insert(file.clone());
                     self.pair.last_noted_file = Some(file);
                 }
-                crate::pair_host::PairEvent::TurnDone { cancelled, failed } => {
+                crate::pair::PairEvent::TurnDone { cancelled, failed } => {
                     let mut notes = std::mem::take(&mut self.pair.notes_this_turn);
                     let mut files = std::mem::take(&mut self.pair.noted_files);
                     let file = self.pair.last_noted_file.take();
@@ -1965,12 +2030,19 @@ impl App {
                             }
                         }
                     }
+                    let visual =
+                        !cancelled && failed.is_none() && self.pair.visuals.receive(&prose);
                     self.status = if cancelled {
                         format!("{name}: turn cancelled")
                     } else if let Some(err) = failed {
                         let short: String = err.chars().take(80).collect();
                         self.show_error_card(&format!("{name}: turn failed"), &err);
                         format!("{name}: turn failed: {short}")
+                    } else if visual {
+                        let chord = crate::command_registry::platform_hint(
+                            crate::command_registry::Command::NavigatorVisualize.keybinding_hint(),
+                        );
+                        format!("{name} · visualization ready · {chord} to review")
                     } else if notes > 0 {
                         format!(
                             "{name} finished: {} · F4 to review",
@@ -1980,7 +2052,7 @@ impl App {
                         format!("{name} finished its turn")
                     };
                 }
-                crate::pair_host::PairEvent::Died(reason) => {
+                crate::pair::PairEvent::Died(reason) => {
                     self.status = format!("Navigator: {reason}");
                     died = true;
                 }
@@ -1995,6 +2067,7 @@ impl App {
                 .unwrap_or_default();
             self.collab.carets.retain(|s, _| !sites.contains(s));
             self.pair.navigator_notes.clear();
+            self.clear_navigator_visuals();
             self.pair.commentary_buf.clear();
             self.pair.turn_origin = None;
             self.pair.thinking.clear();
@@ -2042,14 +2115,29 @@ impl App {
             self.status = format!("{} is mid-turn; wait for it to finish", host.name());
             return;
         }
-        let Some(file) = self
+        let key = self
             .editor
             .path
             .as_ref()
-            .and_then(|p| collab_file_key(&self.tree.root, p))
-        else {
-            self.status = String::from("Ask Navigator: no active workspace file");
-            return;
+            .and_then(|p| collab_file_key(&self.tree.root, p));
+        let file = match key {
+            Some(f) => f,
+            // Outside the workspace (a system header, a dependency): only a
+            // selection can be asked about; it goes out read-only under its
+            // absolute path, which no workspace key can be.
+            None if !selection.is_empty() => match self.editor.path.as_ref() {
+                Some(p) => p.to_string_lossy().into_owned(),
+                None => {
+                    self.status = String::from("Ask Navigator: no active file");
+                    return;
+                }
+            },
+            None => {
+                self.status = String::from(
+                    "Ask Navigator: this file is outside the workspace; select a fragment to ask about it",
+                );
+                return;
+            }
         };
         let scope = if range.0 == range.1 {
             format!("line {}", range.0 + 1)
@@ -2234,6 +2322,7 @@ impl App {
             host.clear_notes();
         }
         self.pair.navigator_notes.clear();
+        self.clear_navigator_visuals();
         self.editor.comment_boxes.clear();
         self.editor.comment_focus = None;
         self.status = String::from("Navigator comments cleared");
@@ -3043,7 +3132,7 @@ impl App {
                 return;
             }
             if ed.lines != lines {
-                ed.replace_all_lines(lines.clone());
+                ed.replace_notebook_backing_lines(lines.clone());
             }
             ed.collab_synced_seq = ed.edit_seq;
             ed.collab_doc_gen = doc_gen;
@@ -3107,8 +3196,18 @@ impl App {
         }
         match crate::git::add_worktree_lane(&repo, &mut lane) {
             Ok(()) => {
-                self.add_workspace_folder(lane.path.clone());
+                // The pane needs only the folder git just made. Were it to
+                // wait for the Explorer's section, a cancelled or replaced
+                // load would leave a lane that never opens and whose name
+                // is taken. Only its agent waits, so that the review queue
+                // sees the first file it writes.
                 self.open_lane_pane(&lane);
+                let opened = self.status.clone();
+                self.load_workspace(
+                    workspace_load::Request::Add(lane.path.clone()),
+                    true,
+                    Some(Box::new(move |app| app.status = opened)),
+                );
             }
             Err(why) => self.status = format!("Could not create the lane: {why}"),
         }
@@ -3149,7 +3248,11 @@ impl App {
         };
         term.set_manual_name(Some(format!("Lane: {slug}")));
         if let Some(cmd) = &launch {
-            term.write_input(lane_launch_input(cmd).as_bytes());
+            self.lane_launches.push(LaneLaunch {
+                lane: lane.path.clone(),
+                pane: term.uid(),
+                command: cmd.clone(),
+            });
         }
         let seated = launch.is_some();
         // Recorded BEFORE the insert: `insert_terminal` saves the terminal
@@ -3169,6 +3272,7 @@ impl App {
                 branch: lane.branch.clone(),
                 agent: if seated { agent.clone() } else { None },
                 base: lane.base.clone(),
+                launch_owed: false,
             },
         );
         self.insert_terminal(term);
@@ -3186,6 +3290,62 @@ impl App {
             lane.path.display(),
             lane.branch
         );
+    }
+
+    /// Start the agents of new and restored lanes that are workspace roots by
+    /// now, each in a pane nobody has typed into. One whose folder did not
+    /// come, or whose pane went on to something else, is left to the user:
+    /// the review queue would miss its writes, or it would run in the wrong
+    /// place.
+    pub(super) fn start_lane_agents(&mut self) {
+        if self.lane_launches.is_empty() {
+            return;
+        }
+        let waiting = self.lane_launches.len();
+        for launch in std::mem::take(&mut self.lane_launches) {
+            if self
+                .workspace_load
+                .as_ref()
+                .is_some_and(|load| load.may_open(&launch.lane))
+            {
+                self.lane_launches.push(launch);
+                continue;
+            }
+            let Some(term) = self.terminals.iter_mut().find(|t| t.uid() == launch.pane) else {
+                continue;
+            };
+            let open = self.lane_panes.get(&launch.pane).is_some_and(|lane| {
+                self.roots
+                    .iter()
+                    .any(|root| root.as_os_str() == lane.path.as_str())
+            });
+            let why = if !open {
+                "its folder is not in the workspace"
+            } else if term.has_had_input() {
+                "its pane was used meanwhile"
+            } else {
+                term.write_input(lane_launch_input(&launch.command).as_bytes());
+                continue;
+            };
+            let note = format!("the lane's agent was not started: {why}");
+            crate::output::push(
+                "Agents",
+                crate::output::OutputLevel::Warn,
+                &format!(
+                    "{}: {note}. Its launch line: {}",
+                    launch.lane.display(),
+                    launch.command
+                ),
+            );
+            self.status = if open {
+                format!("Lane {}: {note}", launch.lane.display())
+            } else {
+                format!("{} ({note})", self.status)
+            };
+        }
+        if self.lane_launches.len() < waiting {
+            self.save_terminal_session_if_hosted();
+        }
     }
 
     /// The review-queue summary, one row per agent, grouped by the workspace
@@ -3899,7 +4059,7 @@ impl App {
         changed
     }
 
-    fn finish_baselines(
+    pub(super) fn finish_baselines(
         &mut self,
         owner: &str,
         results: Vec<(PathBuf, u64, crate::agent_lane::PreAgentBaseline)>,
@@ -3922,6 +4082,9 @@ impl App {
             && Self::store_agent_ledger(store, owner.to_owned(), ledger)
         {
             self.pending_ledgers.remove(owner);
+            // A workspace being prepared may have read the ledger as it was
+            // before this, with nothing parked left to correct it.
+            self.refresh_pending_workspace();
         }
         changed && active
     }
@@ -3962,30 +4125,41 @@ impl App {
     ) -> Result<(Vec<u8>, bool, Option<u64>), String> {
         use crate::agent_lane::PreAgentBaseline;
         let path = &row.path;
-        if row.reviewed_hash.is_some() {
+        if let Some(expected_hash) = row.reviewed_hash {
             let Some(millis) = row.reviewed_millis else {
                 return Err(format!(
                     "{} was reviewed before a snapshot existed - nothing to diff against",
                     path.display()
                 ));
             };
-            let Some(snap_file) = crate::history::snapshot_file_in(history_root, path, millis)
-            else {
+            let holds = |file: &Path| {
+                let content = std::fs::read(file).ok()?;
+                (crate::agent_lane::content_hash(&content) == expected_hash).then_some(content)
+            };
+            // By its place in Local History, and when the path has come to
+            // name another file since, by the copy kept under the path itself.
+            let content = crate::history::snapshot_file_in(history_root, path, millis)
+                .and_then(|file| holds(&file))
+                .or_else(|| {
+                    let store = agent_baseline_store(history_root);
+                    crate::history::entries_in_resolved(&store, path, path)
+                        .iter()
+                        .find_map(|snap| holds(&snap.file))
+                });
+            let Some(content) = content else {
                 return Err(format!(
                     "The snapshot {} was reviewed against is no longer available",
                     path.display()
                 ));
             };
-            let Ok(content) = std::fs::read(&snap_file) else {
-                return Err(format!(
-                    "Could not read the reviewed snapshot of {}",
-                    path.display()
-                ));
-            };
             return Ok((content, true, Some(millis)));
         }
+        // croft's own copies go by the path as the row has it, wherever a link
+        // in it leads by now.
         let read = |root: &Path, millis: u64| {
-            crate::history::snapshot_file_in(root, path, millis)
+            let own = (root != history_root)
+                .then(|| crate::history::snapshot_file_in_resolved(root, path, path, millis));
+            own.unwrap_or_else(|| crate::history::snapshot_file_in(root, path, millis))
                 .and_then(|file| std::fs::read(file).ok())
                 .ok_or_else(|| {
                     format!(
@@ -4058,7 +4232,7 @@ impl App {
     ) -> Result<AgentLaneTexts, String> {
         let path = &row.path;
         let encoding = encoding.unwrap_or_else(|| {
-            crate::file_encoding::declared_for(path, &crate::editorconfig::for_file(path))
+            crate::file_encoding::declared_for(path, crate::editorconfig::for_file(path).charset)
                 .map_or(encoding_rs::UTF_8, |c| c.encoding)
         });
         if std::fs::metadata(path).is_ok_and(|m| m.len() > crate::agent_lane::MAX_HASH_BYTES) {
@@ -4219,6 +4393,20 @@ impl App {
             .map(|s| s.millis)
     }
 
+    /// Keep `bytes` in croft's own `store` under `path` exactly as spelled, so
+    /// the copy is found again whatever a link in it leads to (#983).
+    pub(super) fn record_agent_copy(store: &Path, path: &Path, bytes: &[u8]) -> Option<u64> {
+        crate::history::record_kept_resolved_in(store, path, bytes, now_millis()).ok()
+    }
+
+    /// Record what `path` held when it was reviewed: in Local History, and a
+    /// copy of croft's own that a redirected link doesn't hide.
+    fn record_reviewed(history_root: &Path, path: &Path, bytes: &[u8]) -> Option<u64> {
+        let store = agent_baseline_store(history_root);
+        let _ = Self::record_agent_copy(&store, path, bytes);
+        Self::record_review_baseline(history_root, path, bytes)
+    }
+
     /// Agents: Review a Changed File (#345): every lane's files in a picker,
     /// labelled as the AGENT LANE section labels them; Enter opens the
     /// chosen file's diff since review, as a click on its row does.
@@ -4252,7 +4440,7 @@ impl App {
             self.status = String::from("No agent has changed a file");
             return;
         }
-        self.list_picker = Some(ListPicker::new(
+        self.replace_list_picker(ListPicker::new(
             ListPurpose::AgentLaneFile,
             String::from("Review a file an agent changed"),
             rows,
@@ -4310,6 +4498,7 @@ impl App {
         // leaves the PREVIOUS diff on screen, and arming restore to that is
         // exactly the stale pairing this guards.
         self.history_restore = None;
+        self.history_restore_target = None;
         let Some(row) = self
             .agent_ledger
             .lane(agent)
@@ -4366,6 +4555,18 @@ impl App {
         self.history_restore = texts
             .restore
             .map(|(millis, content)| (path.to_path_buf(), millis, content));
+        self.history_restore_target = self
+            .history_restore
+            .as_ref()
+            .map(|(p, _, _)| crate::history::resolved_path(p));
+        self.history_restore_seats = self
+            .history_restore
+            .as_ref()
+            .zip(self.history_restore_target.as_deref())
+            .and_then(|((p, millis, content), target)| {
+                crate::history::seats_of_content(&self.history_root, p, target, *millis, content)
+            })
+            .unwrap_or_default();
         self.focus_pane(Pane::Editor);
         self.status = if texts.reviewed {
             format!("{rel}: changes since you last reviewed it")
@@ -4409,7 +4610,7 @@ impl App {
         match std::fs::read(path) {
             Ok(bytes) => {
                 let hash = crate::agent_lane::content_hash(&bytes);
-                let snap = Self::record_review_baseline(&self.history_root, path, &bytes);
+                let snap = Self::record_reviewed(&self.history_root, path, &bytes);
                 self.agent_ledger.mark_reviewed(agent, path, hash, snap)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -4439,7 +4640,7 @@ impl App {
             match std::fs::read(path) {
                 Ok(bytes) => (
                     crate::agent_lane::Baseline::Hash(crate::agent_lane::content_hash(&bytes)),
-                    Self::record_review_baseline(&root, path, &bytes),
+                    Self::record_reviewed(&root, path, &bytes),
                 ),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     (crate::agent_lane::Baseline::Gone, None)
@@ -4730,7 +4931,14 @@ impl App {
     /// croft was closed; an empty one when nothing is saved or there is no
     /// store.
     pub(super) fn load_agent_ledger(&self, root: &Path) -> crate::agent_lane::AgentLedger {
-        let Some(store) = self.agent_ledger_store.as_ref() else {
+        Self::read_agent_ledger(self.agent_ledger_store.as_deref(), &agent_ledger_key(root))
+    }
+
+    pub(super) fn read_agent_ledger(
+        store: Option<&Path>,
+        key: &str,
+    ) -> crate::agent_lane::AgentLedger {
+        let Some(store) = store else {
             return crate::agent_lane::AgentLedger::new();
         };
         let map: std::collections::HashMap<String, crate::agent_lane::AgentLedger> =
@@ -4738,7 +4946,7 @@ impl App {
                 .ok()
                 .and_then(|raw| serde_json::from_str(&raw).ok())
                 .unwrap_or_default();
-        map.get(&agent_ledger_key(root))
+        map.get(key)
             .cloned()
             .map(|l| l.restored(Path::exists))
             .unwrap_or_default()
@@ -4758,10 +4966,16 @@ impl App {
             return;
         }
         // Retry failed inactive saves on the normal persistence cadence.
+        let waiting = self.pending_ledgers.len();
         self.pending_ledgers.retain(|key, ledger| {
             self.pre_agent_jobs.iter().any(|(owner, _, _)| owner == key)
                 || !Self::store_agent_ledger(&store, key.clone(), ledger)
         });
+        if self.pending_ledgers.len() < waiting {
+            // As in `finish_baselines`: a workspace being prepared may have
+            // read the store before this.
+            self.refresh_pending_workspace();
+        }
         self.agent_ledger_saved.1 = std::time::Instant::now();
         if generation == saved {
             return;
@@ -4802,6 +5016,14 @@ impl App {
         }
         true
     }
+}
+
+/// A lane's agent, started once the lane is a workspace root.
+pub(super) struct LaneLaunch {
+    pub(super) lane: PathBuf,
+    /// The `uid` of the lane's terminal pane.
+    pub(super) pane: u64,
+    pub(super) command: String,
 }
 
 /// The TurnDone status fragment for a turn's notes: the file is named only
@@ -4893,6 +5115,7 @@ pub(super) fn agent_ledger_key(root: &Path) -> String {
 pub(super) enum ParticipantVerb {
     Grant,
     Revoke,
+    Deny,
     Kick,
 }
 
@@ -4981,6 +5204,7 @@ pub(super) fn parse_participant_action(id: &str) -> Option<(ParticipantVerb, u64
     let verb = match verb {
         "grant" => ParticipantVerb::Grant,
         "revoke" => ParticipantVerb::Revoke,
+        "deny" => ParticipantVerb::Deny,
         "kick" => ParticipantVerb::Kick,
         _ => return None,
     };

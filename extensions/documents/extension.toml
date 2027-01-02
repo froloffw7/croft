@@ -1,0 +1,11 @@
+# Texts from Word and OpenDocument (#3095). croft asks this extension about every
+# .docx, .doc and .odt, whether or not it is here yet, and offers to add it.
+id = "documents"
+name = "Documents"
+version = "0.2.0"
+description = "Read Word and OpenDocument texts"
+api_version = 2
+
+[runtime]
+program = "bin/word_document"
+documents = ["doc", "docm", "docx", "dot", "dotm", "dotx", "odt", "ott"]

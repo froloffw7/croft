@@ -488,7 +488,7 @@ fn codeql_sidebar_opens_from_activity_bar_and_add_database_picker() {
 fn codeql_is_added_from_the_index_and_uninstalled_back_to_it() {
     use crate::widgets::command_palette::Command;
     with_codeql_env(|_home, tmp| {
-        let summaries = crate::lsp::manifest::summaries(crate::lsp::manifest::BUNDLED_MANIFESTS);
+        let summaries = crate::ext_manifest::summaries(crate::ext_manifest::BUNDLED_MANIFESTS);
         assert!(!summaries.iter().any(|s| s.id == "codeql"), "not built in");
         assert_eq!(Command::from_id("show_codeql"), Some(Command::ShowCodeQL));
         assert_eq!(Command::ShowCodeQL.title(), "View: Show CodeQL");
@@ -528,7 +528,7 @@ fn codeql_is_added_from_the_index_and_uninstalled_back_to_it() {
         );
 
         let cache = tempfile::tempdir().unwrap();
-        let _cache = crate::session_state::CacheDirForThisTestThread::set(cache.path());
+        let _cache = crate::paths::CacheDirForThisTestThread::set(cache.path());
         crate::mcp::registry_index::cache_index_for_test(&[
             crate::mcp::registry_index::CODEQL_MANIFEST,
         ]);
@@ -1112,8 +1112,8 @@ fn codeql_database_upgrade_and_cache_cleanup_jobs() {
 }
 
 /// #578: "CodeQL: Add Database Source to Workspace" adds a `src` folder
-/// directly, extracts `src.zip` once into croft's cache (re-extracting and
-/// dropping stale caches when `src.zip` changes), and reports bare databases.
+/// directly, extracts `src.zip` once into croft's cache (again when `src.zip`
+/// changes), and reports bare databases.
 #[test]
 fn a_codeql_databases_source_is_added_to_the_workspace() {
     use crate::widgets::command_palette::Command;
@@ -1142,12 +1142,14 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
             |app: &App, p: &Path| app.roots.iter().any(|r| r == p.canonicalize().unwrap());
 
         app.run_command(Command::CodeqlAddDatabaseSource);
+        app.settle_workspace_load();
         assert_eq!(
             app.status,
             "Added the source of CodeQL database folder to the workspace"
         );
         assert!(has_root(&app, &folder_db.join("src")));
         app.run_command(Command::CodeqlAddDatabaseSource);
+        app.settle_workspace_load();
         assert_eq!(
             app.status,
             "The source of CodeQL database folder is already in the workspace"
@@ -1158,6 +1160,7 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         select_codeql_database(&mut app, 1);
         let w = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE);
         app.handle_codeql_key(w);
+        app.settle_workspace_load();
         assert_eq!(
             app.status,
             "Added the source of CodeQL database zipped to the workspace"
@@ -1180,10 +1183,11 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         app.focus = Pane::Tree;
         select_codeql_database(&mut app, 1);
         app.handle_codeql_key(w);
+        app.settle_workspace_load();
         assert!(has_root(&app, &extracted));
         assert!(extracted.join("mine.txt").exists());
 
-        // Replacing `src.zip` extracts afresh and removes the stale extraction.
+        // Replacing `src.zip` extracts afresh and leaves the earlier one.
         app.remove_workspace_folder(extracted.canonicalize().unwrap());
         write_zip(
             &zip_db.join("src.zip"),
@@ -1193,6 +1197,7 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         app.focus = Pane::Tree;
         select_codeql_database(&mut app, 1);
         app.handle_codeql_key(w);
+        app.settle_workspace_load();
         let fresh = App::codeql_source_cache_dir().join(crate::codeql_db::source_cache_name(
             &zip_db,
             &zip_db.join("src.zip"),
@@ -1203,10 +1208,95 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
             "package main // v2\n"
         );
         assert!(has_root(&app, &fresh));
-        assert!(!extracted.exists(), "the stale extraction is removed");
+        assert!(extracted.is_dir(), "it may be open in another window");
+        // A result opens in the source of the archive that is there now, also
+        // when that is the first one again.
+        let opened = |app: &App| {
+            app.codeql_source_file(Path::new("/proj/main.go"), Some(&zip_db))
+                .unwrap()
+        };
+        std::fs::write(extracted.join("later.txt"), "newer").unwrap();
+        // The next croft reads it from the notes on disk.
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "the note of the added source",
+            || {
+                let known = std::mem::take(&mut app.codeql_jobs.sources_added);
+                let noted = opened(&app) == fresh.join("proj/main.go");
+                app.codeql_jobs.sources_added = known;
+                noted
+            },
+        );
+        // From here on no note gets to disk, and results open right all the
+        // same.
+        let (stuck, _requests) = std::sync::mpsc::channel();
+        let (_answers, none) = std::sync::mpsc::channel();
+        app.codeql_jobs.source_notes = Some(crate::jobs::Worker::from_channels(stuck, none));
+        assert_eq!(opened(&app), fresh.join("proj/main.go"));
+        write_zip(
+            &zip_db.join("src.zip"),
+            &[("proj/main.go", b"package main\n")],
+        );
+        app.set_sidebar_view(SidebarView::CodeQL);
+        app.focus = Pane::Tree;
+        select_codeql_database(&mut app, 1);
+        app.handle_codeql_key(w);
+        app.settle_workspace_load();
+        std::fs::write(fresh.join("later.txt"), "newer").unwrap();
+        assert_eq!(opened(&app), extracted.join("proj/main.go"));
+        // A source already in the workspace is not added again.
+        write_zip(
+            &zip_db.join("src.zip"),
+            &[("proj/main.go", b"package main // v2\n")],
+        );
+        select_codeql_database(&mut app, 1);
+        app.handle_codeql_key(w);
+        app.settle_workspace_load();
+        assert!(app.status.contains("already in"), "{}", app.status);
+        assert_eq!(opened(&app), extracted.join("proj/main.go"));
+        // An extraction whose load was cancelled is not the one they open in.
+        let v3: &[(&str, &[u8])] = &[("proj/main.go", b"package main // v3\n")];
+        write_zip(&zip_db.join("src.zip"), v3);
+        select_codeql_database(&mut app, 1);
+        app.handle_codeql_key(w);
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "the source to be extracted",
+            || !matches!(app.workspace_loader.poll(), crate::jobs::Poll::Pending),
+        );
+        assert!(app.cancel_workspace_load());
+        let cancelled = App::codeql_source_cache_dir().join(crate::codeql_db::source_cache_name(
+            &zip_db,
+            &zip_db.join("src.zip"),
+        ));
+        assert!(cancelled.is_dir());
+        let note = cancelled.with_added_extension("added");
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "");
+        assert_eq!(opened(&app), extracted.join("proj/main.go"));
+        // Nor is a file missing from it looked for in the others.
+        std::fs::write(cancelled.join("proj/new.go"), "").unwrap();
+        std::fs::write(fresh.join("proj/new.go"), "").unwrap();
+        let new = Path::new("/proj/new.go");
+        assert_eq!(app.codeql_source_file(new, Some(&zip_db)), None);
+        assert_eq!(app.codeql_source_file(new, None), None);
+        // AST and CFG views refuse a file from another archive's source.
+        let db = store.databases[1].clone();
+        let current = |dir: &Path| {
+            App::check_codeql_source_is_current(&db, &dir.join("proj/main.go")).is_ok()
+        };
+        assert!(current(&cancelled) && !current(&extracted));
+        // Preparing an archive another croft has just added leaves its note.
+        std::fs::remove_dir_all(&cancelled).unwrap();
+        std::fs::write(&note, "7").unwrap();
+        App::prepare_codeql_source(&db).unwrap();
+        assert!(cancelled.is_dir());
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "7");
+        assert!(!current(&fresh.canonicalize().unwrap()));
+        assert!(current(tmp));
 
         select_codeql_database(&mut app, 2);
         app.handle_codeql_key(w);
+        app.settle_workspace_load();
         assert_eq!(
             app.status,
             "CodeQL database bare has no src folder or src.zip"
@@ -2660,6 +2750,41 @@ fn a_running_codeql_query_shows_in_the_status_bar_and_a_click_cancels_it() {
         term.draw(|f| app.render(f)).unwrap();
         assert!(!screen_text(&term).contains("CodeQL q.ql"), "the chip goes");
         assert_eq!(app.status_hits.codeql, ratatui::layout::Rect::default());
+
+        // Cancelling a batch ends it without a sum of what ran, and leaves
+        // alone the newer run of another croft window in the same history.
+        let q = tmp.join("q.ql");
+        app.run_codeql_batch(vec![q.clone(), q], "none");
+        let mut history = crate::codeql_query::History::load(&App::codeql_history_path());
+        let mut theirs = history.entries[0].clone();
+        theirs.started += 60;
+        theirs.output = tmp.join("theirs.csv");
+        history.push(theirs.clone());
+        history.save(&App::codeql_history_path()).unwrap();
+        app.run_command(Command::CodeqlCancelRunningQuery);
+        wait_for_codeql(&mut app);
+        assert_eq!(app.status, "q.ql cancelled");
+        assert_eq!(app.codeql_jobs.batch, (0, 0));
+        let history = crate::codeql_query::History::load(&App::codeql_history_path());
+        let running: Vec<_> = history
+            .entries
+            .iter()
+            .filter(|e| e.status == crate::codeql_query::RunStatus::Running)
+            .collect();
+        assert_eq!(running, [&theirs]);
+
+        // The outcome shows even when another window saved the history
+        // without this run's entry, and theirs stays as it was.
+        app.run_command(Command::CodeqlRunQuery);
+        assert!(app.codeql_jobs.run.is_some(), "{}", app.status);
+        let mut history = crate::codeql_query::History::load(&App::codeql_history_path());
+        history.entries = vec![theirs.clone()];
+        history.save(&App::codeql_history_path()).unwrap();
+        app.run_command(Command::CodeqlCancelRunningQuery);
+        wait_for_codeql(&mut app);
+        assert_eq!(app.status, "q.ql cancelled");
+        let history = crate::codeql_query::History::load(&App::codeql_history_path());
+        assert_eq!(history.entries, [theirs]);
     });
 }
 
@@ -2843,8 +2968,9 @@ fn codeql_pack_and_batch_query_queue() {
 }
 
 /// #578: "Run Query on Multiple Databases" lets the user check databases in a
-/// picker, refuses running with none checked, runs the edited buffer on each
-/// checked database in order, and skips a database removed before its turn.
+/// picker, refuses an unsaved query and running with none checked, runs the
+/// query on each checked database in order, records its text as it was at each
+/// start, and skips a database removed before its turn.
 #[cfg(unix)]
 #[test]
 fn a_codeql_query_runs_on_each_database_checked_in_the_list() {
@@ -2867,7 +2993,14 @@ fn a_codeql_query_runs_on_each_database_checked_in_the_list() {
             });
         }
         store.save(&App::codeql_db_store_path()).unwrap();
-        app.editor.lines[0] = String::from("select 2");
+        app.editor.dirty = true;
+        app.run_command(Command::CodeqlRunQueryOnDatabases);
+        assert!(app.list_picker.is_none());
+        assert_eq!(
+            app.status,
+            "Save q.ql before running it: CodeQL reads it from disk"
+        );
+        app.editor.dirty = false;
 
         app.run_command(Command::CodeqlRunQueryOnDatabases);
         let labels = |app: &App| -> Vec<String> {
@@ -2916,6 +3049,7 @@ fn a_codeql_query_runs_on_each_database_checked_in_the_list() {
         let mut store = crate::codeql_db::DatabaseStore::load(&App::codeql_db_store_path());
         store.databases.retain(|db| db.name != "gone");
         store.save(&App::codeql_db_store_path()).unwrap();
+        std::fs::write(tmp.join("q.ql"), "select 2").unwrap();
         drain_one_codeql_run(&mut app);
         assert_eq!(
             app.status,
@@ -2937,7 +3071,12 @@ fn a_codeql_query_runs_on_each_database_checked_in_the_list() {
             let text =
                 std::fs::read_to_string(crate::codeql_query::query_text_path(&e.output, &e.query))
                     .unwrap();
-            assert_eq!(text, "select 2", "the buffer, not the file");
+            let ran = if e.database == "app" {
+                "select 1"
+            } else {
+                "select 2"
+            };
+            assert_eq!(text, ran, "on {}", e.database);
         }
     });
 }
@@ -3696,6 +3835,177 @@ fn codeql_cli_version_update_check_and_download() {
     });
 }
 
+/// #578: with no CLI in settings, on `PATH` or in croft's cache, running a
+/// query downloads one and then runs it, a pack's queries in turn; a failed
+/// download says why and leaves no run behind, and a cancel drops the wait.
+#[cfg(unix)]
+#[test]
+fn a_query_run_without_a_cli_downloads_one_and_then_runs() {
+    use crate::widgets::command_palette::Command;
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    if crate::codeql_cli::asset_name(os, arch).is_none()
+        || crate::proc::find::on_path("codeql").is_some()
+    {
+        return;
+    }
+    with_codeql_env(|_, tmp| {
+        let bin = tempfile::tempdir().unwrap();
+        let script = std::fs::read_to_string(fake_codeql(bin.path(), "col0\n1\n", 0, "")).unwrap();
+        let zip = bin.path().join("release.zip");
+        crate::codeql_cli::write_test_archive(&zip, &script);
+        let urls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut app = codeql_query_fixture(tmp, "select 1");
+        let settle = |app: &mut App| {
+            wait_codeql("CLI download", || {
+                app.drain_codeql_cli_download();
+                app.codeql_jobs.cli_download.is_none()
+            });
+        };
+        let runs = || crate::codeql_query::History::load(&App::codeql_history_path()).entries;
+
+        app.codeql_jobs.cli_net = offline_codeql_net("2.30.0", None, urls.clone());
+        app.run_command(Command::CodeqlRunQuery);
+        assert_eq!(
+            app.status,
+            "Downloading the CodeQL CLI; q.ql runs when it is ready"
+        );
+        settle(&mut app);
+        assert_eq!(
+            app.status,
+            "Could not install the CodeQL CLI: download failed: offline"
+        );
+        assert!(app.codeql_jobs.cli_wait.is_none() && app.codeql_jobs.run.is_none());
+        assert!(runs().is_empty(), "nothing ran, so no history entry");
+
+        app.run_command(Command::CodeqlRunQuery);
+        app.run_command(Command::CodeqlCancelRunningQuery);
+        settle(&mut app);
+        assert!(app.codeql_jobs.cli_wait.is_none() && app.codeql_jobs.run.is_none());
+
+        // Esc drops a whole batch that waits, its first query too.
+        let other = tmp.join("r.ql");
+        std::fs::write(&other, "select 2").unwrap();
+        app.run_codeql_batch(vec![tmp.join("q.ql"), other.clone()], "none");
+        app.handle_codeql_key(KeyEvent::from(KeyCode::Esc));
+        assert!(!app.codeql_jobs.run_pending() && app.codeql_jobs.run_queue.is_empty());
+        settle(&mut app);
+
+        // A selection in a query saved again since is not evaluated.
+        let q = tmp.join("q.ql");
+        app.run_codeql_file(q.clone(), "select 1");
+        let quick = crate::codeql_qs::QuickEval {
+            span: crate::codeql_qs::Span {
+                line: 1,
+                column: 1,
+                end_line: 1,
+                end_column: 6,
+            },
+            count: false,
+            label: String::from("select"),
+        };
+        let mut held = app.codeql_jobs.cli_wait.take().unwrap();
+        held.mode = super::super::codeql::CodeqlRunMode::Quick(quick);
+        std::fs::write(&q, "\nselect 1").unwrap();
+        app.resume_held_codeql_run(held);
+        assert_eq!(
+            app.status,
+            "q.ql changed while the CodeQL CLI downloaded; select what to evaluate again"
+        );
+        assert!(!app.codeql_jobs.run_pending());
+        std::fs::write(&q, "select 1").unwrap();
+        settle(&mut app);
+
+        app.codeql_jobs.cli_net = offline_codeql_net("2.30.0", Some(zip), urls);
+        app.run_codeql_batch(vec![tmp.join("q.ql"), other], "none");
+        assert!(app.codeql_jobs.cli_wait.is_some());
+        // Meanwhile another query is turned away, not put in its place, and
+        // selecting another database does not move what was asked for.
+        app.run_command(Command::CodeqlRunQuery);
+        assert_eq!(
+            app.status,
+            "A CodeQL query is already waiting for the CLI to download"
+        );
+        let mut store = crate::codeql_db::DatabaseStore::load(&App::codeql_db_store_path());
+        let asked = store.databases[store.current.unwrap()].path.clone();
+        let mut second = store.databases[store.current.unwrap()].clone();
+        second.path = tmp.join("second-db");
+        std::fs::create_dir_all(&second.path).unwrap();
+        store.databases.push(second);
+        store.current = Some(store.databases.len() - 1);
+        store.save(&App::codeql_db_store_path()).unwrap();
+        // The query is saved again too: the text on record is what ran.
+        std::fs::write(tmp.join("q.ql"), "select 3").unwrap();
+        settle(&mut app);
+        wait_for_codeql(&mut app);
+        assert_eq!(app.status, "Ran 2 CodeQL queries");
+        let done = runs();
+        assert_eq!(done.len(), 2);
+        assert!(
+            done.iter()
+                .all(|e| e.database_path.as_ref() == Some(&asked))
+        );
+        let first = done.iter().find(|e| e.query.ends_with("q.ql")).unwrap();
+        let text = crate::codeql_query::query_text_path(&first.output, &first.query);
+        assert_eq!(std::fs::read_to_string(text).unwrap(), "select 3");
+        assert!(
+            done.iter()
+                .all(|e| e.status == crate::codeql_query::RunStatus::Succeeded)
+        );
+    });
+}
+
+/// While a batch waits for the CLI, "Delete Unused Databases" keeps the
+/// databases it is for, and one removed by hand fails alone.
+#[cfg(unix)]
+#[test]
+fn a_batch_that_waits_for_the_cli_keeps_its_databases_and_loses_only_a_removed_one() {
+    with_codeql_env(|_, tmp| {
+        let bin = tempfile::tempdir().unwrap();
+        let mut app = codeql_query_fixture(tmp, "select 1");
+        let cache = App::codeql_db_cache_dir();
+        let mut store = crate::codeql_db::DatabaseStore::load(&App::codeql_db_store_path());
+        let [first, second, idle] = ["first", "second", "idle"].map(|name| {
+            let path = make_codeql_db(&cache.join(name), name, "go");
+            store.add(&path).unwrap();
+            path
+        });
+        store.current = Some(0);
+        store.save(&App::codeql_db_store_path()).unwrap();
+
+        let query = tmp.join("q.ql");
+        app.codeql_jobs.batch = (2, 0);
+        app.codeql_jobs.cli_wait = Some(super::super::codeql::CodeqlHeldRun {
+            query: query.clone(),
+            source: String::from("select 1"),
+            on_disk: Some(String::from("select 1")),
+            mode: super::super::codeql::CodeqlRunMode::Whole,
+            database: first.clone(),
+        });
+        let next = crate::codeql_query::QueuedRun {
+            query,
+            database: second.clone(),
+        };
+        app.codeql_jobs.run_queue.push_back(next);
+        assert_eq!(app.unused_codeql_databases(), [idle]);
+
+        let mut store = crate::codeql_db::DatabaseStore::load(&App::codeql_db_store_path());
+        store.databases.retain(|db| db.path != first);
+        store.save(&App::codeql_db_store_path()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let program = fake_codeql(bin.path(), "col0\n1\n", 0, "");
+        let installed = Ok((String::from("2.30.0"), program));
+        tx.send(crate::codeql_cli::JobUpdate::Done(installed))
+            .unwrap();
+        app.codeql_jobs.cli_download = Some(rx);
+        app.drain_codeql_cli_download();
+        wait_for_codeql(&mut app);
+        assert_eq!(app.status, "Ran 2 CodeQL queries, 1 failed");
+        let ran = crate::codeql_query::History::load(&App::codeql_history_path()).entries;
+        let on: Vec<_> = ran.iter().map(|e| e.database_path.clone()).collect();
+        assert_eq!(on, [Some(second)]);
+    });
+}
+
 /// Spawning `codeql` retries a briefly busy executable (ETXTBSY) for stdout,
 /// command, and version calls, fails within a bounded window if it stays busy,
 /// and fails immediately when the binary is missing.
@@ -3973,6 +4283,7 @@ fn codeql_async_query_walk_lifecycle_and_workspace_switch() {
             "fixture: a's walk in flight"
         );
         app.change_workspace_root(b.path().to_path_buf());
+        app.settle_workspace_load();
         wait_for_codeql_queries(&mut app);
         let names: Vec<&str> = app.codeql.queries.iter().map(|p| p.name.as_str()).collect();
         assert!(
@@ -3987,6 +4298,7 @@ fn codeql_async_query_walk_lifecycle_and_workspace_switch() {
         let mut app2 = codeql_app(a.path().to_path_buf());
         app2.open_codeql_view();
         app2.change_workspace_root(b.path().to_path_buf());
+        app2.settle_workspace_load();
         // Undrained, a's walk is still in flight; reopening walks b instead of waiting on a.
         app2.open_codeql_view();
         wait_for_codeql_queries(&mut app2);
@@ -4524,7 +4836,7 @@ fn codeql_run_variant_analysis_bundles_the_query_and_posts_it_to_the_controller(
 echo "codeql $*" >> '{log}'
 case "$1 $2" in
   "pack install") exit 0 ;;
-  "pack bundle") out="${{3#--output=}}"; dir="$5"
+  "pack bundle") out="${{4#--output=}}"; dir="$6"
      {{ cat "$dir/qlpack.yml"; (cd "$dir" && find . -type f | sort); }} > "$out" ;;
 esac
 "#,
@@ -4699,6 +5011,155 @@ echo '{{"id": 4242, "actions_workflow_run_id": 99, "skipped_repositories": {{"no
         app.editor.dirty = true;
         app.run_command(Command::CodeqlRunVariantAnalysis);
         assert!(app.status.contains("Save the query"), "{}", app.status);
+    });
+}
+
+/// #578: "CodeQL: Run Variant Analysis with Published Pack" downloads the pack,
+/// posts its alert queries to the controller, and names the run after the pack.
+#[test]
+fn codeql_run_variant_analysis_with_a_published_pack_posts_its_alert_queries() {
+    use crate::codeql_submit::load_submitted;
+    use crate::codeql_variant::{Item, VariantConfig};
+    use crate::widgets::command_palette::Command;
+    use base64::Engine;
+
+    with_codeql_env(|_home, tmp| {
+        let pack = tmp.join("packages/codeql/python-queries/1.8.11");
+        std::fs::create_dir_all(pack.join("Security")).unwrap();
+        std::fs::write(
+            pack.join("qlpack.yml"),
+            "name: codeql/python-queries\nextractor: python\n",
+        )
+        .unwrap();
+        for (name, kind) in [
+            ("Security/Inject.ql", "path-problem"),
+            ("Lines.ql", "metric"),
+        ] {
+            std::fs::write(pack.join(name), format!("/**\n * @kind {kind}\n */")).unwrap();
+        }
+        // A library the pack brings along, which the registry may not have.
+        let library = pack.join(".codeql/libraries/acme/shared/0.0.1");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(library.join("qlpack.yml"), "library: true").unwrap();
+        let queries =
+            serde_json::to_string(&[pack.join("Security/Inject.ql"), pack.join("Lines.ql")])
+                .unwrap();
+        let log = tmp.join("log");
+        let codeql = write_script(
+            tmp,
+            "codeql",
+            &format!(
+                r#"#!/bin/sh
+echo "codeql $*" >> '{log}'
+case "$1 $2 $3" in
+  "pack download acme/missing") echo "A fatal error occurred: no such pack" >&2; exit 2 ;;
+  "resolve queries"*) echo '{queries}' ;;
+  "pack bundle"*) cp "$7/qlpack.yml" "${{5#--output=}}" ;;
+esac
+"#,
+                log = log.display()
+            ),
+        );
+        let body = tmp.join("body.json");
+        let gh = write_script(
+            tmp,
+            "gh",
+            &format!(
+                r#"#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = --input ] && cp "$2" '{}'; shift; done
+echo '{{"id": 7}}'
+"#,
+                body.display()
+            ),
+        );
+        std::fs::create_dir(tmp.join("ws")).unwrap();
+        let mut app = codeql_app(tmp.join("ws"));
+        app.gh_program = gh;
+        app.set_codeql_program(codeql);
+        let run = |app: &mut App, reference: &str| {
+            app.run_command(Command::CodeqlRunVariantPack);
+            app.input_prompt.as_mut().expect("which pack").value = String::from(reference);
+            app.submit_input_prompt();
+        };
+
+        run(&mut app, "python-queries");
+        assert!(
+            app.status.ends_with("is not a pack: write scope/name"),
+            "{}",
+            app.status
+        );
+        run(&mut app, "codeql/python-queries");
+        assert!(
+            app.status.contains("controller repository"),
+            "{}",
+            app.status
+        );
+
+        let mut config = VariantConfig::default();
+        config.set_controller("me/ctl").unwrap();
+        config.add_repo(None, "a/b").unwrap();
+        config.select(Item::Repo(None, 0)).unwrap();
+        config.save(&App::codeql_variant_path()).unwrap();
+
+        run(&mut app, "acme/missing");
+        wait_until(20, 10, "a pack that is not there", || {
+            app.drain_codeql_variant_submit()
+        });
+        assert!(
+            app.status.contains("downloading the pack failed"),
+            "{}",
+            app.status
+        );
+        assert!(load_submitted(&App::codeql_variant_runs_path()).is_empty());
+
+        app.codeql.language = crate::codeql_db::LANGUAGE_IDS
+            .iter()
+            .position(|l| *l == "python");
+        for code in ['Y', 'y'] {
+            assert!(app.handle_cmd_k_chord(key(KeyCode::Char(code), KeyModifiers::SHIFT)));
+            let offered = app.input_prompt.take().expect("the prompt").value;
+            assert_eq!(offered, "codeql/python-queries", "{code}");
+        }
+        run(&mut app, "codeql/python-queries@1.8.11:Security");
+        assert_eq!(
+            app.status,
+            "Submitting codeql/python-queries@1.8.11:Security as a variant analysis against a/b\u{2026}"
+        );
+        wait_until(20, 10, "variant submission", || {
+            app.drain_codeql_variant_submit()
+        });
+        assert_eq!(
+            app.status,
+            "Variant analysis 7 of codeql/python-queries@1.8.11:Security submitted: https://github.com/me/ctl/actions"
+        );
+        assert_eq!(
+            app.codeql.variant_runs,
+            ["codeql/python-queries@1.8.11:Security \u{b7} submitted"]
+        );
+        let asked = std::fs::read_to_string(&log).unwrap();
+        for call in [
+            "codeql pack download codeql/python-queries@1.8.11\n",
+            "codeql resolve queries --format=json codeql/python-queries@1.8.11:Security\n",
+        ] {
+            assert!(asked.contains(call), "{asked}");
+        }
+        for step in ["install", "bundle"] {
+            let call = format!(
+                "codeql pack {step} --additional-packs={} ",
+                library.display()
+            );
+            assert!(asked.contains(&call), "{asked}");
+        }
+        let sent: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&body).unwrap()).unwrap();
+        assert_eq!(sent["language"], "python");
+        let bundled = base64::engine::general_purpose::STANDARD
+            .decode(sent["query_pack"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(bundled).unwrap(),
+            "name: codeql/python-queries\nextractor: python\ndefaultSuite:\n  - query: \"Security/Inject.ql\"\n"
+        );
     });
 }
 
@@ -5108,6 +5569,134 @@ fn real_published_pack_runs_on_the_selected_database() {
             "{sarif}"
         );
         assert_eq!(entry.results, Some(1));
+    });
+}
+
+/// The real CLI bundles a published pack whose library was never published
+/// itself (#578): `pack create` lays the pack out as the registry would hand
+/// it over, and no workspace is near it when croft sends it.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs the CodeQL CLI and codeql/python-all; set CROFT_TEST_CODEQL"]
+fn real_published_pack_brings_its_unpublished_library_along() {
+    use crate::codeql_variant::{Item, VariantConfig};
+    use base64::Engine;
+    let codeql = PathBuf::from(std::env::var("CROFT_TEST_CODEQL").unwrap());
+    with_codeql_env(|_home, tmp| {
+        let author = tmp.join("author");
+        for (file, text) in [
+            ("codeql-workspace.yml", "provide:\n  - \"*/qlpack.yml\"\n"),
+            (
+                "shared/qlpack.yml",
+                "name: acme/shared\nversion: 0.0.1\nlibrary: true\n",
+            ),
+            (
+                "shared/AcmeShared.qll",
+                "string acmeGreeting() { result = \"hello\" }\n",
+            ),
+            (
+                "app/qlpack.yml",
+                "name: acme/app-queries\nversion: 0.0.1\nextractor: python\ndependencies:\n  acme/shared: \"*\"\n  codeql/python-all: \"*\"\n",
+            ),
+            (
+                "app/Files.ql",
+                "/**\n * @name Files\n * @kind problem\n * @id acme/files\n * @problem.severity warning\n */\nimport python\nimport AcmeShared\n\nfrom Module m\nselect m, acmeGreeting()\n",
+            ),
+        ] {
+            let path = author.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let registry = tmp.join("registry");
+        let app_pack = author.join("app").display().to_string();
+        let output = format!("--output={}", registry.display());
+        for args in [
+            vec!["pack", "install", &app_pack],
+            vec!["pack", "create", &output, &app_pack],
+        ] {
+            let out = std::process::Command::new(&codeql)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        std::fs::remove_dir_all(&author).unwrap();
+        let published = registry.join("acme/app-queries/0.0.1");
+        assert!(
+            published
+                .join(".codeql/libraries/acme/shared/0.0.1/AcmeShared.qll")
+                .is_file()
+        );
+
+        // The real CLI, but for asking the registry for this pack by name.
+        let wrapped = write_script(
+            tmp,
+            "codeql",
+            &format!(
+                r#"#!/bin/sh
+case "$1 $2" in
+  "pack download") [ "$3" = acme/app-queries ] && exit 0 ;;
+  "resolve queries") [ "$4" = acme/app-queries ] && exec '{codeql}' resolve queries --format=json '{published}' ;;
+esac
+exec '{codeql}' "$@"
+"#,
+                codeql = codeql.display(),
+                published = published.display()
+            ),
+        );
+        let body = tmp.join("body.json");
+        let gh = write_script(
+            tmp,
+            "gh",
+            &format!(
+                r#"#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = --input ] && cp "$2" '{}'; shift; done
+echo '{{"id": 7}}'
+"#,
+                body.display()
+            ),
+        );
+        let mut config = VariantConfig::default();
+        config.set_controller("me/ctl").unwrap();
+        config.add_repo(None, "a/b").unwrap();
+        config.select(Item::Repo(None, 0)).unwrap();
+        config.save(&App::codeql_variant_path()).unwrap();
+        std::fs::create_dir(tmp.join("ws")).unwrap();
+        let mut app = codeql_app(tmp.join("ws"));
+        app.gh_program = gh;
+        app.set_codeql_program(wrapped);
+
+        let mut send = |reference: &str| {
+            app.run_codeql_variant_pack(reference);
+            wait_until(1500, 200, reference, || app.drain_codeql_variant_submit());
+            assert!(app.status.contains("submitted"), "{}", app.status);
+            let sent: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&body).unwrap()).unwrap();
+            assert_eq!(sent["language"], "python");
+            let bundle = tmp.join("sent.tgz");
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(sent["query_pack"].as_str().unwrap())
+                .unwrap();
+            std::fs::write(&bundle, bytes).unwrap();
+            let listing = std::process::Command::new("tar")
+                .arg("-tzf")
+                .arg(&bundle)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&listing.stdout).into_owned()
+        };
+        let listing = send("acme/app-queries");
+        for file in ["Files.ql", "acme/shared/0.0.1/AcmeShared.qll"] {
+            assert!(listing.lines().any(|l| l.ends_with(file)), "{listing}");
+        }
+        // One of GitHub's own, from the registry.
+        let query = "Security/CWE-078/CommandInjection.ql";
+        let listing = send(&format!("codeql/python-queries:{query}"));
+        assert!(listing.lines().any(|l| l.ends_with(query)), "{listing}");
     });
 }
 

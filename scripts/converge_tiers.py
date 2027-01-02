@@ -2,14 +2,14 @@
 """ICF-exact 8-tier ELF section convergence for croft release packing.
 
 Iteratively links with `ld.lld -Map` + `--print-icf-sections` and traces
-4 KiB raw-probe cold-pager page faults across all 5 CLI and 10 TUI workloads
+4 KiB raw-probe cold-pager page faults across all 5 CLI and 9 TUI workloads
 (both `--zen` and default non-`--zen` sidebar UI, separating main-thread +
 fork-child paths from background-thread paths) until:
   - CLI faults = 0 across all 5 CLI workloads
-  - Fast TUI workloads (empty_ws, empty_norm, sqlite, tgz, csv, rs, cs, cpp)
+  - Fast TUI workloads (empty_ws, empty_norm, tgz, csv, rs, cs, cpp)
     main+fork faults stay inside WARM_RO + FAST_TEXT
   - Heavy TUI workloads (md, svg) main+fork faults stay inside WARM_RO + FAST_TEXT + WARM_TEXT
-  - ICE_RO faults = 0 and ICE_TEXT faults = 0 across all 15 workloads (multi-trial)
+  - ICE_RO faults = 0 and ICE_TEXT faults = 0 across all 14 workloads (multi-trial)
 
 Output layout (8 compressed cold regions, matching COLD_MAX_REGIONS = 8):
   LOAD_R:
@@ -18,7 +18,7 @@ Output layout (8 compressed cold regions, matching COLD_MAX_REGIONS = 8):
     .rodata.str     (UNCOMPRESSED: .rodata.str1.{1,2,4})
     .rodata.warm    (WARM_RO:      pre-first-frame TUI rodata, prewarmed)
     .rodata.post    (POST_RO:      post-first-frame / bg rodata incl. libring, lazy)
-    .rodata         (ICE_RO:       LZMA1, 0 faults on all 15 workloads)
+    .rodata         (ICE_RO:       LZMA1, 0 faults on all 14 workloads)
     .rodata.ts_pack (UNCOMPRESSED, already compressed tree-sitter tables)
     .gcc_except_table + .eh_frame_hdr + .eh_frame (COLD_EH: LZMA1)
 
@@ -28,7 +28,7 @@ Output layout (8 compressed cold regions, matching COLD_MAX_REGIONS = 8):
     .text.fast      (FAST_TEXT:    fast TUI workloads main+fork code, LZ4/e8, prewarmed)
     .text.warm      (WARM_TEXT:    heavy TUI (md/svg) main+fork code, zstd/pie, prewarmed)
     .text.post      (POST_TEXT:    post-first-frame & background thread code, zstd/pie, lazy)
-    .text           (ICE_TEXT:     LZMA1 + PIE BCJ, 0 faults on all 15 workloads)
+    .text           (ICE_TEXT:     LZMA1 + PIE BCJ, 0 faults on all 14 workloads)
 """
 
 from __future__ import annotations
@@ -36,12 +36,13 @@ from __future__ import annotations
 import argparse
 import bisect
 import fcntl
+import json
 import os
 import pty
 import re
 import select
+import shutil
 import signal
-import sqlite3
 import struct
 import subprocess
 import tarfile
@@ -57,12 +58,60 @@ MPROT_RE = re.compile(r"mprotect\(0x([0-9a-f]+),\s*(\d+),\s*PROT_NONE\)")
 SEGV_RE = re.compile(r"SIGSEGV.*si_addr=0x([0-9a-f]+)")
 CLONE_RET_RE = re.compile(r"=\s*(\d+)\s*$")
 
-WORKLOAD_ORDER = ("rs", "cs", "cpp", "md", "sqlite", "csv", "svg", "tgz")
-FAST_WORKLOADS = frozenset({"empty_ws", "empty_norm", "sqlite", "tgz", "csv", "rs", "cs", "cpp"})
+WORKLOAD_ORDER = ("rs", "cs", "cpp", "md", "csv", "svg", "tgz")
+FAST_WORKLOADS = frozenset({"empty_ws", "empty_norm", "tgz", "csv", "rs", "cs", "cpp"})
 # Non-mutating scroll sequence (10x PageDown + 10x DownArrow). Avoids
 # printable keys like `j` that edit the buffer in VS Code mode and trigger
 # an unsaved-changes prompt on Ctrl+Q during PGO training.
 SCROLL_KEYS: list[bytes] = [b"\x1b[6~"] * 10 + [b"\x1b[B"] * 10
+INTERACTIVE_KEYS: list[bytes] = (
+    SCROLL_KEYS
+    + [b"\x06", b"f", b"n", b" ", b"\x1b"]
+    + [b"\x10", b"m", b"o", b"d", b"\x1b"]
+    + [b"\x10", b">", b"w", b"r", b"a", b"p", b"\x1b"]
+    + [b"\x02", b"\x02"]
+)
+EDIT_AND_UNDO_KEYS: list[bytes] = (
+    SCROLL_KEYS
+    + [b"x", b"y", b"z", b"\x7f", b"!"]
+    + [b"\x1a"] * 8
+    + [b"\x06", b"f", b"n", b"\x1b"]
+)
+WORKSPACE_KEYS: list[bytes] = [
+    b"\x1b[B",
+    b"\x1b[B",
+    b"\x1b[C",
+    b"\x1b[B",
+    b"\r",
+    b"\x10",
+    b"a",
+    b"p",
+    b"p",
+    b"\x1b",
+    b"\x10",
+    b">",
+    b"s",
+    b"h",
+    b"o",
+    b"w",
+    b" ",
+    b"s",
+    b"e",
+    b"a",
+    b"r",
+    b"c",
+    b"h",
+    b"\r",
+    b"i",
+    b"t",
+    b"e",
+    b"m",
+    b"\r",
+    b"\x1b",
+    b"\x0a",
+    b"\x0a",
+    b"\x0a",
+]
 
 
 def parse_sections(binary: str) -> dict[str, tuple[int, int]]:
@@ -444,9 +493,20 @@ def warm_home_once(
 def make_fixtures(base_dir: str, repo_root: Path) -> dict[str, str]:
     paths: dict[str, str] = {}
     ws_empty = os.path.join(base_dir, "ws_empty")
-    os.makedirs(ws_empty)
+    os.makedirs(ws_empty, exist_ok=True)
     paths["empty_ws"] = ws_empty
-    paths["large_rs"] = str(repo_root / "src/app/mod.rs")
+
+    rs_dst = os.path.join(base_dir, "app_mod.rs")
+    rs_src = repo_root / "src/app/mod.rs"
+    if rs_src.is_file():
+        shutil.copy2(rs_src, rs_dst)
+    else:
+        with open(rs_dst, "w", encoding="utf-8") as f:
+            for i in range(400):
+                f.write(
+                    f"pub fn item_{i}(x: usize) -> usize {{ x.wrapping_add({i}) }}\n"
+                )
+    paths["large_rs"] = rs_dst
 
     cs_path = os.path.join(base_dir, "big.cs")
     with open(cs_path, "w") as f:
@@ -475,19 +535,94 @@ def make_fixtures(base_dir: str, repo_root: Path) -> dict[str, str]:
             )
         f.write("}\n")
     paths["large_cpp"] = cpp_path
-    paths["large_md"] = str(repo_root / "docs/ARCHITECTURE.md")
 
-    db_path = os.path.join(base_dir, "bench.sqlite")
-    conn = sqlite3.connect(db_path)
-    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score REAL)")
-    conn.executemany(
-        "INSERT INTO items (name, score) VALUES (?, ?)",
-        [(f"row_{i}", i * 0.125) for i in range(2000)],
+    py_path = os.path.join(base_dir, "big.py")
+    with open(py_path, "w", encoding="utf-8") as f:
+        f.write(
+            "from __future__ import annotations\n"
+            "from dataclasses import dataclass\n"
+            "from typing import Iterable\n\n"
+        )
+        for i in range(120):
+            f.write(
+                f"@dataclass\n"
+                f"class Item{i}:\n"
+                f"    id: int = {i}\n"
+                f'    name: str = "item_{i}"\n\n'
+                f"    async def score(self, weights: Iterable[float]) -> float:\n"
+                f'        tag = f"{{self.name}}:{{self.id}}"\n'
+                f"        return sum(w * (self.id + 1) for w in weights) + len(tag)\n\n"
+            )
+    paths["large_py"] = py_path
+
+    ts_path = os.path.join(base_dir, "big.ts")
+    with open(ts_path, "w", encoding="utf-8") as f:
+        f.write("export interface RecordItem<T> { id: number; name: string; payload: T; }\n\n")
+        for i in range(120):
+            f.write(
+                f"export async function computeItem{i}<T extends number>(items: RecordItem<T>[]): Promise<number> {{\n"
+                f"  let total = {i};\n"
+                f"  for (const it of items) {{ total += it.payload + it.name.length; }}\n"
+                f"  return total;\n"
+                f"}}\n\n"
+            )
+    paths["large_ts"] = ts_path
+
+    json_path = os.path.join(base_dir, "big.json")
+    payload = {
+        "name": "croft-pgo-fixture",
+        "items": [
+            {
+                "id": i,
+                "label": f"item_{i}",
+                "enabled": (i % 2 == 0),
+                "tags": [f"tag_{i % 7}", f"group_{i % 3}"],
+                "metrics": {"score": round(i * 0.25, 2), "rank": i % 100},
+            }
+            for i in range(200)
+        ],
+    }
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+        f.write("\n")
+    paths["large_json"] = json_path
+
+    go_path = os.path.join(base_dir, "big.go")
+    with open(go_path, "w", encoding="utf-8") as f:
+        f.write('package bench\n\nimport "fmt"\n\n')
+        for i in range(120):
+            f.write(
+                f"type Worker{i} struct {{ ID int; Name string }}\n"
+                f'func (w Worker{i}) Label() string {{ return fmt.Sprintf("%s:%d", w.Name, w.ID + {i}) }}\n\n'
+            )
+    paths["large_go"] = go_path
+
+    ws_multi = os.path.join(base_dir, "ws_multi")
+    ws_src = os.path.join(ws_multi, "src")
+    os.makedirs(ws_src, exist_ok=True)
+    shutil.copy2(py_path, os.path.join(ws_src, "app.py"))
+    shutil.copy2(ts_path, os.path.join(ws_src, "web.ts"))
+    shutil.copy2(go_path, os.path.join(ws_src, "server.go"))
+    shutil.copy2(json_path, os.path.join(ws_multi, "config.json"))
+    Path(ws_src, "main.rs").write_text(
+        'fn main() {\n    let item = "croft-workspace";\n    println!("{item}");\n}\n',
+        encoding="utf-8",
     )
-    conn.execute("CREATE VIEW top_items AS SELECT id, name, score FROM items WHERE score > 100")
-    conn.commit()
-    conn.close()
-    paths["sqlite"] = db_path
+    Path(ws_multi, "README.md").write_text(
+        "# Workspace Fixture\n\nContains `item` entries for search and tree PGO.\n",
+        encoding="utf-8",
+    )
+    paths["workspace_ws"] = ws_multi
+
+    md_dst = os.path.join(base_dir, "ARCHITECTURE.md")
+    md_src = repo_root / "docs/ARCHITECTURE.md"
+    if md_src.is_file():
+        shutil.copy2(md_src, md_dst)
+    else:
+        with open(md_dst, "w", encoding="utf-8") as f:
+            for i in range(200):
+                f.write(f"## Section {i}\n\nParagraph text with `code_{i}` and **bold**.\n\n")
+    paths["large_md"] = md_dst
 
     csv_path = os.path.join(base_dir, "bench.csv")
     with open(csv_path, "w") as f:
@@ -891,13 +1026,12 @@ def main() -> None:
             ("cs", fx["large_cs"], ["--zen"], scroll_keys),
             ("cpp", fx["large_cpp"], ["--zen"], None),
             ("md", fx["large_md"], ["--zen"], None),
-            ("sqlite", fx["sqlite"], ["--zen"], None),
             ("csv", fx["csv"], ["--zen"], None),
             ("svg", fx["svg"], ["--zen"], None),
             ("tgz", fx["tgz"], ["--zen"], None),
         ]
         all_tui_jobs = empty_tui_jobs + other_tui_jobs
-        racy_workloads = {"empty_ws", "empty_norm", "rs", "svg", "sqlite"}
+        racy_workloads = {"empty_ws", "empty_norm", "rs", "svg"}
 
         icf_all: dict[str, set[str]] = {k: set(v) for k, v in icf0.items()}
 
@@ -1147,7 +1281,7 @@ def main() -> None:
                                             warm_t.append(in_sec)
                                             a_wt += 1
 
-            # 4. All 10 TUI workloads POST-first-frame (warm-HOME, settle_s=0.55, SIGTERM):
+            # 4. All 9 TUI workloads POST-first-frame (warm-HOME, settle_s=0.55, SIGTERM):
             #    any ICE_RO / ICE_TEXT fault (main OR bg thread) -> POST_RO / POST_TEXT
             run_full_post = (cli_f == 0 and emp_pre_nf == 0 and tui_pre_nf == 0) or (rd == args.rounds)
             if run_full_post or rd == 1:

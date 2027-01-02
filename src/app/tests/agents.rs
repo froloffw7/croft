@@ -73,6 +73,7 @@ fn diffing_a_lane_refuses_without_base_and_drops_on_root_switch() {
             branch: String::from("agent/fix"),
             agent: None,
             base: None,
+            launch_owed: false,
         },
     );
     app.diff_worktree_lane();
@@ -87,6 +88,7 @@ fn diffing_a_lane_refuses_without_base_and_drops_on_root_switch() {
             branch: String::from("agent/fix"),
             agent: None,
             base: Some(String::from("main")),
+            launch_owed: false,
         },
     );
     app.diff_worktree_lane();
@@ -111,6 +113,7 @@ fn collab_participant_actions_rows_and_caret_colors() {
         ("grant:3", Some((ParticipantVerb::Grant, 3))),
         ("revoke:0", Some((ParticipantVerb::Revoke, 0))),
         ("kick:12", Some((ParticipantVerb::Kick, 12))),
+        ("deny:5", Some((ParticipantVerb::Deny, 5))),
         ("grant:", None),
         ("promote:1", None),
         ("grant", None),
@@ -477,6 +480,7 @@ fn downed_navigator_latches_rearms_on_reactivation_or_rewrite_and_clears_turn_co
     app.pair.last_noted_file = Some(String::from("a.rs"));
     app.pair.noted_files.insert(String::from("a.rs"));
     app.change_workspace_root(other.path().to_path_buf());
+    app.settle_workspace_load();
     assert!(app.pair.host.is_none());
     assert_eq!(app.pair.notes_this_turn, 0);
     assert!(app.pair.last_noted_file.is_none());
@@ -491,7 +495,7 @@ fn downed_navigator_latches_rearms_on_reactivation_or_rewrite_and_clears_turn_co
 fn only_one_croft_self_appoints_the_navigator_owner_and_reroot_reannounces_refusal() {
     use std::time::{Duration, Instant};
     let cache = tempfile::tempdir().unwrap();
-    let _cache = crate::session_state::CacheDirForThisTestThread::set(cache.path());
+    let _cache = crate::paths::CacheDirForThisTestThread::set(cache.path());
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(crate::session::sessions_dir()).unwrap();
@@ -561,6 +565,7 @@ fn only_one_croft_self_appoints_the_navigator_owner_and_reroot_reannounces_refus
     )
     .unwrap();
     b.change_workspace_root(second.path().to_path_buf());
+    b.settle_workspace_load();
     b.status = String::from("Saved src/foo.rs");
     b.pair.last_check = None;
     b.maybe_seat_navigator();
@@ -683,6 +688,7 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
     app.pair.spawn_override = Some(Box::new(local_test_spawn));
 
     app.change_workspace_root(b.path().to_path_buf());
+    app.settle_workspace_load();
 
     let crate::app::agents_collab::PairState {
         host,
@@ -710,6 +716,7 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
         proactive_scanned,
         spawn_override,
         thinking: _,
+        visuals: _,
     } = &app.pair;
     assert!(host.is_none());
     assert!(models_rx.is_none());
@@ -1338,8 +1345,9 @@ fn fix_with_navigator_lands_on_the_diagnostic_and_refuses_without_a_seat() {
     let make_action = || {
         vec![crate::lsp::manager::CodeActionItem {
             title: String::from("Remove unused import"),
+            kind: None,
             server: String::from("rust-analyzer"),
-            edits: Vec::new(),
+            edits: Ok(Vec::new()),
             command: None,
             needs_resolve: false,
             resolve_action: None,
@@ -1806,6 +1814,7 @@ fn a_first_change_croft_has_no_record_of_refuses_instead_of_guessing() {
 
     let mut app = app_with_working_agent(&repo, hist.path(), "claude");
     app.add_workspace_folder(outside.clone());
+    app.settle_workspace_load();
     let root = app.tree.root.clone();
     let notes = root.join("notes.txt");
     let both = root.join("both.txt");
@@ -1902,6 +1911,7 @@ fn a_tab_opened_after_the_first_write_never_becomes_its_baseline() {
 
     let mut app = app_with_working_agent(&repo, hist.path(), "claude");
     app.add_workspace_folder(plain_dir.clone());
+    app.settle_workspace_load();
     let f = app.tree.root.join("f.txt");
     let g = plain_dir.canonicalize().unwrap().join("g.txt");
     std::fs::write(&g, "A\n").unwrap();
@@ -2227,10 +2237,16 @@ fn agent_lane_settles_a_pending_read_for_its_original_workspace() {
     let changes = BTreeSet::from([f.clone()]);
     app.attribute_writes_to_working_agents_with(&changes, &changes);
     assert!(app.agent_ledger.lane("claude")[0].pre_agent.is_pending());
-    app.change_workspace_root_without_terminal_sync(other.path().to_path_buf());
+    app.load_workspace(
+        workspace_load::Request::Root(other.path().to_path_buf()),
+        false,
+        None,
+    );
+    app.settle_workspace_load();
     app.settle_pre_agent_reads();
     assert!(app.agent_ledger.is_empty());
-    app.change_workspace_root_without_terminal_sync(root);
+    app.load_workspace(workspace_load::Request::Root(root), false, None);
+    app.settle_workspace_load();
     assert_eq!(lane_changes(&mut app, &f), Some((1, 0)));
 }
 
@@ -2390,6 +2406,47 @@ fn agent_lane_verifies_the_prior_bytes_even_in_the_same_clock_tick() {
         panic!("expected a verified copy of the first write, got {baseline:?}");
     };
     let copy = crate::history::snapshot_file_in(dir.path(), &read.path, copy_millis).unwrap();
+    assert_eq!(std::fs::read(copy).unwrap(), b"first");
+}
+
+/// #983: the prior text of a file reached by a link is found in the history
+/// kept under the link too, and croft's copy of it stays found once the link
+/// leads to another file.
+#[cfg(unix)]
+#[test]
+fn agent_lane_baselines_survive_a_redirected_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let path = dir.path().join("link");
+    std::fs::write(&path, "second").unwrap();
+    crate::history::record_in(hist.path(), &path, b"first", 42).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    for name in ["real", "other"] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, "second").unwrap();
+        crate::history::record_in(hist.path(), &file, b"not it", 42).unwrap();
+    }
+    std::os::unix::fs::symlink(dir.path().join("real"), &path).unwrap();
+    let read = crate::app::agents_collab::PreAgentRead {
+        path: path.clone(),
+        token: 1,
+        written_hash: crate::agent_lane::content_hash(b"second"),
+        before_hash: Some(crate::agent_lane::content_hash(b"first")),
+        prior_millis: Some(1),
+        buffer: None,
+        created: false,
+        cutoff: std::time::UNIX_EPOCH + std::time::Duration::from_millis(43),
+    };
+    let baseline =
+        crate::app::agents_collab::read_pre_agent_baseline(hist.path(), store.path(), &read);
+    let crate::agent_lane::PreAgentBaseline::HistoryCopy { copy_millis, .. } = baseline else {
+        panic!("expected a verified copy of the first write, got {baseline:?}");
+    };
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("other"), &path).unwrap();
+    let copy =
+        crate::history::snapshot_file_in_resolved(store.path(), &path, &path, copy_millis).unwrap();
     assert_eq!(std::fs::read(copy).unwrap(), b"first");
 }
 
@@ -2621,8 +2678,10 @@ fn the_agent_review_queue_survives_a_restart_and_a_reroot() {
     assert!(app.tree.agent_touched.contains(&a), "Explorer dot restored");
 
     app.change_workspace_root(other.path().to_path_buf());
+    app.settle_workspace_load();
     assert!(app.agent_ledger.is_empty());
     app.change_workspace_root(tmp.path().to_path_buf());
+    app.settle_workspace_load();
     assert!(app.agent_ledger.is_unreviewed(&a));
 
     app.agent_ledger.mark_reviewed("claude", &a, 1, None);
@@ -2664,6 +2723,10 @@ fn worktree_lane_creation_agent_launch_fallback_and_chord() {
     app.lane_agent = Some(String::from("Probe"));
     let before = app.terminals.len();
     app.create_worktree_lane("fix login");
+    // Its pane does not wait for the folder, whose load can be cancelled.
+    assert!(app.workspace_load.is_some());
+    assert_eq!(app.terminals.len(), before + 1);
+    app.settle_workspace_load();
     let lane = tmp.path().join("repo-fix-login");
     assert!(lane.is_dir(), "worktree exists: {}", app.status);
     assert!(app.roots.iter().any(|r| r == lane.canonicalize().unwrap()));
@@ -2710,6 +2773,7 @@ fn worktree_lane_creation_agent_launch_fallback_and_chord() {
     // No lane_agent configured -> plain shell and guidance status.
     app.lane_agent = None;
     app.create_worktree_lane("docs");
+    app.settle_workspace_load();
     let pane = &app.terminals[app.active_terminal];
     assert_eq!(pane.manual_name(), Some("Lane: docs"));
     assert_eq!(app.lane_panes[&pane.uid()].agent, None);
@@ -2719,6 +2783,7 @@ fn worktree_lane_creation_agent_launch_fallback_and_chord() {
     app.agents = crate::agents::AgentTable::from_json(r#"[{ "name": "mute" }]"#);
     app.lane_agent = Some(String::from("mute"));
     app.create_worktree_lane("tests");
+    app.settle_workspace_load();
     let pane = &app.terminals[app.active_terminal];
     assert_eq!(pane.manual_name(), Some("Lane: tests"));
     assert_eq!(app.lane_panes[&pane.uid()].agent, None);
@@ -2762,6 +2827,7 @@ fn worktree_lane_session_restore_local_and_respawn() {
                 branch: String::from("agent/gone"),
                 agent: None,
                 base: None,
+                launch_owed: false,
             }),
         }],
         active: 0,
@@ -2792,6 +2858,7 @@ fn worktree_lane_session_restore_local_and_respawn() {
                     branch: String::from("agent/fix-login"),
                     agent: None,
                     base: None,
+                    launch_owed: false,
                 }),
             },
         ],
@@ -2816,6 +2883,7 @@ fn worktree_lane_session_restore_local_and_respawn() {
         branch: String::from("agent/fix-login"),
         agent: Some(String::from(agent)),
         base: None,
+        launch_owed: false,
     };
     let respawn_rec = crate::terminal_session::SessionRecord {
         panes: vec![
@@ -2850,6 +2918,7 @@ fn worktree_lane_session_restore_local_and_respawn() {
                     branch: String::from("agent/gone"),
                     agent: Some(String::from("probe-c")),
                     base: None,
+                    launch_owed: false,
                 }),
             },
         ],
@@ -2864,6 +2933,9 @@ fn worktree_lane_session_restore_local_and_respawn() {
         ]"#,
     );
     app.restore_terminal_session_with(true);
+    // The agents wait for the lane to be a workspace root.
+    app.add_workspace_folder(lane_dir.clone());
+    app.settle_workspace_load();
     assert_eq!(app.terminals.len(), 4);
     assert_eq!(app.active_terminal, 1);
     assert_eq!(
@@ -2925,6 +2997,7 @@ fn closing_a_lane_guards_dirty_tabs_and_sheets_then_closes_clean_tabs_and_pane()
     app.terminal_session_path = tmp.path().join("sessions.json");
     app.lane_agent = None;
     app.create_worktree_lane("fix login");
+    app.settle_workspace_load();
     let lane = tmp.path().join("repo-fix-login").canonicalize().unwrap();
     let main_file = repo.canonicalize().unwrap().join("seed.txt");
     let lane_uid = app.terminals[app.active_terminal].uid();
@@ -2954,6 +3027,10 @@ fn closing_a_lane_guards_dirty_tabs_and_sheets_then_closes_clean_tabs_and_pane()
     app.editor.insert_str("edited ");
     app.split_editor();
     app.editor.open_pinned(&main_file).unwrap();
+    // A split inherits the edits. Close that duplicate to keep this
+    // exercise specific to the lane tab in the unfocused group.
+    let shared = app.editor.find_buffer_tab(&lane_file).unwrap();
+    app.request_close_tab(shared);
     assert!(!app.editor.editors.iter().any(|e| e.dirty));
     app.active_scm_root = lane.clone();
     app.close_worktree_lane();
@@ -3025,6 +3102,7 @@ fn closing_a_lane_last_pane_replacement_and_reopened_pane_detachment() {
 
     // Closing a lane pane directly drops its lane association even when reopened.
     app.create_worktree_lane("fix login");
+    app.settle_workspace_load();
     let uid = app.terminals[app.active_terminal].uid();
     assert!(app.lane_panes.contains_key(&uid));
     assert!(app.close_active_terminal());
@@ -3039,6 +3117,7 @@ fn closing_a_lane_last_pane_replacement_and_reopened_pane_detachment() {
 
     // Closing a lane whose pane is the only terminal spawns a primary-root replacement.
     app.create_worktree_lane("solo");
+    app.settle_workspace_load();
     assert!(app.close_terminal_at(0));
     assert_eq!(app.terminals.len(), 1);
     let lane_uid = app.terminals[0].uid();
@@ -3109,6 +3188,7 @@ fn lane_root_badges_seat_precedence_and_duplicate_branch_disambiguation() {
     // Plain-shell lane shows branch badge, primary gets none, close clears it.
     app.lane_agent = None;
     app.create_worktree_lane("docs");
+    app.settle_workspace_load();
     app.sync_lane_root_badges();
     let docs_lane = tmp.path().join("repo-docs").canonicalize().unwrap();
     assert_eq!(
@@ -3126,6 +3206,7 @@ fn lane_root_badges_seat_precedence_and_duplicate_branch_disambiguation() {
         crate::agents::AgentTable::from_json(r#"[{ "name": "claude", "launch": "true" }]"#);
     app.lane_agent = Some(String::from("claude"));
     app.create_worktree_lane("fix login");
+    app.settle_workspace_load();
     let lane = tmp.path().join("repo-fix-login").canonicalize().unwrap();
     let idx = app.active_terminal;
     app.sync_lane_root_badges();
@@ -3153,6 +3234,7 @@ fn lane_root_badges_seat_precedence_and_duplicate_branch_disambiguation() {
             branch: String::from("agent/fix-login"),
             agent: None,
             base: None,
+            launch_owed: false,
         },
     );
     app.terminals.push(plain);
@@ -3185,6 +3267,7 @@ fn lane_root_badges_seat_precedence_and_duplicate_branch_disambiguation() {
     for dir in [&one, &two] {
         std::fs::create_dir_all(dir).unwrap();
         app.add_workspace_folder(dir.clone());
+        app.settle_workspace_load();
     }
     let (one, two) = (one.canonicalize().unwrap(), two.canonicalize().unwrap());
     for (i, dir) in [(0u64, &one), (1, &two)] {
@@ -3195,6 +3278,7 @@ fn lane_root_badges_seat_precedence_and_duplicate_branch_disambiguation() {
                 branch: String::from("agent/fix"),
                 agent: None,
                 base: None,
+                launch_owed: false,
             },
         );
     }
@@ -3228,9 +3312,8 @@ fn agent_hook_socket_binds_without_sessions_dir_and_reports_errors() {
     assert_eq!(crate::app::hook_bind_status(&taken), None);
 
     let home = tempfile::tempdir().unwrap();
-    let _cache = crate::session_state::CacheDirForThisTestThread::set(
-        &home.path().join(".cache").join("croft"),
-    );
+    let _cache =
+        crate::paths::CacheDirForThisTestThread::set(&home.path().join(".cache").join("croft"));
     let ws = home.path().join("w");
     std::fs::create_dir_all(&ws).unwrap();
     assert!(!crate::session::sessions_dir().exists());
@@ -3751,6 +3834,32 @@ fn lsp_inline_completions_ghost_replacement_strikeout_and_staleness() {
         app2.editor
             .live_ghost()
             .is_none_or(|text| text == "println!()")
+    );
+}
+
+/// #1066: a proposal for a file is checked under the mode picked for it, and
+/// is not sent anywhere when that mode is Plain Text.
+#[test]
+fn a_proposal_check_honours_the_picked_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "main.py", "x = 1\n");
+    let path = app.editor.path.clone().unwrap();
+    app.sync_lsp();
+    app.set_editor_language("plaintext");
+    app.sync_lsp();
+    let _hook = queue_edit_proposal(&mut app, root.path(), &path, "1", "2");
+    app.sync_approval_check();
+    assert!(app.approval_check.is_none());
+    let lsp = app.lsp.manager.as_ref().unwrap();
+    assert_eq!(lsp.synced_language_for_test(&path), None);
+
+    app.set_editor_language("shellscript");
+    app.sync_approval_check();
+    assert!(app.approval_check.is_some());
+    let lsp = app.lsp.manager.as_ref().unwrap();
+    assert_eq!(
+        lsp.synced_language_for_test(&path),
+        Some(Some(crate::lsp::Language::BASH))
     );
 }
 
@@ -4896,6 +5005,37 @@ fn show_thinking_follows_the_reasoning_as_it_streams_in() {
     );
 }
 
+/// What lies under the Show Thinking window is not hovered: a pointer moving
+/// over it arms no tooltip for the editor text behind it.
+#[test]
+fn nothing_under_the_thinking_popup_is_hovered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.txt");
+    std::fs::write(&file, "one\ntwo\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_in_new_tab(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    draw(&mut app, 120, 40);
+    app.pair.thinking = (0..80).map(|n| format!("line {n}\n")).collect();
+    app.show_navigator_thinking();
+    draw(&mut app, 120, 40);
+    let area = app.thinking_popup.as_ref().unwrap().last_area;
+    // Arm the dwell as if the pointer had rested on the text, then move
+    // inside the window.
+    app.hover
+        .dwell
+        .on_move(std::time::Instant::now(), area.x + 3, area.y + 3);
+    assert!(app.hover.dwell.is_armed());
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Moved,
+        column: area.x + 4,
+        row: area.y + 3,
+        modifiers: KeyModifiers::empty(),
+    });
+    assert!(!app.hover.dwell.is_armed(), "no hover under the window");
+    assert!(app.hover.popup.is_none());
+}
+
 /// The editor's caret is hidden while the reasoning popup is open; its `↓ N more lines` note is
 /// a button that jumps to the last line and follows the text again.
 #[test]
@@ -4916,6 +5056,11 @@ fn the_thinking_popup_hides_the_caret_and_jumps_to_the_end() {
     popup.scroll = 0;
     draw(&mut app, 120, 40);
     let popup = app.thinking_popup.as_ref().unwrap();
+    let area = popup.last_area;
+    assert_eq!(
+        app.pointer_shape_at(area.x + 3, area.y + 2),
+        crate::pointer_shape::PointerShape::Arrow
+    );
     let note = popup.more_note_rect().expect("more lines below");
     left_click(&mut app, note.x + 2, note.y);
     draw(&mut app, 120, 40);

@@ -204,7 +204,7 @@ const COUNTED: &[&str] = &[
     "Cmd+g N g",
     "Cmd+N Cmd+g g",
     "Cmd+N Cmd+d d",
-    "Cmd+N Cmd+y y",
+    "Super+N Super+y y",
 ];
 
 /// The keys Linux presses for each key sequence `hint` names, or why one
@@ -221,6 +221,8 @@ fn linux_keys(hint: &str) -> Vec<Result<Vec<KeyEvent>, String>> {
 fn unpressed_f1_row(group: &str, hint: &str) -> Option<&'static str> {
     if group.starts_with("Editor: vim mode") {
         Some("vim mode's keys (a capital means Shift there); the ledger has no vim context")
+    } else if group == "If a shortcut does something else" {
+        Some("what to do about a shortcut, not one")
     } else if hint.contains("lick") || hint.contains("Drag") {
         Some("a mouse gesture")
     } else if matches!(hint, "Type" | "Any key") {
@@ -1346,6 +1348,11 @@ const MACHINE_BOUND: &[(&[&str], &str, &str)] = &[
         "ctrl+z",
         "jumps with zoxide, installed or not",
     ),
+    (
+        &["explorer"],
+        "ctrl+alt+r",
+        "opens the containing folder with xdg-open, installed or not",
+    ),
 ];
 
 /// Why `chord` is not pressed in `context`, when it is machine-bound there.
@@ -1456,7 +1463,7 @@ struct Built {
     seen: Seen,
     /// The shell App::new started, which the quiet child replaced.
     shell: PtyTerminal,
-    _cache: crate::session_state::CacheDirForThisTestThread,
+    _cache: crate::paths::CacheDirForThisTestThread,
     _tmp: tempfile::TempDir,
 }
 
@@ -1483,18 +1490,20 @@ fn build(ctx: &Context) -> Built {
         repository(&root);
     }
     // croft's cache (scrollback dumps, sessions) goes beside it, not home.
-    let cache = crate::session_state::CacheDirForThisTestThread::set(&tmp.path().join("cache"));
+    let cache = crate::paths::CacheDirForThisTestThread::set(&tmp.path().join("cache"));
     let mut app = App::new(root.clone()).unwrap();
     super::golden::without_user_files(&mut app, &tmp.path().join("config"));
     app.lsp.manager = None;
     app.session.is_remote = false;
     app.selected_debug_config = Some(String::from("Ledger"));
-    let quiet = PtyTerminal::new_running(
+    let mut quiet = PtyTerminal::new_running(
         "/bin/sh",
         &[String::from("-c"), String::from("exec sleep 600")],
         &root,
     )
     .unwrap();
+    // It stands in for the shell, so a new root still types its `cd`.
+    quiet.act_as_shell_for_test();
     let shell = std::mem::replace(&mut app.terminals[0], quiet);
     app.clipboard_reader = || Some(String::from("CLIP"));
     crate::clipboard::test_clip::mock_write("CLIP");
@@ -1934,8 +1943,94 @@ fn scm_list_on(app: &mut App, path: &str) {
     );
 }
 
+/// A middle code cell can move either way. The second result makes
+/// clearing all outputs observably different from clearing one. Use a
+/// pre-ID notebook so two independent insertions produce comparable text.
+fn notebook_at(app: &mut App, selected: usize) {
+    open_new(
+        app,
+        "cells.ipynb",
+        r#"{"nbformat":4,"nbformat_minor":4,"metadata":{},"cells":[
+        {"cell_type":"markdown","source":["Top"],"metadata":{}},
+        {"cell_type":"code","source":["1"],"metadata":{},"execution_count":1,"outputs":[]},
+        {"cell_type":"code","source":["2"],"metadata":{},"execution_count":2,"outputs":[]}
+    ]}"#,
+        (0, 0),
+    );
+    app.notebook_select_cell(selected);
+}
+
 /// The places beyond the ledger's own contexts.
 const PROOF_PLACES: &[ProofPlace] = &[
+    ProofPlace {
+        context: Context {
+            name: "focused browser tab",
+            repo: false,
+            setup: |app| {
+                crate::proc::stand_in_script(app.workspace_root(), "tg", "cat >/dev/null");
+                app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+                app.cell_pixel = Some((10, 20));
+                app.ports
+                    .upsert(5173, None, None, crate::widgets::ports::PortOrigin::Local);
+                app.preview_selected_port();
+                assert!(app.web_preview_focused());
+            },
+        },
+        commands: &[
+            Command::BrowserInspect,
+            Command::BrowserConsole,
+            Command::BrowserSnapshot,
+        ],
+    },
+    ProofPlace {
+        context: Context {
+            name: "build problems on either side of the caret",
+            repo: false,
+            setup: |app| {
+                app.focus_pane(Pane::Editor);
+                let root = app.workspace_root().to_path_buf();
+                let output = "error: first\n --> main.rs:2:2\nerror: last\n --> main.rs:7:2\n";
+                assert!(app.apply_build_scan(0, Some(&root), "cargo build", output));
+                assert_eq!(app.problems.total_count(), 2);
+            },
+        },
+        commands: &[
+            Command::GoToNextProblem,
+            Command::GoToPrevProblem,
+            Command::GoToNextProblemInFile,
+            Command::GoToPrevProblemInFile,
+        ],
+    },
+    ProofPlace {
+        context: Context {
+            name: "notebook code cell",
+            repo: false,
+            setup: |app| notebook_at(app, 1),
+        },
+        commands: &[
+            Command::NotebookInteractive,
+            Command::PreviewInteractiveFile,
+            Command::NotebookEditCell,
+            Command::NotebookInsertCodeAbove,
+            Command::NotebookInsertCodeBelow,
+            Command::NotebookInsertMarkdownAbove,
+            Command::NotebookInsertMarkdownBelow,
+            Command::NotebookDeleteCell,
+            Command::NotebookMoveCellUp,
+            Command::NotebookMoveCellDown,
+            Command::NotebookChangeCellToMarkdown,
+            Command::NotebookClearCellOutputs,
+            Command::NotebookClearAllOutputs,
+        ],
+    },
+    ProofPlace {
+        context: Context {
+            name: "notebook Markdown cell",
+            repo: false,
+            setup: |app| notebook_at(app, 0),
+        },
+        commands: &[Command::NotebookChangeCellToCode],
+    },
     ProofPlace {
         context: Context {
             name: "trailing whitespace and blank lines",
@@ -2162,6 +2257,60 @@ const PROOF_PLACES: &[ProofPlace] = &[
             },
         },
         commands: &[Command::GitInitializeRepository],
+    },
+    ProofPlace {
+        context: Context {
+            name: "an HTTP request in flight",
+            repo: false,
+            setup: |app| {
+                open_new(app, "req.http", "GET https://example.com\n", (0, 0));
+                let (_tx, rx) = std::sync::mpsc::channel();
+                app.http_run = Some(HttpRun {
+                    rx,
+                    raw_line: String::from("GET https://example.com"),
+                    started: std::time::Instant::now(),
+                    cancel: crate::net::RequestCancel::default(),
+                });
+            },
+        },
+        commands: &[Command::CancelHttpRequest],
+    },
+    ProofPlace {
+        context: Context {
+            name: "Explorer after renaming a file",
+            repo: false,
+            setup: |app| {
+                let root = app.workspace_root().to_path_buf();
+                let old = root.join("scratch.txt");
+                std::fs::write(&old, "hello\n").unwrap();
+                assert!(app.run_file_move(FileMove::Rename {
+                    parent: root,
+                    old,
+                    new_name: String::from("scratch-renamed.txt"),
+                }));
+                app.focus_pane(Pane::Tree);
+            },
+        },
+        commands: &[Command::ExplorerUndo],
+    },
+    ProofPlace {
+        context: Context {
+            name: "Explorer after undoing a rename",
+            repo: false,
+            setup: |app| {
+                let root = app.workspace_root().to_path_buf();
+                let old = root.join("scratch.txt");
+                std::fs::write(&old, "hello\n").unwrap();
+                assert!(app.run_file_move(FileMove::Rename {
+                    parent: root,
+                    old,
+                    new_name: String::from("scratch-renamed.txt"),
+                }));
+                app.undo_explorer_op();
+                app.focus_pane(Pane::Tree);
+            },
+        },
+        commands: &[Command::ExplorerRedo],
     },
 ];
 

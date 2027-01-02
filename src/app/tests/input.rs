@@ -357,9 +357,9 @@ fn terminal_input_protocol_flags_and_focus_reports() {
     );
 }
 
-/// Screencast Mode (`Shift+F8`): lights clicked cells until `CLICK_LIT_FOR`,
+/// Screencast Mode (`Ctrl+Shift+F8`): lights clicked cells until `CLICK_LIT_FOR`,
 /// shows typed keys and the palette command beside Enter above the Zen hint
-/// until `LINGER`, and toggles cleanly off without tripping the F8 perf HUD.
+/// until `LINGER`, and toggles cleanly off without tripping the performance HUD.
 #[test]
 fn screencast_mode_displays_keys_clicks_and_fades() {
     use crossterm::event::MouseButton;
@@ -373,8 +373,11 @@ fn screencast_mode_displays_keys_clicks_and_fades() {
     press(&mut app, MouseButton::Left, (col, row));
     assert!(!lit(&mut app), "only while Screencast Mode is on");
 
-    app.handle_key(key(KeyCode::F(8), KeyModifiers::SHIFT))
-        .unwrap();
+    app.handle_key(key(
+        KeyCode::F(8),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
     assert!(app.screencast.is_on(), "{}", app.status);
 
     press(&mut app, MouseButton::Left, (col, row));
@@ -398,13 +401,16 @@ fn screencast_mode_displays_keys_clicks_and_fades() {
     assert!(app.screencast.expire(now + screencast::LINGER));
     assert!(!draw_screen(&mut app, 120, 30).contains("Enter  View"));
 
-    app.handle_key(key(KeyCode::F(8), KeyModifiers::SHIFT))
-        .unwrap();
+    app.handle_key(key(
+        KeyCode::F(8),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
     assert!(!app.screencast.is_on());
     assert_eq!(app.status, "Screencast Mode off");
     assert!(
         app.perf.status_span().is_none(),
-        "Shift+F8 is not the F8 HUD"
+        "Ctrl+Shift+F8 is not the performance HUD"
     );
 }
 
@@ -488,14 +494,14 @@ fn screencast_mode_leaves_out_typing_into_a_password_field_or_the_shell() {
 /// A click on the cell being edited keeps the edit open: nothing commits.
 #[test]
 fn a_click_on_the_cell_being_edited_keeps_editing() {
-    let (_tmp, _p, mut app) = prices_xlsx_app();
+    let (_tmp, _p, mut app) = prices_app();
     app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
     type_into_sheet(&mut app, "5");
     let (x, y) = sheet_cell_on_screen(&app, 0, 1);
     left_click(&mut app, x, y);
     let view = app.editor.sheet.as_ref().unwrap();
     assert!(view.editing.is_some());
-    assert!(view.cell_edits.is_empty() && !app.editor.dirty);
+    assert!(!app.editor.dirty);
 }
 
 /// `parse_dropped_paths` accepts single paths, user-named PNGs under temp dirs,

@@ -46,6 +46,25 @@ fn opening_a_search_hit_focuses_editor_marks_active_match_and_scrolls_into_view(
     );
 }
 
+#[test]
+fn ctrl_enter_in_search_matches_across_lines_and_jumps_to_the_exact_occurrence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("repeat.txt");
+    std::fs::write(&path, "header\né cat cat\ndog\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.insert_str("cat");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::CONTROL))
+        .unwrap();
+    app.search.insert_str("dog");
+    assert_eq!(app.search.query, "cat\ndog");
+    app.search.run_query();
+    let hit = app.search.selected_hit().cloned().unwrap();
+    app.open_search_hit(&hit);
+    assert_eq!(app.editor.active_search_match, Some((1, 6, 3)));
+    assert_eq!(app.editor.cursor_col, 6);
+}
+
 /// Key predicates for jumping to Search (`Ctrl/Cmd+Shift+F`) and pasting into
 /// Search (`Cmd+V`, `Ctrl+V`, `^V`).
 #[test]
@@ -353,6 +372,7 @@ fn search_panel_scrollbar_wheel_and_paste_button_click() {
     app.show_tree = true;
     app.search.hits = (0..500)
         .map(|i| crate::search::SearchHit {
+            multiline: None,
             path: tmp.path().join("a.txt"),
             line_no: i + 1,
             line_text: format!("line {i}"),
@@ -535,6 +555,7 @@ fn search_result_tooltip_shows_full_path_and_follows_moving_rows() {
     // Now test moving rows under a resting pointer: wheel scroll, streamed hit,
     // clear, and refill.
     let hit = |name: &str| SearchHit {
+        multiline: None,
         path: tmp.path().join(name).join("mod.rs"),
         line_no: 1,
         line_text: String::from("needle"),
@@ -580,7 +601,16 @@ fn search_result_tooltip_shows_full_path_and_follows_moving_rows() {
         .unwrap();
     assert!(app.drain_search_results());
     app.poll_ui_tooltip();
-    assert_ne!(row_path(&app), before);
+    // #3282: the row the pointer rests on does not move under it...
+    assert_eq!(row_path(&app), before);
+    assert!(app.search.hits.last().unwrap().path.ends_with("a/mod.rs"));
+    // ...and the late hit takes its place once the pointer leaves the rows.
+    point_at(&mut app, (inner.x + 3, inner.y));
+    assert!(app.drain_search_results());
+    assert!(app.search.hits[0].path.ends_with("a/mod.rs"));
+    assert!(!app.drain_search_results());
+    point_at(&mut app, cell);
+    app.poll_ui_tooltip();
     assert_eq!(
         app.ui_tooltip_label.as_deref(),
         Some(row_path(&app).as_str())
@@ -615,6 +645,7 @@ fn search_a11y_announces_match_count_file_count_and_selected_item() {
         "no results, nothing selected"
     );
     let hit = |file: &str, line_no: usize, text: &str, matches: usize| crate::search::SearchHit {
+        multiline: None,
         path: tmp.path().join(file),
         line_no,
         line_text: text.into(),
@@ -1115,6 +1146,169 @@ fn editor_find_seeding_reselection_and_paste() {
     assert_eq!(find_query(&app), "needle");
 }
 
+/// #947: the in-file Find/Replace bar owns its own Aa / ab / .* / AB toggles,
+/// flips them with Alt+C / Alt+W / Alt+R / Alt+P (or clicks) without typing
+/// letters into the active field, stays independent of the Search sidebar's
+/// regex toggle, and surfaces invalid regex errors instead of "No results".
+#[test]
+fn editor_find_bar_mode_toggles_chips_shortcuts_and_regex_error() {
+    use crate::widgets::editor_find::render_editor_find;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = "\
+def get_user_name(uid): pass
+def get_user_email(uid): pass
+def report(uid):
+    print(get_user_name(uid), get_user_email(uid))
+";
+    let mut app = app_with_open_file(tmp.path(), "users.py", src);
+    // Sidebar regex mode must NOT bleed into Ctrl+F / Ctrl+Alt+F.
+    app.search.opts.use_regex = true;
+    app.focus_pane(Pane::Editor);
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
+
+    // Literal `print(` works even though the Search sidebar has regex on.
+    app.open_editor_find();
+    app.editor_find_set_query(String::from("print("));
+    assert!(
+        !app.editor_find.as_ref().unwrap().opts.use_regex,
+        "editor find must not silently inherit the Search sidebar's regex flag"
+    );
+    assert_eq!(app.editor_find.as_ref().unwrap().match_count, 1);
+
+    // Turning regex on with Alt+R turns `print(` into an invalid regex and the
+    // bar renders the regex error in its title instead of "No results".
+    app.handle_editor_find_key(key(KeyCode::Char('r'), KeyModifiers::ALT));
+    {
+        let st = app.editor_find.as_mut().unwrap();
+        assert!(st.opts.use_regex);
+        assert_eq!(st.query, "print(", "Alt+R must not type 'r' into query");
+        assert_eq!(st.match_count, 0);
+        let area = Rect::new(0, 0, 60, 10);
+        let mut buf = Buffer::empty(area);
+        render_editor_find(st, area, &mut buf, crate::theme::Theme::BLACK);
+        let r = st.last_rect;
+        let title_row: String = (r.x..r.x + r.width)
+            .map(|x| buf[(x, r.y)].symbol().to_string())
+            .collect();
+        assert!(
+            title_row.contains("Invalid regex:"),
+            "invalid regex should show an error title, got: {title_row:?}"
+        );
+        assert!(
+            !title_row.contains("No results"),
+            "invalid regex must not be reported as No results: {title_row:?}"
+        );
+        let query_row: String = (r.x..r.x + r.width)
+            .map(|x| buf[(x, r.y + 1)].symbol().to_string())
+            .collect();
+        assert!(
+            query_row.contains("Aa") && query_row.contains("ab") && query_row.contains(".*"),
+            "query row must render Aa / ab / .* mode chips, got: {query_row:?}"
+        );
+    }
+
+    // Repro: open Replace, enter regex query + `$1` replacement, press Alt+R
+    // from the Replace field without typing 'r', and Replace All expands `$1`.
+    app.close_editor_find();
+    // Reset editor find regex to off to start from literal mode as in repro.
+    app.editor_find_opts.use_regex = false;
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 3); // on space -> empty seed
+    app.open_editor_replace();
+    for c in r"get_(user_\w+)".chars() {
+        app.handle_editor_find_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_editor_find_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    for c in "fetch_$1".chars() {
+        app.handle_editor_find_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    assert_eq!(app.editor_find.as_ref().unwrap().match_count, 0);
+    app.handle_editor_find_key(key(KeyCode::Char('r'), KeyModifiers::ALT));
+    {
+        let st = app.editor_find.as_ref().unwrap();
+        assert!(st.opts.use_regex);
+        assert_eq!(
+            st.replace, "fetch_$1",
+            "Alt+R in Replace must not insert 'r'"
+        );
+        assert_eq!(st.match_count, 4);
+    }
+    app.editor_find_replace_all();
+    assert_eq!(app.editor.lines[0], "def fetch_user_name(uid): pass");
+    assert_eq!(
+        app.editor.lines[3],
+        "    print(fetch_user_name(uid), fetch_user_email(uid))"
+    );
+
+    // Clicking the rendered Aa / ab / .* / AB chips flips each flag and
+    // tooltips match, without clobbering a selected query.
+    let area = Rect::new(0, 0, 60, 10);
+    let mut buf = Buffer::empty(area);
+    {
+        let st = app.editor_find.as_mut().unwrap();
+        st.query = String::from("FETCH");
+        st.query_selected = true;
+        render_editor_find(st, area, &mut buf, crate::theme::Theme::BLACK);
+    }
+    let chips = app.editor_find.as_ref().unwrap().chip_layout();
+    let case_x = chips.case_x.expect("Aa chip");
+    let word_x = chips.word_x.expect("ab chip");
+    let regex_x = chips.regex_x.expect(".* chip");
+    let preserve_x = chips.preserve_x.expect("AB chip");
+    let replace_y = chips.replace_y.expect("replace row");
+    assert_eq!(
+        app.ui_tooltip_at(case_x, chips.query_y),
+        Some("Match Case (Alt+C)")
+    );
+    assert_eq!(
+        app.ui_tooltip_at(word_x, chips.query_y),
+        Some("Match Whole Word (Alt+W)")
+    );
+    assert_eq!(
+        app.ui_tooltip_at(regex_x, chips.query_y),
+        Some("Use Regular Expression (Alt+R)")
+    );
+    assert_eq!(
+        app.ui_tooltip_at(preserve_x, replace_y),
+        Some("Preserve Case (Alt+P)")
+    );
+    // Click Aa, ab, .*, and AB.
+    for (x, y) in [
+        (case_x, chips.query_y),
+        (word_x, chips.query_y),
+        (regex_x, chips.query_y),
+        (preserve_x, replace_y),
+    ] {
+        app.handle_mouse(mouse(
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            x,
+            y,
+        ));
+    }
+    let st = app.editor_find.as_ref().unwrap();
+    assert!(st.opts.case_sensitive);
+    assert!(st.opts.whole_word);
+    assert!(!st.opts.use_regex, "clicking .* toggled regex back off");
+    assert!(st.opts.preserve_case);
+    assert_eq!(st.query, "FETCH", "chip clicks must not clear the query");
+    assert!(
+        st.query_selected,
+        "chip clicks must not drop query selection"
+    );
+    // Alt+C / Alt+W / Alt+P work from keyboard too without wiping selection.
+    app.handle_editor_find_key(key(KeyCode::Char('c'), KeyModifiers::ALT));
+    app.handle_editor_find_key(key(KeyCode::Char('w'), KeyModifiers::ALT));
+    app.handle_editor_find_key(key(KeyCode::Char('p'), KeyModifiers::ALT));
+    let st = app.editor_find.as_ref().unwrap();
+    assert!(!st.opts.case_sensitive);
+    assert!(!st.opts.whole_word);
+    assert!(!st.opts.preserve_case);
+    assert_eq!(st.query, "FETCH");
+    assert!(st.query_selected);
+}
+
 /// #1729: the Find bar's Replace field keeps its own caret, setting a longer
 /// whole query places the caret at its end, and clicking the bar sets the caret
 /// and focuses the editor when clicked from another pane.
@@ -1238,6 +1432,36 @@ fn editor_replace_chord_toggles_and_replaces_single_or_all_with_undo() {
         2,
         "the count reflects the buffer after the replace"
     );
+}
+
+/// A regex that matches between characters is found and replaced (#3319):
+/// `$` with `!` adds it to each line, one at a time or all at once.
+#[test]
+fn a_regex_anchor_is_found_and_replaced_on_each_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.txt", "alpha\nbeta\ngamma");
+    app.open_editor_replace();
+    let state = app.editor_find.as_mut().unwrap();
+    state.opts.use_regex = true;
+    state.replace = String::from("!");
+    app.editor_find_set_query(String::from("^"));
+    assert_eq!(app.editor_find.as_ref().unwrap().match_count, 3);
+    app.editor_find_set_query(String::from("$"));
+    let state = app.editor_find.as_ref().unwrap();
+    assert_eq!((state.match_count, state.match_index), (3, Some(1)));
+    assert_eq!(app.editor.active_search_match, Some((0, 5, 0)));
+    draw(&mut app, 80, 20);
+
+    app.editor_find_replace_current();
+    assert_eq!(app.editor.lines, ["alpha!", "beta", "gamma"]);
+    assert_eq!(app.editor.active_search_match, Some((1, 4, 0)));
+    app.editor_find_replace_current();
+    app.editor_find_replace_current();
+    assert_eq!(app.editor.lines, ["alpha!", "beta!", "gamma!"]);
+
+    app.editor_find_replace_all();
+    assert_eq!(app.editor.lines, ["alpha!!", "beta!!", "gamma!!"]);
+    assert_eq!(app.status, "Replaced 3 occurrences");
 }
 
 /// #1577: Find in Selection limits counts, stepping, and Replace All to the
@@ -1412,6 +1636,548 @@ fn replace_all_requires_confirmation_and_esc_cancels() {
     assert!(app.status.contains("replaced 2 occurrence"));
 }
 
+/// Search can read links to another project, but bulk writes only reach
+/// targets in explicit workspace roots. Open aliases refresh together.
+#[cfg(unix)]
+#[test]
+fn replace_all_names_external_links_and_rechecks_targets_on_confirmation() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let other = tmp.path().join("shared");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let local = root.join("local.txt");
+    let alias = root.join("alias.txt");
+    let remote = other.join("original.txt");
+    std::fs::write(&local, "red\n").unwrap();
+    std::fs::write(&remote, "red\n").unwrap();
+    symlink(&local, &alias).unwrap();
+    symlink(&remote, root.join("external.txt")).unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.editor.open_pinned(&alias).unwrap();
+    app.search.query = "red".into();
+    app.search.replace = "redder".into();
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    assert_eq!(app.pending_replace_all, Some((1, 1, 1)));
+    let notice = app.replace_all_skip_notice(1);
+    assert!(
+        notice.contains("external.txt") && notice.contains("outside"),
+        "{notice}"
+    );
+    app.confirm_pending_replace_all();
+    assert_eq!(app.editor.lines[0], "redder");
+    assert_eq!(std::fs::read_to_string(&remote).unwrap(), "red\n");
+    assert!(
+        app.status.contains("outside the workspace"),
+        "{}",
+        app.status
+    );
+
+    // Explicitly add the second root, then change a target after the count.
+    app.search.roots.push(other.clone());
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    assert_eq!(app.pending_replace_all, Some((2, 2, 0)));
+    let new_target = tmp.path().join("not-in-either.txt");
+    std::fs::write(&new_target, "red\n").unwrap();
+    std::fs::remove_file(root.join("external.txt")).unwrap();
+    symlink(&new_target, root.join("external.txt")).unwrap();
+    app.confirm_pending_replace_all();
+    assert_eq!(std::fs::read_to_string(&new_target).unwrap(), "red\n");
+    assert!(app.status.contains("outside the workspace"));
+}
+
+/// #983: Search Replace All must leave every rewritten file recoverable:
+/// 1) a labelled kept snapshot is written to local history (TIMELINE) before
+///    each file is rewritten on disk, even when an older unlabelled save held
+///    identical bytes;
+/// 2) open clean tabs reloaded after Replace All keep an undo step for Ctrl+Z;
+/// 3) one-shot `Search: Undo Replace All` (palette + Search header action)
+///    restores open and closed files that still hold the replaced text while
+///    skipping files modified since or carrying unsaved edits.
+#[test]
+fn search_replace_all_snapshots_local_history_preserves_undo_and_supports_one_shot_undo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let open_file = tmp.path().join("open.py");
+    let closed_file = tmp.path().join("closed.py");
+    let modified_file = tmp.path().join("later.py");
+    std::fs::write(&open_file, "def greet(name):\n    return name\n").unwrap();
+    std::fs::write(&closed_file, "def calc(val):\n    return val\n").unwrap();
+    std::fs::write(&modified_file, "def keep(arg):\n    return arg\n").unwrap();
+
+    // Seed an older unlabelled snapshot with the exact pre-replace text so we
+    // prove Replace All still records a fresh labelled TIMELINE checkpoint.
+    crate::history::record_in(
+        hist.path(),
+        &open_file,
+        b"def greet(name):\n    return name\n",
+        1_000,
+    )
+    .unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.history_root = hist.path().to_path_buf();
+    app.editor.open_pinned(&open_file).unwrap();
+
+    // Before Replace All, Undo Replace All is hidden from Command Palette so
+    // the empty-state command list is unchanged.
+    app.open_command_palette();
+    assert!(
+        !app.command_palette
+            .as_ref()
+            .unwrap()
+            .results
+            .iter()
+            .any(|i| i.title() == "Search: Undo Replace All"),
+        "Undo Replace All should be hidden until a Replace All has run"
+    );
+    app.close_command_palette();
+
+    // Run regex Replace All: `def (\w+)\((\w+)` -> `def ${1}_v2($2`
+    app.search.root = tmp.path().to_path_buf();
+    app.search.opts.use_regex = true;
+    app.search.query = String::from(r"def (\w+)\((\w+)");
+    app.search.replace = String::from("def ${1}_v2($2");
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    assert_eq!(app.pending_replace_all, Some((3, 3, 0)));
+    app.confirm_pending_replace_all();
+
+    // 1. All three files were rewritten on disk, and each got a labelled kept
+    //    local-history snapshot of its exact pre-replace bytes.
+    assert_eq!(
+        std::fs::read_to_string(&open_file).unwrap(),
+        "def greet_v2(name):\n    return name\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&closed_file).unwrap(),
+        "def calc_v2(val):\n    return val\n"
+    );
+    for (path, expected_before) in [
+        (
+            &open_file,
+            b"def greet(name):\n    return name\n".as_slice(),
+        ),
+        (&closed_file, b"def calc(val):\n    return val\n".as_slice()),
+        (
+            &modified_file,
+            b"def keep(arg):\n    return arg\n".as_slice(),
+        ),
+    ] {
+        let snaps = crate::history::entries_in(hist.path(), path);
+        assert!(
+            !snaps.is_empty(),
+            "expected pre-replace local-history snapshot for {}",
+            path.display()
+        );
+        assert_eq!(std::fs::read(&snaps[0].file).unwrap(), expected_before);
+        let rows = crate::history::to_timeline_entries(&snaps, super::now_millis());
+        // Neither text typed is kept with the snapshot.
+        assert_eq!(rows[0].summary, "Before Replace All");
+    }
+
+    // 2. Ctrl+Z in the reloaded open tab restores the old text, and redo puts
+    //    the replaced text back (leaving the tab clean again for batch undo).
+    assert_eq!(app.editor.lines[0], "def greet_v2(name):");
+    assert!(
+        app.editor.undo(),
+        "open tab should carry an undo step across Replace All"
+    );
+    assert_eq!(app.editor.lines[0], "def greet(name):");
+    assert!(app.editor.redo());
+    app.editor.dirty = false;
+
+    // 3. Command Palette now exposes `Search: Undo Replace All`, and Search
+    //    header renders the clickable Undo Replace All icon with tooltip.
+    app.open_command_palette();
+    assert!(
+        app.command_palette
+            .as_ref()
+            .unwrap()
+            .results
+            .iter()
+            .any(|i| i.title() == "Search: Undo Replace All"),
+        "Undo Replace All should appear in Command Palette after Replace All"
+    );
+    app.close_command_palette();
+
+    app.set_sidebar_view(SidebarView::Search);
+    let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 32, 16));
+    app.search.draw(
+        &crate::widgets::view_cx::ViewCx {
+            focused: true,
+            theme: app.theme,
+            pointer: None,
+        },
+        ratatui::layout::Rect::new(0, 0, 32, 16),
+        &mut buf,
+    );
+    assert_ne!(app.search.undo_replace_all_x, 0);
+    assert_eq!(
+        app.search
+            .tooltip_at(app.search.undo_replace_all_x, app.search.undo_replace_all_y),
+        Some("Undo Replace All")
+    );
+
+    // Edit `later.py` on disk after Replace All — Undo Replace All must NOT
+    // clobber that newer edit, while still restoring open.py and closed.py.
+    std::fs::write(&modified_file, "def keep_v2(arg):\n    return arg + 1\n").unwrap();
+
+    app.run_command(crate::widgets::command_palette::Command::SearchUndoReplaceAll);
+    assert_eq!(
+        std::fs::read_to_string(&open_file).unwrap(),
+        "def greet(name):\n    return name\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&closed_file).unwrap(),
+        "def calc(val):\n    return val\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&modified_file).unwrap(),
+        "def keep_v2(arg):\n    return arg + 1\n",
+        "Undo Replace All must never overwrite files changed since Replace All"
+    );
+    assert_eq!(app.editor.lines[0], "def greet(name):");
+    assert!(
+        app.status.contains("restored 2 file(s)") && app.status.contains("later.py"),
+        "status should summarize restored and skipped files; got {:?}",
+        app.status
+    );
+    assert!(
+        app.search.last_replace_all.is_none(),
+        "Undo Replace All is one-shot and clears after running"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_replace_all_checks_dirty_aliases_redirects_and_snapshot_contents() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("project");
+    std::fs::create_dir(&dir).unwrap();
+    let files = ["good", "dirty", "moved", "damaged", "changed"].map(|s| dir.join(s));
+    for file in &files {
+        std::fs::write(file, b"start\nend\n").unwrap();
+    }
+    let alias = dir.join("alias");
+    symlink(&files[1], &alias).unwrap();
+    let mut app = App::new(dir.clone()).unwrap();
+    app.history_root = hist.path().to_owned();
+    app.search.opts.use_regex = true;
+    app.search.query = r"start\nend".into();
+    app.search.replace = "done".into();
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    assert_eq!(app.pending_replace_all, Some((5, 5, 0)));
+    app.confirm_pending_replace_all();
+    app.editor.open_pinned(&alias).unwrap();
+    app.editor.dirty = true;
+    let outside = tmp.path().join("external");
+    std::fs::write(&outside, b"done\n").unwrap();
+    std::fs::remove_file(&files[2]).unwrap();
+    symlink(&outside, &files[2]).unwrap();
+    let snap = &crate::history::entries_in(hist.path(), &files[3])[0].file;
+    std::fs::write(snap, b"bad").unwrap();
+    std::fs::write(&files[4], b"edit\n").unwrap();
+
+    app.undo_last_replace_all();
+    assert_eq!(std::fs::read(&files[0]).unwrap(), b"start\nend\n");
+    assert_eq!(std::fs::read(&files[1]).unwrap(), b"done\n");
+    assert!(files[2].is_symlink());
+    assert_eq!(std::fs::read(outside).unwrap(), b"done\n");
+    assert_eq!(std::fs::read(&files[3]).unwrap(), b"done\n");
+    assert_eq!(std::fs::read(&files[4]).unwrap(), b"edit\n");
+    assert!(app.status.contains("restored 1 file"), "{}", app.status);
+}
+
+/// #983: when a file is opened through a symlink alias, Replace All checkpoints
+/// the canonical target, invalidates the active aliased tab's TIMELINE cache,
+/// and surfaces the labelled checkpoint through `entries_in` and
+/// `open_timeline_diff` using the editor's aliased path.
+#[cfg(unix)]
+#[test]
+fn replace_all_checkpoint_is_visible_and_openable_in_timeline_for_aliased_tab() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("project");
+    std::fs::create_dir(&dir).unwrap();
+    let real = dir.join("real.py");
+    let alias = dir.join("alias.py");
+    std::fs::write(&real, "def alpha():\n    return 1\n").unwrap();
+    symlink(&real, &alias).unwrap();
+
+    let mut app = App::new(dir.clone()).unwrap();
+    app.history_root = hist.path().to_owned();
+    app.editor.open_pinned(&alias).unwrap();
+    assert_eq!(app.editor.path.as_deref(), Some(alias.as_path()));
+    app.timeline_fetched = Some(alias.clone());
+
+    app.search.query = String::from("alpha");
+    app.search.replace = String::from("beta");
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    app.confirm_pending_replace_all();
+
+    assert!(
+        app.timeline_fetched.is_none(),
+        "TIMELINE cache for an aliased active tab must invalidate after Replace All"
+    );
+    let snaps = crate::history::entries_in(hist.path(), &alias);
+    assert_eq!(snaps.len(), 1, "aliased tab must see canonical checkpoint");
+    let rows = crate::history::to_timeline_entries(&snaps, super::now_millis());
+    assert_eq!(rows[0].summary, "Before Replace All");
+
+    app.open_timeline_diff(alias.clone(), rows[0].short_hash.clone());
+    assert!(
+        app.history_restore.is_some(),
+        "opening the checkpoint from TIMELINE via the aliased path must load the snapshot; status={:?}",
+        app.status
+    );
+    assert_eq!(
+        app.history_restore.as_ref().unwrap().2,
+        b"def alpha():\n    return 1\n"
+    );
+
+    // Retargeting the symlink after TIMELINE loaded must refuse to open or
+    // restore another target's snapshot that happens to share the timestamp.
+    let other = dir.join("other.py");
+    std::fs::write(&other, "def other():\n    return 2\n").unwrap();
+    let other_canon = other.canonicalize().unwrap();
+    let snap_ms = snaps[0].millis;
+    crate::history::record_kept_labeled_in(
+        hist.path(),
+        &other_canon,
+        b"other snapshot\n",
+        snap_ms,
+        "Before Replace All",
+    )
+    .unwrap();
+    app.timeline_fetched = Some(alias.clone());
+    app.timeline_target = Some(real.canonicalize().unwrap());
+    std::fs::remove_file(&alias).unwrap();
+    symlink(&other, &alias).unwrap();
+
+    // Armed restore for the old target must refuse once the link retargets.
+    app.restore_history_snapshot();
+    assert!(
+        app.status.contains("target changed"),
+        "restore must refuse retargeted symlink; status={:?}",
+        app.status
+    );
+    assert_eq!(
+        std::fs::read(&other).unwrap(),
+        b"def other():\n    return 2\n"
+    );
+
+    // Reopening the stale TIMELINE row must also refuse instead of loading `other`'s snapshot,
+    // and clear stale rows so an in-flight refresh for `other` cannot accept a click before
+    // the replacement rows land.
+    app.timeline_fetched = Some(alias.clone());
+    app.timeline_target = Some(real.canonicalize().unwrap());
+    app.open_timeline_diff(alias.clone(), format!("local:{snap_ms}"));
+    assert!(app.history_restore.is_none());
+    assert!(app.timeline_target.is_none());
+    assert!(
+        app.status.contains("target changed"),
+        "stale TIMELINE row must refuse retargeted symlink; status={:?}",
+        app.status
+    );
+    app.timeline_fetched = Some(alias.clone());
+    app.timeline_fetch = Some(
+        crate::jobs::Job::spawn("test-timeline-pending", crate::jobs::Start::Now, || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            (PathBuf::new(), None, Vec::new())
+        })
+        .unwrap(),
+    );
+    app.open_timeline_diff(alias.clone(), format!("local:{snap_ms}"));
+    assert!(
+        app.history_restore.is_none(),
+        "click while new target's TIMELINE fetch is still in flight must be rejected"
+    );
+    app.timeline_fetch = None;
+}
+
+/// #983: hard-linked files in one Replace All batch are treated as a single
+/// subject, an out-of-workspace hard link never suppresses an eligible
+/// workspace hard link, and neither Replace All nor Undo writes a hard-linked
+/// file (no safe swap reaches every name). Undo leaves external saves alone,
+/// skips busy-locked files without blocking, and keeps busy and failed ones
+/// for a retry.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn replace_all_deduplicates_hard_links_and_guarded_undo_preserves_external_saves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("project");
+    std::fs::create_dir(&dir).unwrap();
+    let link_a = dir.join("a.txt");
+    let link_b = dir.join("b.txt");
+    let race_file = dir.join("race.txt");
+    let outside_link = tmp.path().join("outside_hard.txt");
+    let inside_link = dir.join("inside_hard.txt");
+    std::fs::write(&link_a, "foo_1 foo_2\n").unwrap();
+    std::fs::hard_link(&link_a, &link_b).unwrap();
+    std::fs::write(&race_file, "foo_3\n").unwrap();
+    std::fs::write(&outside_link, "foo_4\n").unwrap();
+    std::fs::hard_link(&outside_link, &inside_link).unwrap();
+
+    let mut app = App::new(dir.clone()).unwrap();
+    app.history_root = hist.path().to_owned();
+    app.search.query = String::from("foo");
+    app.search.replace = String::from("foo_next");
+    app.search.run_query();
+    // Prepend an out-of-workspace hit sharing inside_link's inode: the outside
+    // hit must be skipped without suppressing the eligible workspace hit.
+    let mut outside_hit = app
+        .search
+        .hits
+        .iter()
+        .find(|h| h.path == inside_link)
+        .expect("inside_link hit")
+        .clone();
+    outside_hit.path = outside_link.clone();
+    app.search.hits.insert(0, outside_hit);
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    // Both workspace hard links share one inode: counted once alongside
+    // race.txt and inside_link (3 eligible files), while outside_link counts as 1 skipped.
+    assert_eq!(app.pending_replace_all, Some((4, 3, 1)));
+    app.confirm_pending_replace_all();
+    for link in [&link_a, &link_b] {
+        assert_eq!(std::fs::read_to_string(link).unwrap(), "foo_1 foo_2\n");
+    }
+    assert_eq!(std::fs::read_to_string(&inside_link).unwrap(), "foo_4\n");
+    assert_eq!(std::fs::read_to_string(&race_file).unwrap(), "foo_next_3\n");
+    assert!(app.status.contains("other hard links"), "{}", app.status);
+
+    // With their other names gone they are ordinary files, until one gets
+    // another name before Undo.
+    std::fs::remove_file(&link_b).unwrap();
+    std::fs::remove_file(&outside_link).unwrap();
+    std::fs::write(&race_file, "foo_3\n").unwrap();
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    app.confirm_pending_replace_all();
+    assert_eq!(
+        std::fs::read_to_string(&inside_link).unwrap(),
+        "foo_next_4\n"
+    );
+    std::fs::hard_link(&link_a, &link_b).unwrap();
+
+    // An external atomic-rename save on race.txt before Undo runs, and a lock
+    // on inside_link.
+    let tmp_ext = dir.join(".ext-save");
+    std::fs::write(&tmp_ext, "external save\n").unwrap();
+    std::fs::rename(&tmp_ext, &race_file).unwrap();
+    let locker = std::fs::File::open(&inside_link).unwrap();
+    locker.lock().unwrap();
+
+    app.undo_last_replace_all();
+    for link in [&link_a, &link_b] {
+        assert_eq!(
+            std::fs::read_to_string(link).unwrap(),
+            "foo_next_1 foo_next_2\n"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&race_file).unwrap(),
+        "external save\n",
+        "guarded undo must never overwrite an externally saved file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&inside_link).unwrap(),
+        "foo_next_4\n",
+        "busy locked file must be skipped without blocking"
+    );
+    assert!(
+        app.status.contains("restored 0 file")
+            && app.status.contains("race.txt")
+            && app.status.contains("other hard links")
+            && app.status.contains("busy/locked"),
+        "status={:?}",
+        app.status
+    );
+    // A process another test forks can hold a copy of the handle a moment
+    // longer, so closing this one may not release the lock at once.
+    locker.unlock().unwrap();
+
+    // A restore that fails changes nothing and can be retried too.
+    crate::guarded_replace::test_hooks::with_before_swap(
+        |_| Err(std::io::Error::other("disk trouble")),
+        || app.undo_last_replace_all(),
+    );
+    assert!(app.status.contains("could not restore"), "{}", app.status);
+    assert_eq!(
+        std::fs::read_to_string(&inside_link).unwrap(),
+        "foo_next_4\n"
+    );
+
+    app.undo_last_replace_all();
+    assert_eq!(std::fs::read_to_string(&inside_link).unwrap(), "foo_4\n");
+    assert!(app.search.last_replace_all.is_none());
+}
+
+/// #983: a save landing after the last check of Replace All, or of its Undo,
+/// stays on disk and is not reported as replaced or restored.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn replace_all_and_undo_keep_a_save_that_lands_after_their_last_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.txt");
+    std::fs::write(&file, "foo\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.history_root = hist.path().to_owned();
+    app.search.query = String::from("foo");
+    app.search.replace = String::from("bar");
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    let save_first = |text: &'static str| {
+        let mut saved = false;
+        move |target: &Path| {
+            if !std::mem::replace(&mut saved, true) {
+                std::fs::write(target, text)?;
+            }
+            Ok(())
+        }
+    };
+    app.run_search_replace_all();
+    crate::guarded_replace::test_hooks::with_before_swap(save_first("foo two\n"), || {
+        app.confirm_pending_replace_all()
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "foo two\n");
+    assert!(app.status.contains("could not rewrite"), "{}", app.status);
+    assert!(app.search.last_replace_all.is_none());
+
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    app.confirm_pending_replace_all();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "bar two\n");
+    crate::guarded_replace::test_hooks::with_before_swap(save_first("new\n"), || {
+        app.undo_last_replace_all()
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\n");
+    assert!(
+        app.status.contains("restored 0 file") && app.status.contains("a.txt"),
+        "{}",
+        app.status
+    );
+}
+
 /// #1052: when Replace All rewrites an open clean tab alongside a skipped dirty
 /// tab (or non-UTF-8 file), the dirty file stays untouched on disk, the open
 /// clean tab reloads immediately as part of Replace All, a subsequent
@@ -1571,6 +2337,58 @@ fn editor_find_in_diff_counts_highlights_and_cycles_columns() {
         app.editor_find.as_ref().and_then(|s| s.match_index),
         Some(1)
     );
+}
+
+#[test]
+fn diff_find_keeps_active_match_and_bar_index_in_sync_across_whitespace_toggle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let f1 = tmp.path().join("a.txt");
+    let f2 = tmp.path().join("b.txt");
+    // Wrapping the body in an `if` shifts indentation so Ignore Whitespace
+    // realigns display rows and changes where occurrences land.
+    std::fs::write(&f1, "needle top\nwork()\nneedle bottom\n").unwrap();
+    std::fs::write(
+        &f2,
+        "needle top\nif ready {\n    work()\n    needle bottom\n}\n",
+    )
+    .unwrap();
+    app.editor.open_diff(&f1, &f2).unwrap();
+    app.focus = Pane::Editor;
+    let backend = ratatui::backend::TestBackend::new(120, 30);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+
+    app.open_editor_find();
+    app.editor_find_set_query(String::from("needle"));
+    // Advance to the last occurrence ("needle bottom" on the right side).
+    let total = app.editor_find.as_ref().unwrap().match_count;
+    assert!(total >= 4, "expected >=4 matches, got {total}");
+    for _ in 1..total {
+        app.editor_find_jump_next();
+    }
+    let before = app.editor.diff.as_ref().unwrap().find.active.unwrap();
+    assert_eq!(before.side, crate::widgets::diff::DiffSide::Right);
+    assert_eq!(app.editor_find.as_ref().unwrap().match_index, Some(total));
+
+    // Toggle Ignore Whitespace (Off -> Leading): active highlight and find bar
+    // match_index must agree on the same realigned occurrence.
+    app.diff_cycle_whitespace_mode();
+    let diff = app.editor.diff.as_ref().unwrap();
+    let after = diff.find.active.expect("active match preserved");
+    let hits = diff.find_matches("needle", diff.find.opts);
+    let expected_pos = hits.iter().position(|&m| m == after).unwrap();
+    assert_eq!(after.side, before.side);
+    assert_eq!(
+        app.editor_find.as_ref().unwrap().match_index,
+        Some(expected_pos + 1),
+        "find bar match_index must agree with active highlight after realignment"
+    );
+    assert_eq!(app.diff_find_current_pos(), expected_pos);
+
+    // Find Next wraps cleanly from the synchronized position to match 1.
+    app.editor_find_jump_next();
+    assert_eq!(app.editor_find.as_ref().unwrap().match_index, Some(1));
 }
 
 #[test]
@@ -2249,6 +3067,7 @@ fn search_run_generation_drops_stale_events_and_respects_preserve_case() {
     let (tx, rx) = std::sync::mpsc::channel();
     app.search_results_rx = rx;
     let hit = SearchHit {
+        multiline: None,
         path: tmp.path().join("a.txt"),
         line_no: 1,
         line_text: String::from("user"),
@@ -2359,6 +3178,23 @@ fn search_cancel_on_leave_reopen_race_and_crash_recovery() {
     app.submit_search_query();
     assert!(app.search.run > run4);
     assert_eq!(app.search.progress, SearchProgress::Running);
+
+    // Truncated scan keeps partial hits visible, refuses Replace All, and does
+    // not auto-rerun on sidebar revisit.
+    let run5 = app.search.run;
+    tx.send(SearchEvent::Truncated(run5)).unwrap();
+    assert!(app.drain_search_results());
+    assert_eq!(app.search.progress, SearchProgress::Truncated);
+    app.run_search_replace_all();
+    assert!(app.pending_replace_all.is_none());
+    assert!(app.status.contains("too many matches"), "{}", app.status);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let screen = screen_text(&term);
+    assert!(
+        screen.contains("0+ results"),
+        "truncated caption missing:\n{screen}"
+    );
 }
 
 /// #2608 & #2612: changing the workspace root retargets Search, clears prior
@@ -2375,6 +3211,7 @@ fn workspace_root_change_retargets_search_and_drops_in_flight_or_stopped_events(
     }
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let stale_hit = SearchHit {
+        multiline: None,
         path: tmp.path().join("stale.txt"),
         line_no: 1,
         line_text: String::from("stale"),
@@ -2382,6 +3219,7 @@ fn workspace_root_change_retargets_search_and_drops_in_flight_or_stopped_events(
     };
     app.search.hits.push(stale_hit.clone());
     app.change_workspace_root(sub1.clone());
+    app.settle_workspace_load();
     assert_eq!(app.search.root, sub1);
     assert!(app.search.hits.is_empty());
 
@@ -2393,6 +3231,7 @@ fn workspace_root_change_retargets_search_and_drops_in_flight_or_stopped_events(
     let (tx, rx) = std::sync::mpsc::channel();
     app.search_results_rx = rx;
     app.change_workspace_root(sub2);
+    app.settle_workspace_load();
     tx.send(SearchEvent::Hits(run1, vec![stale_hit.clone()]))
         .unwrap();
     tx.send(SearchEvent::Cancelled(run1)).unwrap();
@@ -2407,6 +3246,7 @@ fn workspace_root_change_retargets_search_and_drops_in_flight_or_stopped_events(
     app.search_results_rx = rx;
     app.set_sidebar_view(SidebarView::Explorer);
     app.change_workspace_root(sub3);
+    app.settle_workspace_load();
     tx.send(SearchEvent::Hits(run2, vec![stale_hit])).unwrap();
     tx.send(SearchEvent::Done(run2)).unwrap();
     app.drain_search_results();
@@ -2437,6 +3277,7 @@ fn a_finished_search_is_not_replaced_after_the_folders_change() {
     tx.send(SearchEvent::Hits(
         run,
         vec![SearchHit {
+            multiline: None,
             path: tmp.path().join("a.txt"),
             line_no: 1,
             line_text: String::from("needle"),
@@ -2450,6 +3291,7 @@ fn a_finished_search_is_not_replaced_after_the_folders_change() {
 
     app.set_sidebar_view(SidebarView::Explorer);
     app.add_workspace_folder(added.path().to_path_buf());
+    app.settle_workspace_load();
     app.run_search_replace_all();
     assert!(app.pending_replace_all.is_none(), "nothing is replaced");
     assert!(
@@ -2713,4 +3555,187 @@ fn remaining_panel_and_modal_boxes_navigate_with_arrows() {
             .is_none()
     );
     assert_eq!(ui.reason.as_deref(), Some("ab!"));
+}
+
+/// #3305: the results of a search that ended follow the files: an edit not yet
+/// saved, its undo, a file made, changed and removed on disk. Ignored files
+/// stay out, and the selection stays on its hit.
+#[test]
+fn search_results_follow_edits_and_files_on_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(root.join("b.txt"), "needle one\nneedle two\n").unwrap();
+    std::fs::write(root.join("sub/c.txt"), "needle three\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.query = String::from("needle");
+    app.submit_search_query();
+    let lists = |app: &mut App, want: &[&str]| {
+        let shown = |app: &App| -> Vec<String> {
+            let name = |h: &crate::search::SearchHit| {
+                let file = h.path.strip_prefix(&root).unwrap().display().to_string();
+                format!("{file}:{} {}", h.line_no, h.line_text)
+            };
+            app.search.hits.iter().map(name).collect()
+        };
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(10),
+            &format!("the results to be {want:?}"),
+            || {
+                app.drain_fs_events();
+                app.drain_search_results();
+                app.poll_search_refresh();
+                shown(app) == want
+            },
+        );
+    };
+    let first = [
+        "b.txt:1 needle one",
+        "b.txt:2 needle two",
+        "sub/c.txt:1 needle three",
+    ];
+    lists(&mut app, &first);
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(10),
+        "the run to end and the watcher to start",
+        || {
+            app.drain_fs_events();
+            app.drain_search_results();
+            app.search.progress == crate::widgets::search::SearchProgress::Finished
+                && app.fs_watch.watcher_installed()
+        },
+    );
+    app.search.selected = 2;
+
+    app.editor.open(&root.join("b.txt")).unwrap();
+    app.focus_pane(Pane::Editor);
+    for c in "needle zero".chars() {
+        app.editor.insert_char(c);
+    }
+    app.editor.insert_newline();
+    let edited = [
+        "b.txt:1 needle zero",
+        "b.txt:2 needle one",
+        "b.txt:3 needle two",
+        "sub/c.txt:1 needle three",
+    ];
+    lists(&mut app, &edited);
+    assert_eq!(app.search.selected, 3, "still on needle three");
+
+    while app.editor.dirty {
+        app.editor.undo();
+    }
+    lists(&mut app, &first);
+    assert_eq!(app.search.selected, 2);
+
+    std::fs::write(root.join("noise.log"), "needle\n").unwrap();
+    std::fs::write(root.join("a.txt"), "needle new\n").unwrap();
+    std::fs::write(root.join("sub/c.txt"), "nothing\nneedle three\n").unwrap();
+    let on_disk = [
+        "a.txt:1 needle new",
+        "b.txt:1 needle one",
+        "b.txt:2 needle two",
+        "sub/c.txt:2 needle three",
+    ];
+    lists(&mut app, &on_disk);
+    assert_eq!(app.search.selected, 3, "still on needle three");
+
+    // A folder goes with everything in it.
+    std::fs::rename(root.join("sub"), tmp.path().join(".git/away")).unwrap();
+    std::fs::remove_file(root.join("a.txt")).unwrap();
+    lists(&mut app, &first[..2]);
+    assert_eq!(app.search.selected, 1);
+}
+
+/// #3305: unsaved text in a split without the focus counts as much as in the
+/// one with it, for a run and for keeping its hits up to date.
+#[test]
+fn search_results_keep_unsaved_hits_of_another_split() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a.txt"), tmp.path().join("b.txt"));
+    std::fs::write(&a, "old\n").unwrap();
+    std::fs::write(&b, "other\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&a).unwrap();
+    app.focus_pane(Pane::Editor);
+    "needle ".chars().for_each(|c| app.editor.insert_char(c));
+    app.split_editor();
+    app.editor.open(&b).unwrap();
+    assert!(!app.editor.dirty, "the split with b.txt has the focus");
+    let unsaved = app.unsaved_buffers_for_search();
+    assert_eq!(unsaved, [(a.clone(), String::from("needle old"))]);
+
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.query = String::from("needle");
+    app.restart_search_refresh();
+    app.focus_editor_group(true);
+    assert!(app.editor.dirty, "the split with a.txt has it");
+    app.poll_search_refresh();
+    assert_eq!(app.next_search_refresh(), None, "nothing was edited");
+    app.focus_editor_group(false);
+
+    app.search.progress = crate::widgets::search::SearchProgress::Finished;
+    app.search_files_changed([a.clone()].iter());
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "the hit", || {
+        app.poll_search_refresh() && app.search.hits.len() == 1
+    });
+}
+
+/// #3305: a folder that goes away is reported by its own name; the unsaved text
+/// of a file that was in it is still found.
+#[test]
+fn search_results_keep_unsaved_hits_of_a_folder_that_went_away() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = tmp.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let file = sub.join("a.txt");
+    std::fs::write(&file, "old\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&file).unwrap();
+    "needle ".chars().for_each(|c| app.editor.insert_char(c));
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.query = String::from("needle");
+    app.restart_search_refresh();
+    app.search.progress = crate::widgets::search::SearchProgress::Finished;
+
+    std::fs::remove_dir_all(&sub).unwrap();
+    app.search_files_changed([sub].iter());
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "the hit", || {
+        app.poll_search_refresh() && app.search.hits.len() == 1
+    });
+}
+
+/// #3305: files that change while another side bar is shown are searched on
+/// coming back, and a hit about to be clicked does not move.
+#[test]
+fn search_results_wait_for_the_panel_and_the_pointer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.txt");
+    std::fs::write(&file, "needle\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.query = String::from("needle");
+    app.search.run_query();
+    app.set_sidebar_view(SidebarView::Explorer);
+    std::fs::write(&file, "needle\nneedle\n").unwrap();
+    app.search_files_changed([file.clone()].iter());
+    app.poll_search_refresh();
+    assert_eq!(app.next_search_refresh(), None, "the panel is hidden");
+
+    app.set_sidebar_view(SidebarView::Search);
+    let due = app.next_search_refresh().expect("it is searched again");
+    app.search.last_inner = Rect::new(0, 0, 30, 20);
+    app.search.pointer_moved(Some((3, 10)));
+    assert!(
+        app.next_search_refresh().unwrap() > due,
+        "the pointer moved"
+    );
+    app.search.pointer_moved(None);
+    assert_eq!(app.next_search_refresh(), Some(due));
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "the second hit", || {
+        app.poll_search_refresh() && app.search.hits.len() == 2
+    });
 }

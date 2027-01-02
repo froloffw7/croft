@@ -575,7 +575,7 @@ fn wrapped_navigation_arrows_shift_end_and_readline_ctrl_a_e() {
         .unwrap();
     assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 0));
 
-    // #1569: Shift+End selects one wrapped row then full line; Ctrl+A/E hit logical ends.
+    // #1569: Shift+End selects one wrapped row then full line. On macOS Ctrl+A/E hit logical ends.
     let tmp = tempfile::tempdir().unwrap();
     let f = tmp.path().join("long.txt");
     let words: Vec<String> = (0..60).map(|i| format!("word{i}")).collect();
@@ -609,6 +609,14 @@ fn wrapped_navigation_arrows_shift_end_and_readline_ctrl_a_e() {
 
     wrap_app.editor.selection = None;
     wrap_app.editor.cursor_col = row_start + 3;
+    if !cfg!(target_os = "macos") {
+        wrap_app.handle_editor_key(ctrl('a'));
+        assert_eq!(
+            wrap_app.editor.selection_text(),
+            wrap_app.editor.lines.join("\n")
+        );
+        return;
+    }
     wrap_app.handle_editor_key(key(KeyCode::Char('e'), KeyModifiers::CONTROL));
     assert_eq!(
         wrap_app.editor.cursor_col,
@@ -1197,7 +1205,13 @@ fn provenance_syncs_splits_and_records_inactive_save_without_crediting_stale_tab
             std::fs::read(&snaps[0].file).unwrap(),
             std::fs::read(&f).unwrap()
         );
-        assert!(!app.editor.dirty && app.editor.lines == ["one"]);
+        // The plain split follows the save (#1020). Inject a stale
+        // snapshot explicitly to exercise the attribution guard (#349).
+        assert!(!app.editor.dirty && app.editor.lines == ["nav", "one"]);
+        assert_eq!(app.editor.provenance.seat(0), Some(&Seat::Navigator));
+        app.editor.replace_all_lines(vec!["one".into()]);
+        app.editor.dirty = false;
+        app.editor.provenance = crate::provenance::Provenance::new();
         app.sync_provenance();
         assert_eq!(
             app.editor.provenance.attributed(),
@@ -1527,6 +1541,93 @@ fn build_sticky_lines_pins_enclosing_and_decorated_headers() {
     assert_eq!(app.build_sticky_lines(), [4, 7], "the name lines");
     app.editor.scroll = 4;
     assert!(app.build_sticky_lines().is_empty());
+}
+
+/// A header on a row the band covers is pinned too: with the class pinned, the
+/// method whose name line is the top row would otherwise vanish under the band.
+#[test]
+fn build_sticky_lines_pins_a_header_hidden_under_the_band() {
+    use crate::lsp::manager::OutlineKind;
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("m.rs");
+    std::fs::write(&f, "x\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&f).unwrap();
+    app.outline.set_symbols(
+        f,
+        vec![
+            sym("Widget", OutlineKind::Class, 0, 0, 40),
+            sym("build", OutlineKind::Method, 1, 10, 30),
+        ],
+    );
+    app.editor.scroll = 10;
+    assert_eq!(app.build_sticky_lines(), [0, 10], "the top row is a header");
+    app.editor.scroll = 11;
+    assert_eq!(app.build_sticky_lines(), [0, 10]);
+    app.editor.scroll = 5;
+    assert_eq!(app.build_sticky_lines(), [0]);
+}
+
+/// Scopes that end on the same line stay pinned on their last rows: the rows
+/// their own headers cover are not a reason to unpin them.
+#[test]
+fn build_sticky_lines_keeps_scopes_that_end_under_the_band() {
+    use crate::lsp::manager::OutlineKind;
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("m.py");
+    std::fs::write(&f, "x\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&f).unwrap();
+    app.outline.set_symbols(
+        f,
+        vec![
+            sym("Widget", OutlineKind::Class, 0, 0, 30),
+            sym("build", OutlineKind::Method, 1, 10, 30),
+        ],
+    );
+    for top in [28, 29, 30] {
+        app.editor.scroll = top;
+        assert_eq!(app.build_sticky_lines(), [0, 10], "top row {top}");
+    }
+}
+
+/// The band's rows are painted rows: with a method folded under it, the row
+/// after its header is the next sibling, not a line the fold hides.
+#[test]
+fn build_sticky_lines_counts_painted_rows_past_a_collapsed_method() {
+    use crate::lsp::manager::OutlineKind;
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("m.py");
+    let mut text = String::from("class Widget:\n");
+    text.push_str(&"    x = 1\n".repeat(9));
+    text.push_str("    def a(self):\n");
+    text.push_str(&"        y = 1\n".repeat(10));
+    text.push_str("    def b(self):\n");
+    text.push_str(&"        z = 1\n".repeat(10));
+    std::fs::write(&f, &text).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&f).unwrap();
+    app.outline.set_symbols(
+        f,
+        vec![
+            sym("Widget", OutlineKind::Class, 0, 0, 40),
+            sym("a", OutlineKind::Method, 1, 10, 20),
+            sym("b", OutlineKind::Method, 1, 21, 31),
+        ],
+    );
+    app.editor.toggle_fold(10);
+    assert_eq!(app.editor.line_painted_at_row(10, 1), 21, "a is folded");
+    app.editor.scroll = 10;
+    // One row of band covers `a`'s header; `b` is the first painted row left,
+    // so the band must not grow to pin `a` and cover `b` as well.
+    assert_eq!(app.build_sticky_lines(), [0]);
+    // Folding alone, without a scroll, measures the band again.
+    app.editor.toggle_fold(10);
+    app.sync_breadcrumbs_and_sticky();
+    assert_eq!(app.editor.sticky_lines, [0, 10], "a is open");
+    app.editor.toggle_fold(10);
+    app.sync_breadcrumbs_and_sticky();
+    assert_eq!(app.editor.sticky_lines, [0], "a is folded again");
 }
 
 /// #1486: dropping onto a pinned row in the Explorer sticky band targets the
@@ -2102,6 +2203,63 @@ fn loch_chrome_seam_minimap_column_modal_scrim_and_layout_icons() {
     assert_eq!(seam(&mut app), t.accent());
 }
 
+/// With the terminal maximized the editor is not on screen: the cells where
+/// its text (or a navigator's comment) was drawn last frame are arrow again.
+#[test]
+fn a_maximized_terminal_leaves_no_editor_pointer_shapes() {
+    use crate::pointer_shape::PointerShape::{Arrow, Text};
+    let (mut app, _tmp, col, row) = app_with_open_file_and_editor_cell();
+    assert_eq!(app.pointer_shape_at(col, row), Text, "fixture: editor text");
+    app.show_terminal = true;
+    app.terminal_maximized = true;
+    assert_eq!(app.pointer_shape_at(col, row), Arrow, "editor covered");
+}
+
+/// A navigator's comment box takes the hand over its body and its Ignore
+/// button; the footer's reply field keeps the I-beam, as in the editor.
+#[test]
+fn the_pointer_is_a_hand_over_a_comment_box_but_an_i_beam_over_its_reply() {
+    use crate::pointer_shape::PointerShape::{Pointer, Text};
+    use crate::widgets::editor::CommentBox;
+    let (mut app, _tmp, _col, _row) = app_with_open_file_and_editor_cell();
+    app.editor.comment_boxes = vec![CommentBox {
+        id: 7,
+        line: 0,
+        author: "navigator".into(),
+        body: "tighten this".into(),
+    }];
+    let area = ratatui::layout::Rect {
+        x: 30,
+        y: 2,
+        width: 70,
+        height: 12,
+    };
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    ratatui::widgets::Widget::render(&mut app.editor, area, &mut buf);
+    let text_x = app.editor.last_inner.x + app.editor.last_gutter_width + 1;
+    let top = app.editor.last_inner.y;
+    // Line 0 is text; the box hangs under it: title, body, footer.
+    assert_eq!(app.pointer_shape_at(text_x + 2, top), Text, "buffer text");
+    assert_eq!(app.pointer_shape_at(text_x + 2, top + 2), Pointer, "body");
+    let footer = (top..top + 8)
+        .find(|&r| {
+            matches!(
+                app.editor.comment_box_hit(text_x + 2, r),
+                Some((_, crate::widgets::editor::CommentHit::Reply))
+            )
+        })
+        .expect("a footer row");
+    assert_eq!(
+        app.pointer_shape_at(text_x + 2, footer),
+        Text,
+        "reply field"
+    );
+    let ignore_x = (area.x..area.x + area.width)
+        .find(|&x| buf[(x, footer)].symbol() == "\u{2715}")
+        .expect("the Ignore button");
+    assert_eq!(app.pointer_shape_at(ignore_x, footer), Pointer, "Ignore");
+}
+
 /// An overflowing tab strip paints the "Show All Open Tabs" button, which
 /// opens the open-tab list picker and scrolls the strip to the chosen tab.
 #[test]
@@ -2346,4 +2504,66 @@ fn clicking_another_comment_box_keeps_the_first_boxs_draft() {
     left_click(&mut app, text_x + 6, second_reply);
     assert_eq!(app.editor.comment_focus.as_ref().map(|f| f.id), Some(2));
     assert_eq!(app.editor.focus_for_comment(1).reply, "unsent");
+}
+
+/// OSC 22: the Find bar's input rows are text fields, so over them the pointer
+/// is an I-beam; over its border, title and mode chips it is an arrow.
+#[test]
+fn the_pointer_is_an_i_beam_over_the_find_bars_input_rows() {
+    use crate::pointer_shape::PointerShape::{Arrow, Text};
+    let (mut app, _tmp, _, _) = app_with_open_file_and_editor_cell();
+    app.open_editor_find();
+    draw(&mut app, 100, 30);
+    let bar = app.editor_find.as_ref().unwrap().last_rect;
+    assert!(bar.width > 0, "the bar is drawn");
+    assert_eq!(
+        app.pointer_shape_at(bar.x + 4, bar.y + 1),
+        Text,
+        "query row"
+    );
+    assert_eq!(
+        app.pointer_shape_at(bar.x + 4, bar.y),
+        Arrow,
+        "title border"
+    );
+    app.editor_find.as_mut().unwrap().replace_visible = true;
+    draw(&mut app, 100, 30);
+    let bar = app.editor_find.as_ref().unwrap().last_rect;
+    assert_eq!(
+        app.pointer_shape_at(bar.x + 4, bar.y + 2),
+        Text,
+        "replace row"
+    );
+}
+
+/// The Find bar has the terminal's caret, as a block on the cell where its
+/// typing lands: no pane's caret shows behind it, and none is painted in it.
+#[test]
+fn an_open_find_bar_takes_the_terminals_caret() {
+    let (mut app, _tmp, _, _) = app_with_open_file_and_editor_cell();
+    app.focus_pane(Pane::Editor);
+    draw(&mut app, 100, 30);
+    let editor_caret = app.last_frame_cursor;
+    assert!(editor_caret.is_some(), "the editor's caret shows before");
+    app.open_editor_find();
+    {
+        let bar = app.editor_find.as_mut().unwrap();
+        bar.query = String::from("ab");
+        bar.query_selected = false;
+        bar.set_caret(2);
+    }
+    let buf = draw_buffer(&mut app, 100, 30);
+    let bar = app.editor_find.as_ref().unwrap();
+    let (cx, cy) = bar.last_caret.expect("the bar places the caret");
+    assert_eq!(cy, bar.last_rect.y + 1, "on the query row");
+    assert_eq!(cx, bar.last_rect.x + 1 + 2 + 2, "after `> ab`");
+    assert_eq!(
+        app.last_frame_cursor.map(|p| (p.x, p.y)),
+        Some((cx, cy)),
+        "the terminal's caret is the bar's"
+    );
+    assert_ne!(app.last_frame_cursor, editor_caret);
+    let cell = &buf[(cx, cy)];
+    assert_ne!(cell.symbol(), "_", "no painted caret");
+    assert!(!cell.modifier.contains(ratatui::style::Modifier::SLOW_BLINK));
 }

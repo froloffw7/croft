@@ -5,12 +5,13 @@ use super::*;
 /// A fake `ssh` for this test thread: it drops ssh's own flags and the
 /// host, then runs the remote command locally with `home` as `$HOME`.
 #[cfg(unix)]
-fn fake_ssh(dir: &Path, home: &Path) {
+pub(super) fn fake_ssh(dir: &Path, home: &Path) {
     crate::proc::stand_in_script(dir, "ssh", &fake_ssh_body(home));
 }
 
 /// [`fake_ssh`]'s script: drop ssh's own flags and the host, then run the
-/// remote command with `home` as `$HOME`.
+/// remote command with `home` as `$HOME`, and without this machine's
+/// `XDG_CONFIG_HOME`, which GitHub's own runners set and a remote never sees.
 #[cfg(unix)]
 fn fake_ssh_script(home: &Path) -> String {
     format!("#!/bin/sh\n{}", fake_ssh_body(home))
@@ -18,9 +19,9 @@ fn fake_ssh_script(home: &Path) -> String {
 
 /// [`fake_ssh_script`] after its `#!` line.
 #[cfg(unix)]
-fn fake_ssh_body(home: &Path) -> String {
+pub(super) fn fake_ssh_body(home: &Path) -> String {
     format!(
-        "while [ $# -gt 0 ]; do case \"$1\" in -S|-o) shift 2;; -*) shift;; *) break;; esac; done\nshift\nHOME='{}' exec sh -c \"$*\"\n",
+        "while [ $# -gt 0 ]; do case \"$1\" in -S|-o) shift 2;; -*) shift;; *) break;; esac; done\nshift\nunset XDG_CONFIG_HOME\nHOME='{}' exec sh -c \"$*\"\n",
         home.display()
     )
 }
@@ -163,7 +164,7 @@ fn an_install_inside_croft_places_the_prebuilt_off_the_terminal() {
         socket_dir: bin.path().to_path_buf(),
         socket_path: bin.path().join("ctl"),
     };
-    let lane = crate::remote_bulk::BulkLane::new(crate::remote_bulk::LaneMode::SharedMux, 0);
+    let lane = crate::remote::bulk::BulkLane::new(crate::remote::bulk::LaneMode::SharedMux, 0);
     // Each stand-in also says it ran: that line must reach the install log,
     // not croft's terminal.
     for name in ["ssh", "rsync"] {
@@ -593,7 +594,7 @@ fn source_sync_rsync_and_tar_ship_only_build_inputs() {
     let dst = tmp.path().join("staged");
     for dir in [
         "src",
-        "assets",
+        "crates/croft-software-core/src",
         "vendor/async-lsp/src",
         "target.noindex/debug",
         "target/debug",
@@ -603,7 +604,7 @@ fn source_sync_rsync_and_tar_ship_only_build_inputs() {
         std::fs::create_dir_all(src.join(dir)).unwrap();
     }
     std::fs::write(src.join("src/main.rs"), "fn main() {}").unwrap();
-    std::fs::write(src.join("assets/logo.png"), "png").unwrap();
+    std::fs::write(src.join("crates/croft-software-core/src/lib.rs"), "//").unwrap();
     std::fs::write(src.join("Cargo.toml"), "[package]").unwrap();
     std::fs::write(src.join("Cargo.lock"), "lock").unwrap();
     std::fs::write(src.join("rust-toolchain.toml"), "[toolchain]").unwrap();
@@ -611,12 +612,13 @@ fn source_sync_rsync_and_tar_ship_only_build_inputs() {
     std::fs::write(src.join("target.noindex/debug/croft"), "HUGE").unwrap();
     std::fs::write(src.join("target/debug/croft"), "HUGE").unwrap();
     std::fs::write(src.join(".git/config"), "gitdir").unwrap();
-    std::fs::write(src.join("assets/.DS_Store"), "finder").unwrap();
+    std::fs::write(src.join("crates/.DS_Store"), "finder").unwrap();
     std::fs::write(src.join("src/vendor/target/blob"), "HUGE").unwrap();
 
     // Check tar members before creating build.rs so absent inputs are omitted.
     let members = source_sync_tar_members(&src);
     assert!(members.contains(&"src"), "src is a build input");
+    assert!(members.contains(&"crates"), "crates is a build input");
     assert!(
         members.contains(&"Cargo.toml"),
         "Cargo.toml is a build input"
@@ -643,7 +645,7 @@ fn source_sync_rsync_and_tar_ship_only_build_inputs() {
 
     for shipped in [
         "src/main.rs",
-        "assets/logo.png",
+        "crates/croft-software-core/src/lib.rs",
         "Cargo.toml",
         "Cargo.lock",
         "build.rs",
@@ -656,7 +658,7 @@ fn source_sync_rsync_and_tar_ship_only_build_inputs() {
         "target.noindex",
         "target",
         ".git",
-        "assets/.DS_Store",
+        "crates/.DS_Store",
         "src/vendor/target",
     ] {
         assert!(
@@ -901,22 +903,59 @@ fn cargo_lock_croft_version_matches_cargo_toml_so_locked_cross_build_never_falls
         .expect("Cargo.toml has a package version");
 
     let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
-    let lock_version = lock
-        .split("name = \"croft-software\"")
-        .nth(1)
-        .and_then(|after| {
-            after.lines().find_map(|l| {
-                l.trim()
-                    .strip_prefix("version = \"")
-                    .and_then(|r| r.strip_suffix('"'))
-            })
-        })
-        .expect("Cargo.lock has a croft entry");
+    let mut packages = vec!["croft-software".to_string()];
+    let crates_dir = root.join("crates");
+    if crates_dir.is_dir() {
+        for entry in std::fs::read_dir(&crates_dir).unwrap().flatten() {
+            let manifest = entry.path().join("Cargo.toml");
+            if !manifest.is_file() {
+                continue;
+            }
+            let text = std::fs::read_to_string(&manifest).unwrap();
+            let name = text
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("name = \"")
+                        .and_then(|r| r.strip_suffix('"'))
+                })
+                .expect("workspace member has a package name")
+                .to_string();
+            let version = text
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("version = \"")
+                        .and_then(|r| r.strip_suffix('"'))
+                })
+                .expect("workspace member has a package version");
+            assert_eq!(
+                version,
+                toml_version,
+                "{} version {version} drifted from root Cargo.toml {toml_version}",
+                manifest.display()
+            );
+            packages.push(name);
+        }
+    }
 
-    assert_eq!(
-        lock_version, toml_version,
-        "Cargo.lock croft version {lock_version} drifted from Cargo.toml {toml_version}; run `cargo update -p croft-software`"
-    );
+    for pkg in packages {
+        let needle = format!("name = \"{pkg}\"");
+        let lock_version = lock
+            .split(&needle)
+            .nth(1)
+            .and_then(|after| {
+                after.lines().find_map(|l| {
+                    l.trim()
+                        .strip_prefix("version = \"")
+                        .and_then(|r| r.strip_suffix('"'))
+                })
+            })
+            .unwrap_or_else(|| panic!("Cargo.lock has a {pkg} entry"));
+
+        assert_eq!(
+            lock_version, toml_version,
+            "Cargo.lock {pkg} version {lock_version} drifted from Cargo.toml {toml_version}; run `cargo update --workspace --offline`"
+        );
+    }
 }
 
 /// `classify_remote_status` and `is_transport_failure` map exit codes cleanly
@@ -986,7 +1025,7 @@ fn lost_session_release_resets_every_takeover_mode_screen_and_colors() {
     assert!(release.ends_with("\x1b7\x1b[?1049l"), "{release:?}");
     assert!(kitty < release.len() - "\x1b7\x1b[?1049l".len());
     assert!(
-        release.contains(crate::app::reset_host_colors_seq()),
+        release.contains(crate::host_colors::reset_host_colors_seq()),
         "{release:?}"
     );
 
@@ -1228,8 +1267,8 @@ fn ship_file_rsync_respects_bulk_lane_throttling_and_excludes_config_json() {
             .expect("rsync must use an explicit -e remote shell")
     };
 
-    let dedicated = crate::remote_bulk::BulkLane::new(
-        crate::remote_bulk::LaneMode::Dedicated {
+    let dedicated = crate::remote::bulk::BulkLane::new(
+        crate::remote::bulk::LaneMode::Dedicated {
             socket_path: PathBuf::from("/tmp/bulk/ctl"),
         },
         512,
@@ -1262,7 +1301,7 @@ fn ship_file_rsync_respects_bulk_lane_throttling_and_excludes_config_json() {
         "the file must land in the remote's config dir, got {cfg_args:?}"
     );
 
-    let shared = crate::remote_bulk::BulkLane::new(crate::remote_bulk::LaneMode::SharedMux, 300);
+    let shared = crate::remote::bulk::BulkLane::new(crate::remote::bulk::LaneMode::SharedMux, 300);
     let shared_args = args_of(&ship_file_rsync_command(
         &shared,
         Path::new("/tmp/interactive/ctl"),
@@ -1293,8 +1332,8 @@ fn ship_file_rsync_respects_bulk_lane_throttling_and_excludes_config_json() {
 /// which runs rsync for real; this guarantees the allow-list reaches the command.
 #[test]
 fn source_sync_honors_the_bulk_lane_and_allow_lists_the_build_inputs() {
-    let lane = crate::remote_bulk::BulkLane::new(
-        crate::remote_bulk::LaneMode::Dedicated {
+    let lane = crate::remote::bulk::BulkLane::new(
+        crate::remote::bulk::LaneMode::Dedicated {
             socket_path: PathBuf::from("/tmp/bulk/ctl"),
         },
         700,

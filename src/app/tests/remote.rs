@@ -382,6 +382,7 @@ fn port_polling_recovers_from_crash_backs_off_and_accepts_listeners() {
     let now = std::time::Instant::now();
     let empty = PortPoll {
         scoped_complete: true,
+        preview_servers: vec![],
         hits: Vec::new(),
         listening: Some(std::collections::HashSet::new()),
     };
@@ -426,10 +427,12 @@ fn port_polling_recovers_from_crash_backs_off_and_accepts_listeners() {
         now,
         PortPoll {
             scoped_complete: true,
+            preview_servers: vec![],
             hits: vec![crate::port_detect::PortHit {
                 port: 34567,
                 url: None,
                 process: Some("silent-server".into()),
+                listener_pid: None,
             }],
             listening: Some(std::collections::HashSet::from([34567])),
         },
@@ -599,6 +602,308 @@ fn ports_panel_and_toast_rendering_and_mouse_interactions() {
     );
 }
 
+#[test]
+fn web_preview_follows_only_a_matching_restart_without_stealing_focus() {
+    use crate::app::web_preview::Server;
+    use crate::widgets::ports::PortOrigin;
+    let tmp = tempfile::tempdir().unwrap();
+    crate::proc::stand_in_script(tmp.path(), "tg", "cat >/dev/null");
+    let mut app = App::new(tmp.path().into()).unwrap();
+    app.terminals.clear();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((10, 20));
+    app.ports.upsert(62010, None, None, PortOrigin::Local);
+    app.preview_selected_port();
+    let tab = app.editor.tab_id;
+    app.focus_editor_group(true);
+    let source = app.editor.tab_id;
+    let scan = |app: &mut App, servers: Vec<Server>, complete: bool, unknown: Option<u16>| {
+        let mut snapshot = PortPoll {
+            scoped_complete: complete,
+            hits: vec![],
+            listening: Some(servers.iter().map(|s| s.port).collect()),
+            preview_servers: servers,
+        };
+        if let Some(port) = unknown {
+            snapshot.listening.as_mut().unwrap().insert(port);
+            snapshot.include_listener(
+                Some(1),
+                crate::port_detect::PortHit {
+                    port,
+                    url: None,
+                    process: Some("python".into()),
+                    listener_pid: None,
+                },
+            );
+        }
+        app.port_poll = Some(
+            crate::jobs::Job::spawn("port-poll", crate::jobs::Start::Now, move || snapshot)
+                .unwrap(),
+        );
+        crate::test_budget::await_spawned(Duration::from_secs(1), "listener snapshot", || {
+            app.drain_ports_and_poll();
+            app.port_poll.is_none()
+        });
+        draw_screen(app, 150, 45)
+    };
+    let observe = |app: &mut App, servers, complete| scan(app, servers, complete, None);
+    let old = Server {
+        shell: 1,
+        pid: 2,
+        command: 3,
+        port: 62010,
+    };
+    let new = Server {
+        pid: 4,
+        port: 62747,
+        ..old
+    };
+    assert!(observe(&mut app, vec![old], true).contains(":62010"));
+    for candidates in [
+        vec![old, new],
+        vec![Server { shell: 9, ..new }],
+        vec![Server { command: 9, ..new }],
+        vec![new, Server { port: 62748, ..new }],
+        vec![],
+    ] {
+        assert!(observe(&mut app, candidates, true).contains(":62010"));
+    }
+    assert!(observe(&mut app, vec![new], false).contains(":62010"));
+    assert!(
+        scan(&mut app, vec![new], true, Some(62748)).contains(":62010"),
+        "an unidentified second listener could also be a match"
+    );
+    assert!(
+        app.ports
+            .announced_entry(62748, &PortOrigin::Local)
+            .is_some(),
+        "still show its row"
+    );
+    assert!(
+        observe(&mut app, vec![new], true).contains(":62747"),
+        "the open tab should follow a new port"
+    );
+    assert_eq!(app.editor.tab_id, source);
+    app.focus_editor_group(false);
+    assert_eq!(app.editor.tab_id, tab);
+    app.editor.close_active();
+    app.collapse_split_if_empty();
+    app.poll_web_preview();
+    observe(&mut app, vec![old], true);
+    assert!(app.web_previews.is_empty(), "a closed tab must stay closed");
+}
+
+#[test]
+fn web_preview_toast_targets_the_announced_local_port_and_reuses_the_tab() {
+    use crate::widgets::ports::PortOrigin;
+    let tmp = tempfile::tempdir().unwrap();
+    crate::proc::stand_in_script(tmp.path(), "tg", "cat >/dev/null");
+    let mut app = App::new(tmp.path().into()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((10, 20));
+    app.ports.upsert(3000, None, None, PortOrigin::Local);
+    app.ports.upsert(
+        5173,
+        Some("http://localhost:5173/demo".into()),
+        None,
+        PortOrigin::Local,
+    );
+    app.show_port_toast(5173, None);
+    let buf = draw_buffer(&mut app, 150, 45);
+    let preview_button = |app: &App| {
+        app.port_toast
+            .as_ref()?
+            .buttons
+            .iter()
+            .find_map(|&(area, action)| (action == super::PortToastAction::Preview).then_some(area))
+    };
+    let button = preview_button(&app).expect("local preview button");
+    let label: String = (button.x..button.right())
+        .map(|x| buf[(x, button.y)].symbol())
+        .collect();
+    assert_eq!(label.trim(), "Preview in split");
+    assert!(
+        app.web_previews.is_empty(),
+        "a banner alone never opens a page"
+    );
+    left_click(&mut app, button.x + 1, button.y);
+    assert!(app.web_preview_focused());
+    let tab = app.editor.tab_id;
+    assert!(draw_screen(&mut app, 150, 45).contains("localhost:5173"));
+    app.preview_selected_port();
+    assert_eq!(app.editor.tab_id, tab);
+    assert_eq!(app.editor_layout.leaf_count(), 2);
+    assert!(draw_screen(&mut app, 150, 45).contains("127.0.0.1:3000"));
+    app.session.is_remote = true;
+    app.show_port_toast(5173, None);
+    draw(&mut app, 150, 45);
+    assert!(preview_button(&app).is_none());
+}
+
+#[test]
+fn web_preview_f5_recovers_after_a_renderer_failure() {
+    use crate::widgets::ports::PortOrigin;
+    let tmp = tempfile::tempdir().unwrap();
+    crate::proc::stand_in_script(
+        tmp.path(),
+        "tg",
+        r#"
+        echo '{"event":"frame","frame":1,"png":"bm90IHBuZw=="}'
+        # Stay connected until Croft rejects the frame. Closing stdin here
+        # would race the writer's first open request with a broken pipe.
+        cat >/dev/null
+    "#,
+    );
+    let mut app = App::new(tmp.path().into()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((10, 20));
+    app.ports.upsert(5173, None, None, PortOrigin::Local);
+    app.preview_selected_port();
+    let tab = app.editor.tab_id;
+    draw(&mut app, 150, 45);
+    crate::test_budget::await_spawned(Duration::from_secs(2), "rejected invalid PNG", || {
+        app.poll_web_preview()
+    });
+    assert!(app.status.contains("Invalid TGK PNG"), "{}", app.status);
+    assert!(app.editor_image_payload(1).is_none());
+    app.handle_key(key(KeyCode::F(5), KeyModifiers::NONE))
+        .unwrap();
+    assert!(draw_screen(&mut app, 150, 45).contains("Opening http://127.0.0.1:5173"));
+    assert_eq!(app.editor.tab_id, tab);
+}
+
+#[test]
+fn web_preview_routes_input_resizes_and_closes_without_changing_the_source() {
+    use crate::widgets::ports::PortOrigin;
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("requests");
+    crate::proc::stand_in_script(
+        tmp.path(),
+        "tg",
+        r#"
+        log="$(dirname "$0")/requests"
+        while IFS= read -r request; do
+            echo "$request" >> "$log"
+            case "$request" in
+                *'"op":"credit"'*)
+                    echo '{"event":"frame","frame":1,"view":"preview","png":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}' ;;
+            esac
+        done
+        echo closed >> "$log"
+    "#,
+    );
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((10, 20));
+    app.minimap.visible = true;
+    app.editor.lines = vec!["still editing".into()];
+    app.editor.dirty = true;
+    let source = app.editor.tab_id;
+    app.ports.upsert(
+        5173,
+        Some("http://localhost:5173/demo".into()),
+        None,
+        PortOrigin::Local,
+    );
+    app.set_bottom_panel_tab(BottomPanelTab::Ports);
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor_layout.leaf_count(), 2);
+    assert!(app.web_preview_focused() && app.editor.scratch);
+    draw(&mut app, 150, 45);
+    crate::test_budget::await_spawned(Duration::from_secs(2), "the first TGK frame", || {
+        app.poll_web_preview()
+    });
+    draw(&mut app, 150, 45);
+    let (bytes, layout) = app
+        .editor_image_payload(1)
+        .expect("preview in the right group");
+    assert!(bytes.contains("iVBORw0K"));
+    let (x, y) = (layout.cell_x, layout.cell_y);
+    let preview_width = layout.cell_w;
+    assert!(app.editor.cursor_screen_pos().is_none());
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE))
+        .unwrap();
+    app.handle_paste("hello");
+    app.handle_key(key(KeyCode::F(5), KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.tab_id, source);
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.lines, ["still editing"]);
+    draw(&mut app, 150, 45);
+    assert_eq!(app.editor_image_payload(1).unwrap().1.cell_w, preview_width);
+    left_click(&mut app, x + 3, y + 2);
+    assert!(app.web_preview_focused());
+    draw(&mut app, 184, 52);
+    app.editor.close_active();
+    app.collapse_split_if_empty();
+    app.poll_web_preview();
+    assert!(app.web_previews.is_empty());
+    assert_eq!(app.editor.tab_id, source);
+    crate::test_budget::await_spawned(Duration::from_secs(2), "tg serve EOF", || {
+        std::fs::read_to_string(&log).is_ok_and(|s| s.ends_with("closed\n"))
+    });
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .take_while(|s| *s != "closed")
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let op = |name: &str| {
+        records
+            .iter()
+            .find(|r| r["op"] == name)
+            .unwrap_or_else(|| panic!("{name} missing in {records:?}"))
+    };
+    assert_eq!(op("frames")["as"], "png");
+    assert_eq!(op("open")["spec"]["url"], "http://localhost:5173/demo");
+    assert_eq!(op("ack")["frame"], 1);
+    assert_eq!(op("key")["key"], "a");
+    assert_eq!(op("text")["text"], "hello");
+    assert_eq!(op("reload")["view"], "preview");
+    assert_eq!(op("pointer")["x"], 3.5);
+    assert_eq!(op("pointer")["y"], 2.5);
+    assert_ne!(op("resize")["cols"], op("open")["cols"]);
+}
+
+#[test]
+fn web_preview_requires_local_loopback_and_an_image_host() {
+    use crate::widgets::ports::PortOrigin;
+    for (origin, url) in [
+        (PortOrigin::Remote("box".into()), "http://localhost:5173/"),
+        (PortOrigin::Local, "http://localhost:5173@example.org/"),
+        (PortOrigin::Local, "http://user@127.0.0.1:5173/"),
+        (PortOrigin::Local, "http://localhost:8000/"),
+        (PortOrigin::Local, "file:///tmp/example"),
+    ] {
+        let mut app = editor_app_with_lines(&["source"]);
+        app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+        app.cell_pixel = Some((10, 20));
+        app.ports.upsert(5173, Some(url.into()), None, origin);
+        app.preview_selected_port();
+        assert!(
+            app.web_previews.is_empty() && !app.editor_layout.is_split(),
+            "{url}"
+        );
+    }
+    let mut app = editor_app_with_lines(&["source"]);
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::None;
+    app.cell_pixel = Some((10, 20));
+    app.ports.upsert(5173, None, None, PortOrigin::Local);
+    app.preview_selected_port();
+    assert!(app.status.contains("images"));
+    assert!(app.web_previews.is_empty());
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = None;
+    app.preview_selected_port();
+    assert!(
+        app.web_previews.is_empty(),
+        "a host without a cell size cannot draw the preview"
+    );
+}
+
 /// #648: `plan_port_open` routes local ports directly, unforwarded remote ports
 /// to Forward, and forwarded remote ports via relay; repeated clicks deduplicate
 /// in-flight forwards and reuse existing tunnels.
@@ -748,7 +1053,10 @@ fn fleet_results_diff_output_shell_quoting_and_crash_recovery() {
         |host: &str, output: &str, exit: Option<i32>, ms: u64| crate::fleet::HostResult {
             host: String::from(host),
             output: String::from(output),
-            exit,
+            status: exit.map_or(
+                crate::fleet::HostStatus::TimedOut,
+                crate::fleet::HostStatus::Exited,
+            ),
             elapsed: std::time::Duration::from_millis(ms),
         };
 
@@ -764,7 +1072,7 @@ fn fleet_results_diff_output_shell_quoting_and_crash_recovery() {
     assert!(
         app.status.contains("2 identical")
             && app.status.contains("1 differ")
-            && app.status.contains("1 failed"),
+            && app.status.contains("1 timed out"),
         "the summary must reach the user: {}",
         app.status
     );
@@ -832,7 +1140,7 @@ fn fleet_results_diff_output_shell_quoting_and_crash_recovery() {
         "{lines:?}"
     );
     app.run_fleet_command("localhost: echo fleet-again");
-    assert_eq!(app.status, "Fleet: running on 1 hosts…");
+    assert_eq!(app.status, "Fleet: running on 1 host… (c to cancel)");
     assert!(app.fleet_run.is_some(), "the next run started");
 }
 
@@ -1045,9 +1353,13 @@ fn a_fleet_run_opens_tiles_that_save_and_open_a_shell() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.run_fleet_command("localhost: echo fleet-ok");
+    assert!(
+        app.editor.fleet.as_ref().is_some_and(|v| v.running),
+        "Fleet tab opens immediately in running state instead of showing stale results"
+    );
     crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "the fleet run", || {
         app.drain_fleet_results();
-        app.editor.fleet.is_some()
+        app.editor.fleet.as_ref().is_some_and(|v| !v.running)
     });
     let view = app.editor.fleet.as_ref().unwrap();
     assert_eq!(view.command, "echo fleet-ok");
@@ -1098,6 +1410,149 @@ fn a_fleet_run_opens_tiles_that_save_and_open_a_shell() {
     assert!(app.editor.fleet.is_none());
 }
 
+/// #1040: a command that actually times out still has output, including
+/// stderr. The program's own text cannot turn a timeout into a cancellation.
+#[test]
+fn fleet_timeout_is_distinct_from_failure_and_cancellation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.fleet_timeout_secs = Some(0);
+    app.run_fleet_command("localhost [1s]: echo partial; echo cancelled >&2; sleep 12");
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "timeout", || {
+        app.drain_fleet_results()
+    });
+    assert_eq!(app.status, "Fleet: 1 timed out");
+    let view = app.editor.fleet.as_ref().unwrap();
+    let result = &view.results[0];
+    assert_eq!(result.status, crate::fleet::HostStatus::TimedOut);
+    assert_eq!(result.output, "partial\ncancelled\n— timed out after 1s");
+    let report = view.capture();
+    assert!(report.contains("== localhost (timed out,"));
+    assert!(report.contains(&result.output));
+}
+
+/// #1040: Fleet Run supports per-run `[timeout]` overrides, clears stale tiles
+/// immediately on re-run, and lets `c` cancel an in-flight run while keeping
+/// whatever output already arrived.
+#[test]
+fn fleet_run_supports_per_run_timeout_live_running_state_and_cancel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    // First run completes and shows its output.
+    app.fleet_timeout_secs = Some(45);
+    app.run_fleet_command("localhost: echo first-run");
+    assert_eq!(
+        app.editor.fleet.as_ref().unwrap().timeout,
+        Some(std::time::Duration::from_secs(45))
+    );
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "first fleet", || {
+        app.drain_fleet_results();
+        app.editor.fleet.as_ref().is_some_and(|v| !v.running)
+    });
+    assert_eq!(
+        app.editor.fleet.as_ref().unwrap().results[0].output,
+        "first-run"
+    );
+
+    // Re-running with `[0]` (no timeout) immediately clears the stale tile to
+    // a live running view, and pressing `c` cancels it while preserving output.
+    let marker = tmp.path().join("fleet-started");
+    let cmd = format!(
+        "echo started-second; touch '{}'; sleep 30",
+        marker.display()
+    );
+    app.run_fleet_command(&format!("localhost [0]: {cmd}"));
+    {
+        let view = app.editor.fleet.as_ref().unwrap();
+        assert!(view.running, "re-run must replace stale tile with running");
+        assert_eq!(view.timeout, None);
+        assert_eq!(view.command, cmd);
+        assert_ne!(view.results[0].output, "first-run");
+    }
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "fleet marker", || {
+        marker.exists()
+    });
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains("cancelling"), "{}", app.status);
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(10),
+        "cancelled fleet",
+        || {
+            app.drain_fleet_results();
+            app.editor.fleet.as_ref().is_some_and(|v| !v.running)
+        },
+    );
+    assert_eq!(app.status, "Fleet: 1 cancelled");
+    let capture = app.editor.fleet.as_ref().unwrap().capture();
+    assert!(capture.contains("== localhost (cancelled,"));
+    assert!(!capture.contains("timed out"));
+    let out = &app.editor.fleet.as_ref().unwrap().results[0].output;
+    assert!(
+        out.contains("started-second") && out.contains("cancelled"),
+        "cancelled fleet tile must preserve partial output: {out:?}"
+    );
+}
+
+/// #1040 review fix: closing a running Fleet tab via Esc/q or normal tab close
+/// must never strand the active run without a way to reopen and cancel it.
+#[test]
+fn closing_running_fleet_tab_still_allows_reopening_and_cancelling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let marker = tmp.path().join("fleet-reopen-started");
+    let cmd = format!(
+        "echo started-reopen; touch '{}'; sleep 30",
+        marker.display()
+    );
+    app.run_fleet_command(&format!("localhost [0]: {cmd}"));
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "fleet marker", || {
+        marker.exists()
+    });
+
+    // Closing with Esc hides the tab while telling the user how to reopen it.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.editor.fleet.is_none());
+    assert!(app.fleet_run.is_some());
+    assert!(app.status.contains("Terminal: Fleet Run"), "{}", app.status);
+
+    // Invoking Terminal: Fleet Run reopens the running tab immediately instead
+    // of opening a dead-end prompt.
+    app.run_command(crate::command_registry::Command::FleetRun);
+    assert!(app.input_prompt.is_none());
+    let view = app.editor.fleet.as_ref().unwrap();
+    assert!(view.running);
+    assert_eq!(view.command, cmd);
+    assert_eq!(view.timeout, None);
+    assert!(app.status.contains("c to cancel"), "{}", app.status);
+
+    // Normal tab close followed by direct run_fleet_command also reopens it.
+    app.editor.close_active();
+    assert!(app.editor.fleet.is_none());
+    app.run_fleet_command("localhost: echo blocked");
+    assert!(app.editor.fleet.as_ref().is_some_and(|v| v.running));
+
+    // Pressing `c` on the reopened tab cancels the in-flight run cleanly.
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE))
+        .unwrap();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(10),
+        "cancelled reopened fleet",
+        || {
+            app.drain_fleet_results();
+            app.fleet_run.is_none()
+        },
+    );
+    assert_eq!(app.status, "Fleet: 1 cancelled");
+    let out = &app.editor.fleet.as_ref().unwrap().results[0].output;
+    assert!(
+        out.contains("started-reopen") && out.contains("cancelled"),
+        "cancelled fleet tile must preserve partial output: {out:?}"
+    );
+}
+
 /// A local croft (no update watcher) never pauses its servers, and the
 /// marker is read at most once a second.
 #[test]
@@ -1124,6 +1579,35 @@ fn only_a_remote_launched_croft_polls_the_build_marker() {
         Some(just_now),
         "the marker was read again within the second"
     );
+}
+
+/// The pill of a remote's own update names the step it is at and, after a
+/// minute, how long it has been going (#3322).
+#[test]
+fn the_update_pill_says_what_the_update_is_doing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let cache = tmp.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("updating"), "sending it").unwrap();
+    app.update_watch = Some(crate::update_watch::UpdateWatch::start(
+        cache,
+        String::new(),
+    ));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !app.any_update_in_progress() {
+        assert!(std::time::Instant::now() < deadline, "no update seen");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        app.poll_update_watch();
+    }
+    let screen = draw_screen(&mut app, 160, 30);
+    assert!(
+        screen.contains("Updating croft in the background: sending it "),
+        "{screen}"
+    );
+    app.update_spinner_start =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(185));
+    assert_eq!(app.update_stage_label(), ": sending it (3 min)");
 }
 
 #[test]
@@ -1167,6 +1651,24 @@ fn the_output_ports_and_captures_tabs_are_announced_by_name_and_row() {
     let snap = app.a11y_snapshot();
     assert_eq!(snap.focus, "Captures, 1 capture");
     assert_eq!(snap.item.as_deref(), Some("Build failed, from zsh"));
+}
+
+/// OSC 22: the Remote view is text the user types into, so over it the
+/// pointer is an I-beam; with another view in the side bar it is the arrow.
+#[test]
+fn the_pointer_is_an_i_beam_over_the_remote_view() {
+    use crate::pointer_shape::PointerShape::{Arrow, Text};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.sidebar_view = SidebarView::Remote;
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let area = app.remote.last_area;
+    assert!(area.width > 2 && area.height > 2, "the view is on screen");
+    let (col, row) = (area.x + 1, area.y + 1);
+    assert_eq!(app.pointer_shape_at(col, row), Text);
+    app.sidebar_view = SidebarView::Explorer;
+    assert_eq!(app.pointer_shape_at(col, row), Arrow);
 }
 
 /// #538, #2070: on a relay session every copy (terminal selection with ID-only

@@ -3,6 +3,40 @@
 
 use super::*;
 
+/// Non-interactive preview tools for developers and agents.
+#[derive(Subcommand, Debug)]
+pub enum PreviewAction {
+    /// Check local TGK rendering with two built-in samples, without a server.
+    Doctor {
+        /// Print one machine-readable result even if a sample fails.
+        #[arg(long)]
+        json: bool,
+        /// Maximum seconds to wait for each sample.
+        #[arg(long,default_value_t=5,value_parser=clap::value_parser!(u16).range(1..=30))]
+        timeout: u16,
+    },
+    /// Inspect a trusted local app through TGK. Emits a JSON report.
+    Check {
+        /// HTTP or HTTPS loopback page. Its scripts can make network requests.
+        url: String,
+        /// JSON array of actions, or - for stdin. Omit for read-only inspection.
+        #[arg(long, value_name = "FILE")]
+        steps: Option<PathBuf>,
+        /// Create a private PNG of the page, including on failed assertions.
+        #[arg(long, value_name = "PNG")]
+        screenshot: Option<PathBuf>,
+        /// Total seconds allowed for loading the page and completing the steps.
+        #[arg(long,default_value_t=15,value_parser=clap::value_parser!(u16).range(1..=120))]
+        timeout: u16,
+        /// TGK viewport width in character cells.
+        #[arg(long,default_value_t=80,value_parser=clap::value_parser!(u16).range(20..=200))]
+        cols: u16,
+        /// TGK viewport height in character cells.
+        #[arg(long,default_value_t=24,value_parser=clap::value_parser!(u16).range(8..=90))]
+        rows: u16,
+    },
+}
+
 /// `croft hook ...`.
 #[derive(Subcommand, Debug)]
 pub enum HookAction {
@@ -24,6 +58,40 @@ pub enum HookAction {
     /// The hook itself: reads Claude Code's payload on stdin and answers
     /// with the running croft's decision. Not meant to be run by hand.
     ClaudeCode,
+}
+
+/// What `croft extension` does.
+#[derive(Subcommand, Debug)]
+pub enum ExtensionAction {
+    /// Download an extension from croft's index into one file, with croft's
+    /// signature over it.
+    Bundle {
+        /// The extension's id, as the index lists it (`codeql`).
+        id: String,
+        /// The machine it is for, when that is not this one: a target triple
+        /// such as `aarch64-unknown-linux-musl`. Only an extension with a
+        /// program of its own needs it.
+        #[arg(long)]
+        target: Option<String>,
+        /// Where to write it (default: `<id>.croft-extension` here).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Add an extension from a file `croft extension bundle` wrote, after
+    /// checking croft's signature. Nothing is downloaded.
+    Install {
+        /// The bundle file.
+        bundle: PathBuf,
+        /// Leave it disabled if your settings have it so. Otherwise adding it
+        /// turns it on.
+        #[arg(long)]
+        keep_disabled: bool,
+        /// Which of a sender's bundles this is, as `sender:number`, for one
+        /// that may arrive late: it is left out when a later one was there
+        /// before it. `croft remote` numbers what it sends.
+        #[arg(long, value_name = "SENDER:NUMBER")]
+        in_order: Option<crate::mcp::bundle::Order>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -137,28 +205,13 @@ pub enum CliCommand {
     /// iTerm2 / Kitty terminals and a braille or block chart anywhere else.
     /// Headers are detected; `--x` names the label column, `--y` the series
     /// (repeatable).
-    Plot {
-        /// Chart shape: line, bar, spark (one row), or hist (histogram of
-        /// the first series).
-        #[arg(long = "type", default_value = "line")]
-        kind: String,
-        /// Column (name or 0-based index) that labels the points.
-        #[arg(long)]
-        x: Option<String>,
-        /// Column(s) to plot; default: every numeric column.
-        #[arg(long)]
-        y: Vec<String>,
-        #[arg(long)]
-        title: Option<String>,
-        /// Width in terminal columns.
-        #[arg(long, default_value_t = 60)]
-        width: u16,
-        /// Height in terminal rows.
-        #[arg(long, default_value_t = 15)]
-        height: u16,
-        /// Always print the text chart, even where an image would render.
-        #[arg(long, default_value_t = false)]
-        text: bool,
+    /// Use `--interactive` for zoom, hover and streaming or `--output` to
+    /// save a PNG with TGK.
+    Plot(PlotArgs),
+    /// Inspect and test a local web page with TGK.
+    Preview {
+        #[command(subcommand)]
+        action: PreviewAction,
     },
     // Issue #694.
     /// Internal: hold one terminal pane's shell in a process of its own, so
@@ -311,6 +364,8 @@ pub enum CliCommand {
         /// workspace.
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
+        #[command(flatten)]
+        sampler: Box<SamplerArgs>,
         /// Deactivate the navigator for the workspace instead.
         #[arg(long, default_value_t = false)]
         off: bool,
@@ -324,7 +379,7 @@ pub enum CliCommand {
     // a shell prompt had no way to ask for one; this is that ask.
     /// Open a file in the croft that hosts this pane.
     ///
-    /// Opens croft's richer previews (paged PDFs, spreadsheets, SQLite) from
+    /// Opens croft's richer previews (paged PDFs, spreadsheets) from
     /// a shell prompt, over SSH too: the path is resolved against the
     /// shell's own cwd and handed to the running croft, which opens it
     /// exactly as an Explorer click would.
@@ -424,6 +479,9 @@ pub enum CliCommand {
         /// it. Without it, an edited config keeps the container and says so.
         #[arg(long, default_value_t = false)]
         rebuild: bool,
+        /// Internal. Receive a batch of user settings on stdin as the container user.
+        #[arg(long, hide = true, conflicts_with_all = ["path", "config", "rebuild"])]
+        receive_config: bool,
     },
     // Issue #346.
     /// Route a coding agent's file edits through croft for approval.
@@ -486,6 +544,14 @@ pub enum CliCommand {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
+    // Issue #3095.
+    /// Move an extension to a machine that cannot reach croft's extension
+    /// index: `bundle` writes it to a file where there is a network, `install`
+    /// adds it from that file where there is none.
+    Extension {
+        #[command(subcommand)]
+        action: ExtensionAction,
+    },
     /// Configure Ghostty for Croft: forward croft chords as CSI-u sequences
     /// instead of letting Ghostty's own keybinds swallow them (`Cmd` chords on
     /// macOS; colliding `Ctrl+Shift` chords on Linux).
@@ -513,8 +579,8 @@ pub enum CliCommand {
         path: Option<PathBuf>,
     },
     // Issue #262.
-    /// Push your keybindings, snippets, triggers, matchers and macros to a
-    /// remote now, as connecting does. A file edited on the remote
+    /// Push your keybindings, snippets, triggers, matchers, macros and
+    /// extensions to a remote now, as connecting does. A file edited on the remote
     /// since the last push is left alone: --diff compares it, and
     /// --take-local or --keep-remote settles it.
     SyncConfig {
@@ -569,4 +635,30 @@ pub enum CliCommand {
     Status,
     /// Run the background Croft Cloud connector daemon for this machine.
     Daemon,
+}
+
+/// Sampler settings for a local endpoint. Each is sent only when set (here,
+/// in `providers.toml` or as `CROFT_PAIR_<NAME>`), and only on the wire that
+/// supports it; recorded with the workspace.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub(crate) struct SamplerArgs {
+    /// Sampling temperature (the Anthropic wire caps it at 1).
+    #[arg(long, value_name = "T")]
+    pub(crate) temperature: Option<f64>,
+    /// Nucleus sampling mass.
+    #[arg(long, value_name = "P")]
+    pub(crate) top_p: Option<f64>,
+    /// Top-k sampling. A vLLM/llama.cpp extension on the OpenAI wire: sent
+    /// there only because you asked for it.
+    #[arg(long, value_name = "K")]
+    pub(crate) top_k: Option<u32>,
+    /// Sampling seed (OpenAI wire; best effort, not a determinism guarantee).
+    #[arg(long, value_name = "N")]
+    pub(crate) seed: Option<u64>,
+    /// Presence penalty (OpenAI wire).
+    #[arg(long, value_name = "X", allow_negative_numbers = true)]
+    pub(crate) presence_penalty: Option<f64>,
+    /// Frequency penalty (OpenAI wire).
+    #[arg(long, value_name = "X", allow_negative_numbers = true)]
+    pub(crate) frequency_penalty: Option<f64>,
 }

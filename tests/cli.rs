@@ -1,4 +1,179 @@
-use assert_cmd::Command;
+/// Lightweight process harness over `std::process::Command` + `CARGO_BIN_EXE_croft`,
+/// replacing `assert_cmd` (which pulled in `bstr/unicode` -> `regex-automata/dfa-search`
+/// and forced Cargo to recompile shared dependencies between `cargo build` and `cargo test`).
+struct Command {
+    inner: std::process::Command,
+    stdin_bytes: Option<Vec<u8>>,
+    timeout: Option<std::time::Duration>,
+}
+
+struct Assert {
+    output: std::process::Output,
+}
+
+fn croft_bin() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_croft"))
+}
+
+impl Command {
+    fn cargo_bin(name: &str) -> Result<Self, String> {
+        assert_eq!(name, "croft", "unexpected test binary {name}");
+        Ok(Self {
+            inner: std::process::Command::new(croft_bin()),
+            stdin_bytes: None,
+            timeout: None,
+        })
+    }
+
+    fn arg(&mut self, arg: impl AsRef<std::ffi::OsStr>) -> &mut Self {
+        self.inner.arg(arg);
+        self
+    }
+
+    fn args<I, S>(&mut self, args: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        self.inner.args(args);
+        self
+    }
+
+    fn env(
+        &mut self,
+        key: impl AsRef<std::ffi::OsStr>,
+        val: impl AsRef<std::ffi::OsStr>,
+    ) -> &mut Self {
+        self.inner.env(key, val);
+        self
+    }
+
+    fn env_remove(&mut self, key: impl AsRef<std::ffi::OsStr>) -> &mut Self {
+        self.inner.env_remove(key);
+        self
+    }
+
+    fn current_dir(&mut self, dir: impl AsRef<std::path::Path>) -> &mut Self {
+        self.inner.current_dir(dir);
+        self
+    }
+
+    fn write_stdin(&mut self, data: impl Into<Vec<u8>>) -> &mut Self {
+        self.stdin_bytes = Some(data.into());
+        self
+    }
+
+    fn timeout(&mut self, dur: std::time::Duration) -> &mut Self {
+        self.timeout = Some(dur);
+        self
+    }
+
+    fn output(&mut self) -> std::io::Result<std::process::Output> {
+        use std::io::{Read as _, Write as _};
+        use std::process::Stdio;
+        self.inner.stdout(Stdio::piped()).stderr(Stdio::piped());
+        if self.stdin_bytes.is_some() {
+            self.inner.stdin(Stdio::piped());
+        } else {
+            self.inner.stdin(Stdio::null());
+        }
+        let mut child = self.inner.spawn()?;
+        let stdin_thread = if let Some(bytes) = self.stdin_bytes.take() {
+            child.stdin.take().map(|mut stdin| {
+                std::thread::spawn(move || {
+                    let _ = stdin.write_all(&bytes);
+                })
+            })
+        } else {
+            None
+        };
+        let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+        let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+        let out_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let err_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let status = if let Some(limit) = self.timeout {
+            let deadline = std::time::Instant::now() + limit;
+            loop {
+                if let Some(st) = child.try_wait()? {
+                    break st;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("command timed out after {limit:?}"),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        } else {
+            child.wait()?
+        };
+        if let Some(t) = stdin_thread {
+            let _ = t.join();
+        }
+        let stdout = out_thread.join().unwrap_or_default();
+        let stderr = err_thread.join().unwrap_or_default();
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    fn assert(&mut self) -> Assert {
+        let output = self.output().expect("failed to execute test command");
+        Assert { output }
+    }
+}
+
+impl Assert {
+    fn success(self) -> Self {
+        assert!(
+            self.output.status.success(),
+            "expected success, got {:?}\nstdout:\n{}\nstderr:\n{}",
+            self.output.status,
+            String::from_utf8_lossy(&self.output.stdout),
+            String::from_utf8_lossy(&self.output.stderr),
+        );
+        self
+    }
+
+    fn failure(self) -> Self {
+        assert!(
+            !self.output.status.success(),
+            "expected failure, got {:?}\nstdout:\n{}\nstderr:\n{}",
+            self.output.status,
+            String::from_utf8_lossy(&self.output.stdout),
+            String::from_utf8_lossy(&self.output.stderr),
+        );
+        self
+    }
+
+    fn code(self, expected: i32) -> Self {
+        assert_eq!(
+            self.output.status.code(),
+            Some(expected),
+            "unexpected exit code\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&self.output.stdout),
+            String::from_utf8_lossy(&self.output.stderr),
+        );
+        self
+    }
+
+    fn get_output(&self) -> &std::process::Output {
+        &self.output
+    }
+}
 
 /// #282: smoke-test `--help`, `setup-terminal --help`, `--build-info`, bare
 /// `--version`, and failing cleanly on a nonexistent workspace path.
@@ -156,7 +331,15 @@ case "$1" in
   esac ;;
   top) [ "$DOCKER_TOP" = fail ] && exit 1
     echo 'UID PID PPID C STIME TTY TIME CMD'; echo "$DOCKER_TOP" ;;
-  exec) case "$*" in *uname*) echo x86_64 ;; *fail-hook*) exit 23 ;; esac ;;
+  exec) case "$*" in
+    *uname*) echo x86_64 ;;
+    *fail-hook*) exit 23 ;;
+    *--receive-config)
+      [ "$DOCKER_TOP" = fail-sync ] && exit 27
+      export HOME="$HOME/container home"
+      export XDG_CONFIG_HOME="$HOME/custom config"
+      exec "$CROFT_DEVCONTAINER_BINARY" devcontainer --receive-config ;;
+  esac ;;
 esac
 "#,
     )
@@ -166,7 +349,7 @@ esac
 }
 
 #[cfg(unix)]
-fn run_devcontainer(tmp: &std::path::Path, args: &[&str], top: &str) -> assert_cmd::assert::Assert {
+fn run_devcontainer(tmp: &std::path::Path, args: &[&str], top: &str) -> Assert {
     Command::cargo_bin("croft")
         .unwrap()
         .arg("devcontainer")
@@ -177,9 +360,200 @@ fn run_devcontainer(tmp: &std::path::Path, args: &[&str], top: &str) -> assert_c
         .env("DOCKER_LOG", tmp.join("docker.log"))
         .env("DOCKER_TOP", top)
         .env_remove("DOCKER_CONTENT_TRUST")
-        .env("CROFT_DEVCONTAINER_BINARY", "/bin/true")
-        .timeout(std::time::Duration::from_secs(30))
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env("CROFT_DEVCONTAINER_BINARY", env!("CARGO_BIN_EXE_croft"))
+        .timeout(std::time::Duration::from_secs(90))
         .assert()
+}
+
+/// A fake Docker forwards the batch to a real receiver with a different
+/// HOME and XDG config directory. Run twice to exercise container reuse.
+#[cfg(unix)]
+#[test]
+fn devcontainer_syncs_as_remote_user_and_preserves_container_edits() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = devcontainer_with_a_stale_container();
+    let home = tmp.path();
+    fs::write(
+        home.join("ws/.devcontainer/devcontainer.json"),
+        r#"{"image":"ubuntu","remoteUser":"dev"}"#,
+    )
+    .unwrap();
+    let host = home.join(".config/croft");
+    let remote = home.join("container home/custom config/croft");
+    fs::create_dir_all(&host).unwrap();
+    fs::create_dir_all(&remote).unwrap();
+    fs::write(
+        host.join("config.json"),
+        r#"{
+        // Only the appearance should cross.
+        "theme": "light", "mcp_consented": ["private-server"],
+        "suppress_terminal_warning": true,
+        "config_sync_excluded_files": ["matchers.json"],
+    }"#,
+    )
+    .unwrap();
+    fs::write(remote.join("config.json"), "{}").unwrap();
+    fs::write(remote.join("macros.json"), "from image").unwrap();
+    for name in ["keybindings", "snippets", "macros", "matchers", "triggers"] {
+        fs::write(host.join(format!("{name}.json")), "[]\n").unwrap();
+    }
+    run_devcontainer(home, &[], "").success();
+    let read = |name: &str| fs::read_to_string(remote.join(name)).unwrap();
+    assert_eq!(read("config.json"), "{}");
+    let layer: serde_json::Value = serde_json::from_str(&read("config.synced.json")).unwrap();
+    assert_eq!(layer, serde_json::json!({"theme":"light"}));
+    assert_eq!(read("macros.json"), "from image");
+    assert!(!remote.join("matchers.json").exists());
+    for name in ["triggers.json", "keybindings.json", "snippets.json"] {
+        assert_eq!(read(name), "[]\n");
+        assert_eq!(
+            fs::metadata(remote.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let log = fs::read_to_string(home.join("docker.log")).unwrap();
+    assert!(log.contains("exec -i -u dev -w /workspaces/before-the-edit c0ffee000001 /usr/local/bin/croft devcontainer --receive-config"), "{log}");
+    assert!(
+        log.contains("exec -it -e CROFT_DEVCONTAINER_DISMISS_TERMINAL_WARNING=1"),
+        "{log}"
+    );
+    assert!(!log.contains("private-server"));
+
+    fs::write(remote.join("snippets.json"), "container edit").unwrap();
+    fs::write(host.join("snippets.json"), "host edit").unwrap();
+    fs::write(host.join("keybindings.json"), "[{}]").unwrap();
+    run_devcontainer(home, &[], "").success();
+    assert_eq!(read("snippets.json"), "container edit");
+    assert_eq!(read("keybindings.json"), "[{}]");
+
+    fs::remove_file(remote.join("snippets.json")).unwrap();
+    fs::write(
+        host.join("config.json"),
+        r#"{"config_sync_excluded_hosts":["DevContainer"],"suppress_terminal_warning":true}"#,
+    )
+    .unwrap();
+    fs::remove_file(home.join("docker.log")).unwrap();
+    run_devcontainer(home, &[], "").success();
+    let log = fs::read_to_string(home.join("docker.log")).unwrap();
+    assert!(!log.contains("--receive-config") && !log.contains("DISMISS_TERMINAL_WARNING"));
+    assert!(!remote.join("snippets.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn devcontainer_config_receiver_failure_still_opens_the_workspace() {
+    let tmp = devcontainer_with_a_stale_container();
+    let host = tmp.path().join(".config/croft");
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(host.join("triggers.json"), "[]").unwrap();
+    let out = run_devcontainer(tmp.path(), &[], "fail-sync").success();
+    assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("config sync failed"));
+    let log = std::fs::read_to_string(tmp.path().join("docker.log")).unwrap();
+    assert!(log.contains("exec -it"), "{log}");
+}
+
+/// #1209 review fix: `croft devcontainer` activates the selected host profile
+/// (global `<config>/profile` or workspace `.croft/profile`), sends profiled
+/// settings/shortcuts/snippets from that profile, keeps shared files from the
+/// base config dir, and honors exclusions saved in the selected profile.
+#[cfg(unix)]
+#[test]
+fn devcontainer_syncs_selected_host_profile_and_honors_its_exclusions() {
+    use std::fs;
+    let tmp = devcontainer_with_a_stale_container();
+    let home = tmp.path();
+    let host = home.join(".config/croft");
+    let work = host.join("profiles/work");
+    let optout = host.join("profiles/optout");
+    let remote = home.join("container home/custom config/croft");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&optout).unwrap();
+    fs::create_dir_all(&remote).unwrap();
+
+    // Default profile has different values and no exclusions.
+    fs::write(host.join("config.json"), r#"{"theme":"dark"}"#).unwrap();
+    fs::write(host.join("keybindings.json"), "default-keys\n").unwrap();
+    fs::write(host.join("snippets.json"), "default-snippets\n").unwrap();
+    fs::write(host.join("triggers.json"), "shared-triggers\n").unwrap();
+
+    // Global selected profile "work" overrides profiled files and excludes snippets.
+    fs::write(host.join("profile"), "work\n").unwrap();
+    fs::write(
+        work.join("config.json"),
+        r#"{"theme":"light","suppress_terminal_warning":true,"config_sync_excluded_files":["snippets.json"]}"#,
+    )
+    .unwrap();
+    fs::write(work.join("keybindings.json"), "work-keys\n").unwrap();
+    fs::write(work.join("snippets.json"), "work-snippets\n").unwrap();
+
+    run_devcontainer(home, &[], "").success();
+    let layer: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(remote.join("config.synced.json")).unwrap())
+            .unwrap();
+    assert_eq!(layer, serde_json::json!({"theme":"light"}));
+    assert_eq!(
+        fs::read_to_string(remote.join("keybindings.json")).unwrap(),
+        "work-keys\n"
+    );
+    assert!(
+        !remote.join("snippets.json").exists(),
+        "profile exclusion must block snippets.json"
+    );
+    assert_eq!(
+        fs::read_to_string(remote.join("triggers.json")).unwrap(),
+        "shared-triggers\n"
+    );
+    let log = fs::read_to_string(home.join("docker.log")).unwrap();
+    assert!(
+        log.contains("CROFT_DEVCONTAINER_DISMISS_TERMINAL_WARNING=1"),
+        "{log}"
+    );
+
+    // When the container user also has an active profile selected, profiled
+    // files install into that profile directory while shared files stay in the
+    // base container config dir.
+    let container_prof = remote.join("profiles/cprof");
+    fs::create_dir_all(&container_prof).unwrap();
+    fs::write(remote.join("profile"), "cprof\n").unwrap();
+    fs::write(work.join("keybindings.json"), "work-keys-v2\n").unwrap();
+    run_devcontainer(home, &[], "").success();
+    let prof_layer: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(container_prof.join("config.synced.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prof_layer, serde_json::json!({"theme":"light"}));
+    assert_eq!(
+        fs::read_to_string(container_prof.join("keybindings.json")).unwrap(),
+        "work-keys-v2\n"
+    );
+    assert!(
+        !container_prof.join("triggers.json").exists(),
+        "shared triggers.json belongs in the base container config dir"
+    );
+
+    // Workspace `.croft/profile` selecting an opt-out profile disables sync.
+    fs::write(
+        optout.join("config.json"),
+        r#"{"config_sync_excluded_hosts":["devcontainer"]}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(home.join("ws/.croft")).unwrap();
+    fs::write(home.join("ws/.croft/profile"), "optout\n").unwrap();
+    fs::remove_file(home.join("docker.log")).unwrap();
+    run_devcontainer(home, &[], "").success();
+    let log = fs::read_to_string(home.join("docker.log")).unwrap();
+    assert!(!log.contains("--receive-config"), "{log}");
+    assert!(
+        !log.contains("CROFT_DEVCONTAINER_DISMISS_TERMINAL_WARNING=1"),
+        "{log}"
+    );
 }
 
 /// `postAttachCommand` runs inside the mounted workspace before `exec -it` on
@@ -1200,7 +1574,7 @@ fn import_vscode_handles_closed_stdout_for_success_and_write_failure() {
     )
     .unwrap();
 
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("croft"))
+    let mut child = std::process::Command::new(croft_bin())
         .args(["import-vscode", "--from"])
         .arg(from.path())
         .env("XDG_CONFIG_HOME", cfg.path())
@@ -1225,7 +1599,7 @@ fn import_vscode_handles_closed_stdout_for_success_and_write_failure() {
     // Blocked XDG_CONFIG_HOME reports the failure on stderr even with stdout closed.
     let blocked = cfg.path().join("not-a-dir");
     std::fs::write(&blocked, "").unwrap();
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("croft"))
+    let mut child = std::process::Command::new(croft_bin())
         .args(["import-vscode", "--from"])
         .arg(from.path())
         .env("XDG_CONFIG_HOME", &blocked)
@@ -1294,7 +1668,7 @@ impl PtyCroft {
             );
         }
         let slave = unsafe { OwnedFd::from_raw_fd(slave) };
-        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("croft"));
+        let mut cmd = std::process::Command::new(croft_bin());
         cmd.args(args)
             .current_dir(dir)
             .env("HOME", dir)
@@ -1453,7 +1827,7 @@ fn typing_with_images_on_does_not_stream_images_per_keystroke() {
         );
     }
     let slave = unsafe { OwnedFd::from_raw_fd(slave) };
-    let bin = assert_cmd::cargo::cargo_bin("croft");
+    let bin = croft_bin();
     let mut cmd = std::process::Command::new(bin);
     cmd.arg("a.rs")
         .current_dir(home.path())
@@ -1514,6 +1888,20 @@ fn typing_with_images_on_does_not_stream_images_per_keystroke() {
     );
 }
 
+/// Whether a hot-exit backup under `dir` holds `text`.
+#[cfg(unix)]
+fn a_backup_holds(dir: &std::path::Path, text: &str) -> bool {
+    let Ok(workspaces) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    workspaces
+        .flatten()
+        .filter_map(|ws| std::fs::read_dir(ws.path()).ok())
+        .flat_map(|files| files.map_while(Result::ok))
+        .filter(|f| f.path().extension().is_some_and(|x| x == "json"))
+        .any(|f| std::fs::read_to_string(f.path()).is_ok_and(|t| t.contains(text)))
+}
+
 /// #862 hot exit end to end, on the real binary: croft killed (SIGKILL, so
 /// no quit runs, as in an OOM kill) a few seconds after an edit it never
 /// saved brings the edit back on the next launch of the workspace, as an
@@ -1523,19 +1911,6 @@ fn typing_with_images_on_does_not_stream_images_per_keystroke() {
 #[test]
 fn unsaved_edits_survive_a_kill_and_come_back_on_the_next_launch() {
     use std::time::{Duration, Instant};
-
-    /// Whether a hot-exit backup under `dir` holds `text`.
-    fn a_backup_holds(dir: &std::path::Path, text: &str) -> bool {
-        let Ok(workspaces) = std::fs::read_dir(dir) else {
-            return false;
-        };
-        workspaces
-            .flatten()
-            .filter_map(|ws| std::fs::read_dir(ws.path()).ok())
-            .flat_map(|files| files.flatten())
-            .filter(|f| f.path().extension().is_some_and(|x| x == "json"))
-            .any(|f| std::fs::read_to_string(f.path()).is_ok_and(|t| t.contains(text)))
-    }
 
     let home = tempfile::tempdir().unwrap();
     let file = home.path().join("a.txt");
@@ -1584,6 +1959,177 @@ fn unsaved_edits_survive_a_kill_and_come_back_on_the_next_launch() {
         "and croft says so"
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "alpha\n");
+}
+
+/// #3303: the last key typed before the terminal closes is kept, even when a
+/// resize comes with it, which has crossterm leave the key unread. That took
+/// about one try in eight, hence the many.
+#[cfg(unix)]
+#[test]
+fn the_last_key_before_the_terminal_closes_is_kept() {
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+
+    fn one_try() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("a.txt"), "alpha\n").unwrap();
+        let mut croft = PtyCroft::spawn_with(home.path(), &["a.txt"], |cmd| {
+            cmd.env_remove("XDG_STATE_HOME");
+        });
+        let started = croft.read_until(PTY_LIMIT, |out| out.contains("alpha"));
+        assert!(started.contains("alpha"), "never drew a.txt: {started:?}");
+        croft.send(b"\x1b");
+        croft.read_until(Duration::from_millis(300), |_| false);
+        croft.send(b"LASTKE");
+        croft.read_until(PTY_LIMIT, |out| out.contains('E'));
+        croft.read_until(Duration::from_millis(200), |_| false);
+
+        let size = libc::winsize {
+            ws_row: 41,
+            ws_col: 141,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let fd = croft.pty.as_raw_fd();
+        assert_eq!(
+            unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &raw const size) },
+            0
+        );
+        croft.send(b"Y");
+        let pid = libc::pid_t::try_from(croft.child.id()).unwrap();
+        // Ghostty sends it until croft is gone.
+        for _ in 0..3 {
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The window is there until croft ends, and answers what it is asked.
+        let asked = croft.read_until(PTY_LIMIT, |out| out.contains("\x1b[c"));
+        if asked.contains("\x1b[c") {
+            croft.send(b"\x1b[?6c");
+            croft.read_until(PTY_LIMIT, |_| false);
+        }
+        assert!(croft.child.wait().unwrap().success());
+        let backups = home.path().join(".local/state/croft/hot-exit");
+        assert!(a_backup_holds(&backups, "LASTKEY"), "the last key is lost");
+    }
+
+    for _ in 0..4 {
+        let tries: Vec<_> = (0..4).map(|_| std::thread::spawn(one_try)).collect();
+        for one in tries {
+            one.join().unwrap();
+        }
+    }
+}
+
+/// #3303: a terminal that is gone from one moment to the next neither hangs
+/// croft, whose input then ends without end, nor costs an edit.
+#[cfg(unix)]
+#[test]
+fn a_terminal_that_vanishes_ends_croft_with_its_edits_kept() {
+    use std::time::{Duration, Instant};
+
+    for _ in 0..5 {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("a.txt"), "alpha\n").unwrap();
+        let mut croft = PtyCroft::spawn_with(home.path(), &["a.txt"], |cmd| {
+            cmd.env_remove("XDG_STATE_HOME");
+        });
+        let started = croft.read_until(PTY_LIMIT, |out| out.contains("alpha"));
+        assert!(started.contains("alpha"), "never drew a.txt: {started:?}");
+        croft.send(b"\x1b");
+        croft.read_until(Duration::from_millis(300), |_| false);
+        croft.send(b"GONE");
+        croft.read_until(Duration::from_millis(300), |_| false);
+        let nothing = std::fs::File::open("/dev/null").unwrap();
+        let pty = std::mem::replace(&mut croft.pty, std::mem::ManuallyDrop::new(nothing));
+        drop(std::mem::ManuallyDrop::into_inner(pty));
+
+        let end = Instant::now() + PTY_LIMIT;
+        while croft.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "croft hangs without its terminal");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let backups = home.path().join(".local/state/croft/hot-exit");
+        assert!(a_backup_holds(&backups, "GONE"), "the edit is lost");
+    }
+}
+
+/// The machine stood still for a moment (a laptop's sleep, a paused virtual
+/// machine) just as the terminal closed: the signals that waited meanwhile
+/// must not end croft before it has kept its edits.
+#[cfg(unix)]
+#[test]
+fn a_machine_that_stood_still_costs_no_edit() {
+    use std::time::Duration;
+
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("a.txt"), "alpha\n").unwrap();
+    let mut croft = PtyCroft::spawn_with(home.path(), &["a.txt"], |cmd| {
+        cmd.env_remove("XDG_STATE_HOME");
+    });
+    let started = croft.read_until(PTY_LIMIT, |out| out.contains("alpha"));
+    assert!(started.contains("alpha"), "never drew a.txt: {started:?}");
+    croft.send(b"\x1b");
+    croft.read_until(Duration::from_millis(300), |_| false);
+    croft.send(b"STILL");
+    croft.read_until(Duration::from_millis(300), |_| false);
+
+    let pid = libc::pid_t::try_from(croft.child.id()).unwrap();
+    let signal = |signal| assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    signal(libc::SIGHUP);
+    std::thread::sleep(Duration::from_millis(1));
+    signal(libc::SIGSTOP);
+    std::thread::sleep(Duration::from_millis(4200));
+    signal(libc::SIGHUP);
+    signal(libc::SIGCONT);
+    croft.read_until(PTY_LIMIT, |_| false);
+    let ended = croft.child.wait().unwrap();
+    assert!(ended.success(), "{ended}");
+    let backups = home.path().join(".local/state/croft/hot-exit");
+    assert!(a_backup_holds(&backups, "STILL"), "the edit is lost");
+}
+
+/// A croft that cannot act on being told to end, here for a terminal that
+/// takes no more output, is still ended by a later signal.
+#[cfg(unix)]
+#[test]
+fn a_stuck_croft_is_ended_by_a_later_signal() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::Duration;
+
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("a.txt"), "alpha\n").unwrap();
+    let mut croft = PtyCroft::spawn(home.path(), &["a.txt"]);
+    let started = croft.read_until(PTY_LIMIT, |out| out.contains("alpha"));
+    assert!(started.contains("alpha"), "never drew a.txt: {started:?}");
+    // Each resize draws the whole screen again, and nobody reads it.
+    for i in 0..60 {
+        let size = libc::winsize {
+            ws_row: 100 + i % 2,
+            ws_col: 300 + i % 2,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let fd = croft.pty.as_raw_fd();
+        assert_eq!(
+            unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &raw const size) },
+            0
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let pid = libc::pid_t::try_from(croft.child.id()).unwrap();
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+    std::thread::sleep(Duration::from_millis(4200));
+    assert!(croft.child.try_wait().unwrap().is_none(), "it wasn't stuck");
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+    // Well past the two seconds it still has. Only then is its output read,
+    // which frees a croft that is still there to end on its own, and which
+    // macOS needs before a killed process is gone.
+    std::thread::sleep(Duration::from_secs(4));
+    croft.read_until(PTY_LIMIT, |_| false);
+    let ended = croft.child.wait().unwrap();
+    assert_eq!(ended.signal(), Some(libc::SIGHUP), "{ended}");
 }
 
 /// #857: what croft's key reader makes of the bytes tmux sends for
@@ -2080,4 +2626,922 @@ fn pair_record_moves_from_the_cache_to_the_state_directory() {
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.contains("http://localhost:9999") && text.contains("\"api\":\"openai\""));
     reap_pair_relays(home.path());
+}
+
+fn chart_options(args: &[&str], input: &str) -> Vec<serde_json::Value> {
+    let out = Command::cargo_bin("croft")
+        .unwrap()
+        .args(["plot", "--print-option"])
+        .args(args)
+        .write_stdin(input.as_bytes().to_vec())
+        .assert()
+        .success();
+    std::str::from_utf8(&out.get_output().stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn plot_exporter(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let tg = dir.join("tg");
+    image::RgbImage::from_pixel(320, 160, image::Rgb([45, 88, 128]))
+        .save(dir.join("sample.png"))
+        .unwrap();
+    std::fs::write(
+        &tg,
+        r#"#!/usr/bin/env python3
+import json,os,pathlib,sys
+root = pathlib.Path(__file__).parent
+args = sys.argv[1:]
+spec = json.load(sys.stdin)
+(root/'trace').write_text(json.dumps([args,spec]))
+mode = os.environ.get('TEST_TG_PNG')
+if mode == 'fail':
+    print('private chart data',file=sys.stderr)
+    sys.exit(3)
+if mode == 'race': (root/'result.png').write_bytes(b'keep me')
+png = (root/'sample.png').read_bytes()
+if mode == 'invalid': png = png[:32]
+if mode == 'incomplete': png = png[:-12]
+if mode == 'trailing': png += b'unexpected output'
+if mode == 'oversize': png = b'x' * (2 * 1024 * 1024)
+assert args[args.index('--output')+1] == '/dev/stdout'
+sys.stdout.buffer.write(png)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&tg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    tg
+}
+
+#[test]
+fn plot_export_creates_a_private_png_or_writes_to_a_pipe_without_opening_a_split() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let tg = plot_exporter(root);
+    let expected = std::fs::read(root.join("sample.png")).unwrap();
+    for destination in ["result.png", "-"] {
+        let result = Command::cargo_bin("croft")
+            .unwrap()
+            .current_dir(root)
+            .env("CROFT_TG", &tg)
+            .env("CROFT_VIEW_SOCK", root.join("absent"))
+            .args([
+                "plot",
+                "--x",
+                "Day",
+                "--viewport",
+                "320x160",
+                "--renderer",
+                "svg",
+                "-o",
+                destination,
+            ])
+            .write_stdin("Day,Online,Store\nMon,11,18\nTue,19,22\n")
+            .assert()
+            .success();
+        if destination == "-" {
+            assert_eq!(result.get_output().stdout, expected);
+        } else {
+            let file = root.join(destination);
+            assert!(result.get_output().stdout.is_empty());
+            assert_eq!(std::fs::read(&file).unwrap(), expected);
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let trace: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("trace")).unwrap()).unwrap();
+        assert!(trace[1].get("toolbox").is_none());
+        assert!(trace[1].get("dataZoom").is_none());
+        assert_eq!(trace[1]["series"][1]["data"], serde_json::json!([18., 22.]));
+        let args = trace[0].as_array().unwrap();
+        for word in ["chart", "--output", "320x160", "svg"] {
+            assert!(args.contains(&serde_json::json!(word)), "{args:?}");
+        }
+        assert!(!args.contains(&serde_json::json!("result.png")));
+    }
+}
+
+#[test]
+fn plot_export_uses_a_still_color_key_for_heatmaps() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    Command::cargo_bin("croft")
+        .unwrap()
+        .env("CROFT_TG", plot_exporter(root))
+        .args([
+            "plot",
+            "--type",
+            "heatmap",
+            "--x",
+            "Day",
+            "-o",
+            "-",
+            "--viewport",
+            "320x160",
+        ])
+        .write_stdin("Day,Online,Store\nMon,11,18\nTue,19,22\n")
+        .assert()
+        .success();
+    let trace: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("trace")).unwrap()).unwrap();
+    assert_eq!(trace[1]["visualMap"]["calculable"], false);
+    assert_eq!(
+        trace[1]["visualMap"]["text"],
+        serde_json::json!(["22", "11"])
+    );
+    assert!(trace[1].get("dataZoom").is_none());
+}
+
+#[test]
+fn plot_export_preserves_custom_echarts_options() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let option = serde_json::json!({"series":{"type":"line","data":[1,4]},"toolbox":{"show":true},"dataZoom":[{"start":50}]});
+    Command::cargo_bin("croft")
+        .unwrap()
+        .env("CROFT_TG", plot_exporter(root))
+        .args([
+            "plot",
+            "--type",
+            "echarts",
+            "-o",
+            "-",
+            "--viewport",
+            "320x160",
+        ])
+        .write_stdin(option.to_string())
+        .assert()
+        .success();
+    let trace: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("trace")).unwrap()).unwrap();
+    assert_eq!(trace[1], option);
+}
+
+#[test]
+fn plot_export_refuses_conflicts_and_unsafe_sizes_before_launching_tg() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let tg = plot_exporter(root);
+    for flags in [
+        &["--live"][..],
+        &["--interactive"],
+        &["--text"],
+        &["--print-option"],
+        &["--width", "80"],
+        &["--height", "40"],
+        &["--viewport", "0x0"],
+        &["--viewport", "4096x4096"],
+        &["--viewport", "1280x"],
+        &["--viewport", "6000x240"],
+        &["--renderer", "unknown"],
+    ] {
+        let result = Command::cargo_bin("croft")
+            .unwrap()
+            .current_dir(root)
+            .env("CROFT_TG", &tg)
+            .args(["plot", "--output", "result.png"])
+            .args(flags)
+            .write_stdin("2\n5\n7\n")
+            .assert()
+            .failure();
+        let error = String::from_utf8_lossy(&result.get_output().stderr);
+        assert_eq!(result.get_output().status.code(), Some(2), "{flags:?}");
+        assert!(
+            error.contains("cannot be used with") || error.contains("invalid value"),
+            "{flags:?}: {error}"
+        );
+    }
+    assert!(!root.join("trace").exists());
+    assert!(!root.join("result.png").exists());
+}
+
+#[test]
+fn plot_export_checks_the_png_and_never_replaces_a_destination() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let tg = plot_exporter(root);
+    let file = root.join("result.png");
+    let export = |mode: &str| {
+        let size = if mode == "wrong" {
+            "640x320"
+        } else {
+            "320x160"
+        };
+        let result = Command::cargo_bin("croft")
+            .unwrap()
+            .env("CROFT_TG", &tg)
+            .env("TEST_TG_PNG", mode)
+            .current_dir(root)
+            .args([
+                "plot",
+                "--type",
+                "bar",
+                "--output",
+                "result.png",
+                "--viewport",
+                size,
+            ])
+            .write_stdin("1\n2\n")
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "Accepted {mode}");
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(!error.contains("private chart data"));
+        if matches!(mode, "incomplete" | "trailing") {
+            assert!(error.contains("Incomplete PNG"), "{mode}: {error}");
+        }
+    };
+    for mode in [
+        "invalid",
+        "fail",
+        "wrong",
+        "oversize",
+        "incomplete",
+        "trailing",
+    ] {
+        export(mode);
+        assert!(
+            root.join("trace").exists(),
+            "{mode} did not exercise the renderer"
+        );
+        std::fs::remove_file(root.join("trace")).unwrap();
+        assert!(!file.exists());
+    }
+    export("race");
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
+    std::fs::remove_file(root.join("trace")).unwrap();
+    export("existing");
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
+    std::fs::remove_file(&file).unwrap();
+    symlink("absent.png", &file).unwrap();
+    export("symlink");
+    assert!(file.is_symlink());
+    assert!(!root.join("absent.png").exists());
+    assert!(!root.join("trace").exists());
+}
+
+#[test]
+fn interactive_plot_line_heatmap_and_candlestick_export_real_options() {
+    let csv = "day,one,two\nMon,1,3\nTue,2,4\n";
+    let line = &chart_options(&["--title", "Counts", "--x", "day"], csv)[0];
+    assert_eq!(line["title"]["text"], "Counts");
+    assert_eq!(line["tooltip"]["trigger"], "axis");
+    assert_eq!(line["series"][0]["type"], "line");
+    assert_eq!(line["dataZoom"][0]["type"], "inside");
+    let heat = &chart_options(&["--type", "heatmap", "--x", "day"], csv)[0];
+    assert_eq!(heat["series"][0]["type"], "heatmap");
+    assert_eq!(heat["series"][0]["data"].as_array().unwrap().len(), 4);
+    assert_eq!(heat["yAxis"]["data"][1], "two");
+    assert_eq!(heat["visualMap"]["max"], 4.0);
+    let days = "day,open,high,low,close\nMon,5,9,2,7\nTue,7,10,4,6\n";
+    let prices = &chart_options(&["--type", "candlestick", "--x", "day"], days)[0];
+    assert_eq!(prices["series"][0]["type"], "candlestick");
+    assert_eq!(
+        prices["series"][0]["data"][0],
+        serde_json::json!([5., 7., 2., 9.])
+    );
+    let dashboard = &chart_options(&["--type", "dashboard", "--x", "day"], csv)[0];
+    assert_eq!(dashboard["grid"].as_array().unwrap().len(), 2);
+    assert_eq!(dashboard["series"][1]["xAxisIndex"], 1);
+}
+
+#[test]
+fn interactive_plot_bounds_live_windows_and_rejects_invalid_charts() {
+    let series = chart_options(
+        &["--live", "--window", "2", "--x", "time", "--y", "events"],
+        "{\"time\":\"a\",\"events\":3}\n{\"time\":\"b\",\"events\":1}\n{\"time\":\"c\",\"events\":8}\n",
+    );
+    assert_eq!(
+        series.last().unwrap()["series"][0]["data"],
+        serde_json::json!([1., 8.])
+    );
+    assert_eq!(
+        series.last().unwrap()["xAxis"]["data"],
+        serde_json::json!(["b", "c"])
+    );
+    for (kind, bad) in [
+        ("candlestick", "open,high,low,close\n2,1,0,3\n"),
+        ("heatmap", "name\nblank\n"),
+        ("echarts", r#"{"url":"file:///tmp/other"}"#),
+    ] {
+        Command::cargo_bin("croft")
+            .unwrap()
+            .args(["plot", "--print-option", "--type", kind])
+            .write_stdin(bad.as_bytes().to_vec())
+            .assert()
+            .failure();
+    }
+    let text = Command::cargo_bin("croft")
+        .unwrap()
+        .args(["plot", "--text", "--type", "bar"])
+        .write_stdin(b"1\n3\n2\n".to_vec())
+        .assert()
+        .success();
+    assert!(!text.get_output().stdout.is_empty());
+}
+
+#[test]
+fn interactive_plot_outside_croft_supplies_private_initial_file_and_live_json() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let tg = dir.path().join("tg");
+    std::fs::write(
+        &tg,
+        r#"#!/bin/sh
+set -eu
+test "$1" = chart && test "$2" = --interactive && test "$3" = --live || exit 2
+echo "$4"
+cat "$4"
+echo
+cat
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&tg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::cargo_bin("croft")
+        .unwrap()
+        .args(["plot", "--live", "--window", "2", "--x", "time"])
+        .env("CROFT_TG", tg)
+        .env("XDG_CACHE_HOME", dir.path())
+        .env_remove("CROFT_VIEW_SOCK")
+        .write_stdin(b"time,value\nMon,1\nTue,2\nWed,3\n".to_vec())
+        .assert()
+        .success();
+    let mut lines = std::str::from_utf8(&output.get_output().stdout)
+        .unwrap()
+        .lines();
+    let file = std::path::Path::new(lines.next().unwrap());
+    assert!(!file.exists(), "staged chart left behind");
+    let charts: Vec<serde_json::Value> = lines
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        charts.first().unwrap()["series"][0]["data"],
+        serde_json::json!([1.])
+    );
+    assert_eq!(
+        charts.last().unwrap()["series"][0]["data"],
+        serde_json::json!([2., 3.])
+    );
+    assert!(charts.last().unwrap().get("dataZoom").is_none());
+}
+
+#[test]
+fn interactive_plot_does_not_send_options_to_a_refusing_host_or_run_tg() {
+    use std::io::{BufRead, Read, Write};
+    use std::os::unix::net::UnixListener;
+    let tmp = tempfile::Builder::new()
+        .prefix("plot")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = tmp.path().join("view");
+    let server = UnixListener::bind(&socket).unwrap();
+    server.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let mut conn = loop {
+            match server.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && start.elapsed().as_secs() < 5 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(e) => panic!("plot client never connected: {e}"),
+            }
+        };
+        // Accepted sockets inherit O_NONBLOCK on macOS.
+        conn.set_nonblocking(false).unwrap();
+        conn.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&conn).read_line(&mut line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["plot"],
+            true
+        );
+        conn.write_all(b"{\"status\":\"err\",\"message\":\"plot unavailable\"}\n")
+            .unwrap();
+        assert_eq!(conn.read(&mut [0; 1]).unwrap(), 0);
+    });
+    let output = Command::cargo_bin("croft")
+        .unwrap()
+        .args(["plot", "--interactive"])
+        .env("CROFT_VIEW_SOCK", &socket)
+        .env("CROFT_TG", "/usr/bin/true")
+        .write_stdin(b"1\n2\n3\n".to_vec())
+        .assert()
+        .failure();
+    let error = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(error.contains("plot unavailable"), "{error}");
+    server.join().unwrap();
+}
+
+#[test]
+fn interactive_plot_dashboard_keeps_axis_names_clear_of_the_title() {
+    let chart = &chart_options(
+        &["--type", "dashboard", "--title", "Latency", "--x", "day"],
+        "day,API,Web\nMon,11,16\nTue,22,19\n",
+    )[0];
+    for i in 0..2 {
+        assert_eq!(chart["yAxis"][i]["nameLocation"], "middle");
+        assert!(chart["grid"][i]["left"].as_u64().unwrap() >= 60);
+    }
+    assert!(chart["axisPointer"]["link"][0]["xAxisIndex"] == "all");
+}
+
+#[test]
+fn interactive_plot_rejects_malformed_series_and_sparse_expansion() {
+    let sparse = format!("1{}\n{}", ",".repeat(256), "1\n".repeat(4096));
+    for (args, input, message) in [
+        (&["--y", "0"][..], sparse.as_str(), "cells"),
+        (
+            &["--type", "echarts"][..],
+            r#"{"series":["wrong",1]}"#,
+            "ECharts",
+        ),
+        (&["--type", "echarts"][..], r#"{"series":[]}"#, "ECharts"),
+        (&["--window", "2"][..], "1\n2\n", "--live"),
+    ] {
+        let output = Command::cargo_bin("croft")
+            .unwrap()
+            .args(["plot", "--print-option"])
+            .args(args)
+            .write_stdin(input.as_bytes().to_vec())
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "accepted invalid input for {args:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{:?}",
+            output.stderr
+        );
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn interactive_plot_preserves_tsv_positions_and_ignores_indented_comments() {
+    let data = chart_options(
+        &["--live", "--x", "time", "--y", "api"],
+        "  # latency\r\ntime\tapi\tweb\r\n\t8\t6\r\nnow\t5\t\r\n",
+    );
+    assert_eq!(data.len(), 2);
+    assert_eq!(data[1]["xAxis"]["data"], serde_json::json!(["", "now"]));
+    assert_eq!(data[1]["series"][0]["data"], serde_json::json!([8., 5.]));
+}
+
+#[test]
+fn interactive_plot_live_headers_may_include_numbers_and_never_rotate_out() {
+    let data = chart_options(
+        &["--live", "--x", "time", "--window", "1"],
+        "time,2020,2021\n1,5,6\n2,7,8\n",
+    );
+    assert_eq!(data.len(), 2);
+    assert_eq!(data[0]["series"][0]["name"], "2020");
+    assert_eq!(data[1]["series"][1]["data"], serde_json::json!([8.]));
+    let data = chart_options(&["--live", "--window", "1"], "name,year\nJan,1\nFeb,2\n");
+    assert_eq!(data.len(), 2);
+    assert_eq!(data[1]["series"][0]["name"], "year");
+    let raw = chart_options(&["--live"], "Jan,10\nFeb,20\n");
+    assert_eq!(raw.len(), 2);
+    assert_eq!(raw[1]["series"][0]["data"], serde_json::json!([10., 20.]));
+    assert_eq!(
+        chart_options(&["--live"], "only,42\n")[0]["series"][0]["data"],
+        serde_json::json!([42.])
+    );
+}
+
+#[test]
+fn interactive_plot_live_missing_samples_keep_their_column_without_accepting_text() {
+    let args = ["--live", "--x", "time", "--y", "value", "--window", "1"];
+    for input in [
+        "time,value\na,\nb,8\nc,\nd,12",
+        "{\"time\":\"a\",\"value\":null}\n{\"time\":\"b\",\"value\":8}\n{\"time\":\"c\"}\n{\"time\":\"d\",\"value\":12}\n",
+    ] {
+        let data = chart_options(&args, input);
+        assert_eq!(data.len(), 4);
+        for (frame, expected) in data.iter().zip([None, Some(8.), None, Some(12.)]) {
+            assert_eq!(frame["series"][0]["name"], "value");
+            assert_eq!(frame["series"][0]["data"], serde_json::json!([expected]));
+        }
+    }
+    let data = chart_options(&["--live", "--window", "1"], "time,value\na,8\nb,\nc,3\n");
+    assert_eq!(data[1]["series"][0]["data"], serde_json::json!([null]));
+    assert_eq!(data[2]["series"][0]["data"], serde_json::json!([3.]));
+    for input in [
+        "time,value\na,8\nb,broken\n",
+        "time,other\na,5\n",
+        "{\"time\":\"a\",\"value\":8}\n{invalid}\n",
+    ] {
+        Command::cargo_bin("croft")
+            .unwrap()
+            .args(["plot", "--print-option"])
+            .args(args)
+            .write_stdin(input.as_bytes().to_vec())
+            .assert()
+            .failure();
+    }
+}
+
+#[test]
+fn interactive_plot_sparse_first_row_preserves_the_header_delimiter_and_series() {
+    let data = chart_options(
+        &["--live", "--window", "1", "--x", "time", "--y", "value"],
+        "time,value\nJan\nFeb,10\n",
+    );
+    assert_eq!(data[0]["series"][0]["data"], serde_json::json!([null]));
+    assert_eq!(data[1]["series"][0]["data"], serde_json::json!([10.]));
+    for samples in [
+        "time,api,web\na,,\nb,4,\nc,,9\n",
+        "{\"time\":\"a\",\"api\":null,\"web\":null}\n{\"time\":\"b\",\"api\":4}\n{\"time\":\"c\",\"web\":9}\n",
+    ] {
+        let frames = chart_options(&["--live", "--window", "1", "--x", "time"], samples);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[1]["series"][0]["data"], serde_json::json!([4.]));
+        assert_eq!(frames[2]["series"][0]["data"], serde_json::json!([null]));
+        assert_eq!(frames[2]["series"][1]["data"], serde_json::json!([9.]));
+    }
+    // An auto-detected column containing real text is still not a numeric series.
+    let mixed = chart_options(
+        &["--live", "--x", "time"],
+        "time,name,value\n1,blue,9\n2,red,10\n",
+    );
+    assert_eq!(mixed[0]["series"].as_array().unwrap().len(), 1);
+    assert_eq!(mixed[0]["series"][0]["name"], "value");
+}
+
+fn check_renderer(dir: &std::path::Path, behaviour: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("tg");
+    let script = r#"#!/usr/bin/env python3
+import sys, pathlib, json, urllib.parse, re
+folder=pathlib.Path(__file__).parent
+mode="MODE"
+def say(event,**fields):
+    print(json.dumps(dict(event=event,view='preview',**fields)),flush=True)
+for raw in sys.stdin:
+    with (folder/'trace').open('a') as out: out.write(raw)
+    obj=json.loads(raw)
+    if obj.get('op')=='open':
+        origin=obj['spec']['url']
+        if mode=='redirect': origin="https://outside.invalid/"
+        say('page',url=origin)
+        say('page',loading=False)
+    if obj.get('op')=='navigate':
+        script=urllib.parse.unquote(obj['url'])
+        marker=re.search(r"croft-check-[a-f0-9]+:", script)[0]
+        say('console',level='warn',text='example warning')
+        say('console',level='info',text='croft-check-wrong:'+json.dumps({'ok':True}))
+        if mode=='silent': continue
+        if mode.startswith('parts-'):
+            size=40000 if mode=='parts-big' else 1500
+            report=json.dumps(dict(ok=True,text='x🌙'*size,completed=3),ensure_ascii=False)
+            parts=[report[i:i+480] for i in range(0,len(report),480)]
+            for i,part in enumerate(parts):
+                if i==1 and mode=='parts-missing': continue
+                tag='=' if i==len(parts)-1 else '+'
+                say('console',level='info',text=marker+tag+str(i)+':'+part)
+            continue
+        failed=mode in ('fail','failed-and-bad')
+        say('console',level='info',text=marker+json.dumps(dict(ok=not failed,title='Test app',text='Done',completed=3,error='assertion failed' if failed else None)))
+    if obj.get('op')=='snapshot':
+        picture="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        if mode=='late': continue
+        if mode=='lost': sys.exit(1)
+        if mode=='after-redirect': say('page',url='http://localhost:1234/')
+        say('snapshot',request=obj['request'],png='bad' if mode in ('bad-png','failed-and-bad') else picture)
+"#;
+    std::fs::write(&path, script.replace("MODE", behaviour)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+fn doctor_renderer(dir: &std::path::Path, mode: &str) -> std::path::PathBuf {
+    use base64::Engine as _;
+    use std::os::unix::fs::PermissionsExt;
+
+    let encode = |left: [u8; 3], right: [u8; 3]| {
+        let image =
+            image::RgbImage::from_fn(40, 20, |x, _| image::Rgb(if x < 20 { left } else { right }));
+        let mut data = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut data, image::ImageFormat::Png).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(data.into_inner())
+    };
+    let tg = dir.join("tg");
+    let script = r#"#!/usr/bin/env python3
+import json, pathlib, sys
+root = pathlib.Path(__file__).parent
+assert sys.argv[1]=='serve'
+mode = 'MODE'
+def emit(event, **fields):
+    print(json.dumps(dict(event=event,view='preview',**fields)),flush=True)
+emit('hello',version='0.2.0',protocol='1.3')
+for line in sys.stdin:
+    req = json.loads(line)
+    with (root/'trace').open('a') as out:
+        out.write(line)
+    if req['op']!='open' or mode=='silent': continue
+    spec = req['spec']
+    chart = 'chart' in spec
+    assert chart or 'html' in spec
+    if mode=='bad':
+        emit('frame',frame=1,png='not a png')
+        continue
+    emit('frame',frame=2 if chart else 1,png='CHART_PNG' if chart and mode!='stale' else 'HTML_PNG')
+"#;
+    let script = script
+        .replace("MODE", mode)
+        .replace("HTML_PNG", &encode([220, 48, 48], [32, 196, 80]))
+        .replace("CHART_PNG", &encode([32, 196, 80], [40, 86, 224]));
+    std::fs::write(&tg, script).unwrap();
+    std::fs::set_permissions(&tg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    tg
+}
+
+#[test]
+fn preview_doctor_renders_both_samples_offline_and_treats_bundles_as_optional() {
+    let dir = tempfile::tempdir().unwrap();
+    let tg = doctor_renderer(dir.path(), "ok");
+    let libs = dir.path().join("libs");
+    std::fs::create_dir_all(libs.join("mermaid/dist")).unwrap();
+    std::fs::write(libs.join("mermaid/dist/mermaid.min.js"), "/* test */").unwrap();
+    let out = Command::cargo_bin("croft")
+        .unwrap()
+        .args(["preview", "doctor", "--json"])
+        .env("CROFT_TG", tg)
+        .env("CROFT_PREVIEW_LIBS", libs)
+        .assert()
+        .success();
+    let report: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["html"], "passed");
+    assert_eq!(report["tgk"], "0.2.0");
+    assert_eq!(report["chart"], "passed");
+    assert_eq!(report["bundles"]["Mermaid"], true);
+    assert_eq!(report["bundles"]["Vega-Lite"], false);
+    let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
+    assert!(trace.contains("<script>") && trace.contains("\"chart\""));
+    assert!(!trace.contains("\"url\"") && !trace.contains("/* test */"));
+}
+
+#[test]
+fn preview_doctor_rejects_missing_broken_silent_and_stale_renderers() {
+    let mut outcomes = Vec::new();
+    for mode in ["missing", "bad", "silent", "stale"] {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = if mode == "missing" {
+            dir.path().join("absent")
+        } else {
+            doctor_renderer(dir.path(), mode)
+        };
+        let out = Command::cargo_bin("croft")
+            .unwrap()
+            .args(["preview", "doctor", "--json", "--timeout", "1"])
+            .env("CROFT_TG", tg)
+            .assert()
+            .failure();
+        let report: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        assert_eq!(report["ok"], false, "{mode}");
+        outcomes.push((report["html"].clone(), report["chart"].clone()));
+        assert!(
+            !report
+                .to_string()
+                .contains(dir.path().to_string_lossy().as_ref())
+        );
+    }
+    assert_eq!(
+        serde_json::json!(outcomes),
+        serde_json::json!([
+            ["unavailable", "skipped"],
+            ["failed", "skipped"],
+            ["timed_out", "timed_out"],
+            ["passed", "wrong_frame"]
+        ])
+    );
+}
+
+#[test]
+fn preview_check_reports_interactions_and_creates_a_private_png() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let picture = tmp.path().join("sample.png");
+    let tg = check_renderer(tmp.path(), "ok");
+    let steps = r##"[{"action":"fill","selector":"#task","value":"milk"},{"action":"click","selector":"#add"},{"action":"expect","selector":"li","text":"milk"}]"##;
+    let out = Command::cargo_bin("croft")
+        .unwrap()
+        .args([
+            "preview",
+            "check",
+            "http://127.0.0.1:5123/tasks",
+            "--steps",
+            "-",
+            "--screenshot",
+        ])
+        .arg(&picture)
+        .env("CROFT_TG", &tg)
+        .write_stdin(steps.as_bytes().to_vec())
+        .assert()
+        .success();
+    let report: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(report["title"], "Test app");
+    assert_eq!(report["completed"], 3);
+    assert!(report.to_string().contains("example warning"));
+    assert!(std::fs::read(&picture).unwrap().starts_with(b"\x89PNG"));
+    assert_eq!(
+        std::fs::metadata(&picture).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let trace = std::fs::read_to_string(tmp.path().join("trace")).unwrap();
+    assert!(trace.contains("javascript:") && trace.contains("milk"));
+}
+
+#[test]
+fn preview_check_refuses_remote_targets_scripts_and_overwrites_before_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let picture = tmp.path().join("sample.png");
+    let tg = check_renderer(tmp.path(), "ok");
+    std::fs::write(&picture, "unchanged").unwrap();
+    for (url, plan, existing) in [
+        (
+            "http://localhost:8123/",
+            r#"[{"action":"evaluate","script":"alert(1)"}]"#,
+            false,
+        ),
+        (
+            "http://localhost:8123/",
+            r#"[{"action":"click","selector":"a","other":true}]"#,
+            false,
+        ),
+        (
+            "http://localhost:8123/",
+            r#"[{"action":"fill","selector":"input"}]"#,
+            false,
+        ),
+        ("https://outside.invalid/", "[]", false),
+        ("file:///tmp/a", "[]", false),
+        ("http://user:pw@127.0.0.1:3000/", "[]", false),
+        ("http://localhost:8123/", "[]", true),
+    ] {
+        let mut cmd = Command::cargo_bin("croft").unwrap();
+        cmd.args(["preview", "check", url, "--steps", "-"])
+            .env("CROFT_TG", &tg)
+            .write_stdin(plan.as_bytes().to_vec());
+        if existing {
+            cmd.arg("--screenshot").arg(&picture);
+        }
+        let out = cmd.assert().failure();
+        let error = String::from_utf8_lossy(&out.get_output().stderr);
+        let expected = if existing {
+            "already exists"
+        } else if plan == "[]" {
+            "loopback"
+        } else {
+            "Invalid preview steps"
+        };
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("user:pw"));
+    }
+    assert!(!tmp.path().join("trace").exists());
+    assert_eq!(std::fs::read_to_string(&picture).unwrap(), "unchanged");
+}
+
+#[test]
+fn preview_check_reports_failed_assertions_and_stops_on_redirect_timeout_or_bad_png() {
+    for mode in ["fail", "redirect", "silent", "bad-png"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let tg = check_renderer(tmp.path(), mode);
+        let picture = tmp.path().join("sample.png");
+        let out = Command::cargo_bin("croft")
+            .unwrap()
+            .args([
+                "preview",
+                "check",
+                "http://[::1]:4831/",
+                "--timeout",
+                "2",
+                "--screenshot",
+            ])
+            .arg(&picture)
+            .env("CROFT_TG", &tg)
+            .assert()
+            .failure();
+        let trace = std::fs::read_to_string(tmp.path().join("trace")).unwrap();
+        if mode == "fail" {
+            assert!(picture.is_file());
+            let report: serde_json::Value =
+                serde_json::from_slice(&out.get_output().stdout).unwrap();
+            assert_eq!(report["ok"], false);
+            assert_eq!(report["error"], "assertion failed");
+        } else {
+            assert!(!picture.exists());
+        }
+        if mode == "redirect" {
+            assert!(
+                !trace.contains("javascript:"),
+                "origin change must stop actions"
+            );
+        }
+        if mode == "silent" {
+            assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("Timed out"));
+        }
+    }
+}
+
+#[test]
+fn preview_check_preserves_the_result_when_snapshot_capture_fails() {
+    for mode in [
+        "bad-png",
+        "lost",
+        "late",
+        "after-redirect",
+        "cannot-write",
+        "failed-and-bad",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let tg = check_renderer(tmp.path(), mode);
+        let dest = tmp.path().join(if mode == "cannot-write" {
+            "missing/file.png"
+        } else {
+            "result.png"
+        });
+        let out = Command::cargo_bin("croft")
+            .unwrap()
+            .args([
+                "preview",
+                "check",
+                "http://127.0.0.1:4831/",
+                "--timeout",
+                "2",
+                "--screenshot",
+            ])
+            .arg(&dest)
+            .env("CROFT_TG", &tg)
+            .assert()
+            .failure();
+        let output = out.get_output();
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+                panic!(
+                    "{mode} lost the finished report: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["completed"], 3);
+        assert_eq!(report["text"], "Done");
+        assert_eq!(report["console"].as_array().unwrap().len(), 1);
+        if mode == "failed-and-bad" {
+            assert_eq!(report["error"], "assertion failed");
+        }
+        assert!(
+            report["screenshot_error"]
+                .as_str()
+                .is_some_and(|why| !why.is_empty())
+        );
+        assert!(report["screenshot"].is_null());
+        assert!(!dest.exists());
+    }
+}
+
+#[test]
+fn preview_check_preserves_long_unicode_reports_across_console_events() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tg = check_renderer(tmp.path(), "parts-ok");
+    let out = Command::cargo_bin("croft")
+        .unwrap()
+        .args(["preview", "check", "http://127.0.0.1:4831/"])
+        .env("CROFT_TG", &tg)
+        .assert()
+        .success();
+    let report: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(report["text"], "x🌙".repeat(1500));
+    assert_eq!(report["console"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn preview_check_rejects_missing_or_unbounded_console_parts() {
+    for (mode, reason) in [("parts-missing", "sequence"), ("parts-big", "too large")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let tg = check_renderer(tmp.path(), mode);
+        let out = Command::cargo_bin("croft")
+            .unwrap()
+            .args(["preview", "check", "http://127.0.0.1:4831/"])
+            .env("CROFT_TG", &tg)
+            .assert()
+            .failure();
+        assert!(out.get_output().stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+        assert!(stderr.contains(reason), "{mode} {stderr}");
+    }
 }

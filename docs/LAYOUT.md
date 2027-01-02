@@ -56,7 +56,7 @@ A `⋯` "Views and More Actions" button on the EXPLORER title line toggles which
 * **Replace All.**
 * **Invalid regex:** a regex that won't compile, such as an unclosed `(` or a look-ahead, shows its error (`Invalid regex: unclosed group`) where the result count would be.
 * **Open a hit:** click it to open the file at that line.
-* **Dotfiles** and dot-directories such as `.env` and `.github/workflows` are searched unless gitignored. The `.git` store never is.
+* **Dotfiles** and dot-directories such as `.env` and `.github/workflows` are searched unless gitignored. The `.git` store never is. Nor are croft's own copies of your files (local history and cache), unless you open their folder.
 
 ### Activity bar
 
@@ -128,6 +128,7 @@ The aggregated workspace diagnostics view. The tab carries an orange count badge
 * **Text filter:** with the tab focused, typing filters the list by a case-insensitive substring of the message or the file path.
   * It composes with the severity filter and is shown beside the toolbar's severity chip.
   * `Backspace` pops a character. `Esc` clears the filter before handing focus back to the editor.
+* **F8** and **Shift+F8** jump to the next and previous problem matching the filters. Add Alt to stay in the current file. Navigation wraps at the end of the list and reveals the destination in a collapsed group.
 * **Hints** stay out of the list and its count, as in VS Code. The editor shows them instead:
   * Code a server marks unnecessary (unused names, unreachable code) is faded.
   * Deprecated code is struck through.
@@ -166,7 +167,8 @@ A new message too long for the room beside the status bar's Ln/Col and file fact
 
 #### Keyboard and mouse
 
-* **PROBLEMS or OUTPUT focused:** the arrow / page keys scroll the list. The mouse wheel scrolls it from anywhere.
+* In **PROBLEMS**, Up, Down, Page Up and Page Down select a diagnostic or related location. Enter opens it and keeps focus in the list. Enter on a folded header reopens the group.
+* In **OUTPUT**, the arrow and page keys scroll the list. The mouse wheel scrolls either view.
 * **`Esc`** returns focus to the editor. In PROBLEMS the first `Esc` clears the text filter; it returns focus once the filter is empty.
 * **`Cmd`/`Ctrl`+`Shift`+`M`** shows PROBLEMS and **`Cmd`/`Ctrl`+`Shift`+`U`** shows OUTPUT, as in VS Code.
 * **`Cmd`+`Shift`+`T`** brings TERMINAL forward.
@@ -333,7 +335,7 @@ What is backed up, and where:
 * **Contents:** each unsaved buffer's path, text and cursor, untitled ones included.
 * **Location:** `~/.local/state/croft/hot-exit/<workspace digest>/` (`$XDG_STATE_HOME/croft` when set).
   * It is not the cache directory, which cleaners delete. A backup an older croft left under `~/.cache/croft` moves there at launch.
-* **Timing:** five seconds after the last edit, and only when the buffers changed.
+* **Timing:** five seconds after the last edit, and only when the buffers changed. When the terminal is closed or croft is told to terminate, at once.
 * **A failed write** is reported and retried every five seconds. Until one lands, a crash leaves the last backup written.
 * **A tab closed without saving** is taken out of the backup at once.
 * **A clean quit**, or answering the quit prompt with save or discard, removes the backup.
@@ -341,7 +343,7 @@ What is backed up, and where:
 
 Restoring:
 
-* A kill or crash (an OOM kill, a closed terminal) leaves the backup.
+* A closed terminal, a kill or a crash leaves the backup.
 * The next launch of the workspace restores each buffer as an unsaved tab without writing its file.
 * Auto save, when on, then treats it as any other unsaved edit.
 * **A file changed on disk since** is named in the status line, and its first save asks before overwriting that change.
@@ -493,7 +495,7 @@ Source Control follows VS Code's git flow.
 * Stage, unstage, and discard per file or in bulk.
 * Commit / amend / push / pull / sync.
 * Branches, stashes, and tags.
-* Clicking a change row opens a side-by-side diff against HEAD.
+* Clicking a change row opens a side-by-side diff against HEAD: of the file under Changes, of what is staged (marked `(staged)`) under Staged Changes.
 
 ### Staging hunks and lines
 
@@ -740,13 +742,13 @@ Running tasks:
 Click a segment to change it:
 
 * **Indentation** opens the Select Indentation menu: Indent Using Spaces / Tabs, change the tab size, or convert the buffer's existing indentation.
-* **Encoding** reopens the file with a different encoding.
-* **Line ending** switches LF/CRLF.
-* **Language mode** overrides the language mode.
+* **Encoding** offers **Reopen with Encoding** for a clean file and **Save with Encoding** to convert the current text, including unsaved edits. Both are also in the Command Palette under **Change File Encoding**.
+* **Line ending** switches LF/CRLF. Undo takes the switch back.
+* **Language mode** opens the searchable **Change Language Mode** picker, also available in the Command Palette. Choose a language to switch highlighting and the language server together. **Plain Text** turns off both for the tab. **Auto Detect** clears a manual choice.
 
 ## Screencast Mode
 
-For recording a demo, a talk or a pull request GIF. `Shift+F8` (or the palette's **Developer: Toggle Screencast Mode**, as in VS Code) shows every key you press as a key cap in a box at the bottom of the screen, gone a moment after the last one.
+For recording a demo, a talk or a pull request GIF. `Ctrl+Shift+F8` (or the palette's **Developer: Toggle Screencast Mode**, as in VS Code) shows every key you press as a key cap in a box at the bottom of the screen, gone a moment after the last one.
 
 * **Commands:** a palette pick or a `keybindings.json` chord is named beside its key (`Enter  View: Toggle Zen Mode`), so a viewer sees what ran after the palette has closed.
 * **Clicks:** a click lights the cell it landed on, since a terminal recording has no mouse pointer.
@@ -860,7 +862,7 @@ Which server runs per language:
 | Language | Server |
 |---|---|
 | Python | Astral's `ty` as the primary, `basedpyright` as a fallback for the few capabilities `ty` does not yet advertise, and `ruff` for lint |
-| TypeScript / JavaScript | `vtsls` |
+| TypeScript / JavaScript | `vtsls` and [project ESLint](SETTINGS.md#project-eslint) after confirmation |
 | YAML | `yaml-language-server` |
 | JSON / HTML / CSS, SCSS, Less | the VS Code servers: `vscode-json-language-server`, `vscode-html-language-server`, `vscode-css-language-server`, which also serves `.scss` and `.less`; `.sass` is highlighted only |
 | Bash | `bash-language-server` |
@@ -888,7 +890,7 @@ Files written as JSON with comments open as `jsonc`, as in VS Code, so comments 
 
 croft provisions these for itself on first use:
 
-* **Via npm:** `vtsls`, `yaml-language-server`, the JSON / HTML / CSS servers, and `bash-language-server`.
+* **Via npm:** `vtsls`, `vscode-eslint-language-server`, `yaml-language-server`, the JSON / HTML / CSS servers, and `bash-language-server`.
 * **Via uv:** `ty` / `ruff` / `rumdl`. On Termux, `ty` and `ruff` come from `pkg`, which packages no `rumdl`.
 * **Prebuilt binaries:** `taplo`, `clangd`, `rust-analyzer`, and `marksman`. croft downloads the right release for your platform into `~/.croft/servers`.
   * On Termux `rust-analyzer` and `marksman` come from `pkg`, since the glibc releases can't run on bionic.

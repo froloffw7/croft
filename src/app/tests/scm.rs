@@ -405,7 +405,7 @@ fn scm_diff_hunk_stage_unstage_and_commit_staged_hunk() {
         .as_mut()
         .unwrap()
         .start_selection(crate::widgets::diff::DiffSide::Right, 1, 0);
-    press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::ALT);
     let staged = git_stdout_untrimmed(tmp.path(), &["diff", "--cached"]);
     assert!(
         staged.contains("+LINE2") && !staged.contains("LINE18"),
@@ -420,7 +420,7 @@ fn scm_diff_hunk_stage_unstage_and_commit_staged_hunk() {
         .as_mut()
         .unwrap()
         .start_selection(crate::widgets::diff::DiffSide::Right, 1, 0);
-    press(&mut app, KeyCode::Char('u'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::ALT);
     let staged = git_stdout_untrimmed(tmp.path(), &["diff", "--cached"]);
     assert!(
         !staged.contains("LINE2") && staged.contains("+LINE18"),
@@ -443,7 +443,7 @@ fn scm_diff_hunk_revert_confirms_or_cancels_on_n() {
         .as_mut()
         .unwrap()
         .start_selection(crate::widgets::diff::DiffSide::Right, 1, 0);
-    press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('r'), KeyModifiers::ALT);
     assert!(
         std::fs::read_to_string(tmp.path().join("f.txt"))
             .unwrap()
@@ -964,6 +964,7 @@ fn change_workspace_root_into_a_git_subdir_flips_source_control_into_repo_state(
     );
 
     app.change_workspace_root(repo.clone());
+    app.settle_workspace_load();
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let mut flipped = false;
@@ -1012,6 +1013,7 @@ fn workspace_switch_clears_commit_feedback_and_ignores_stale_push() {
     );
     assert!(app.source_control.commit_feedback_is_error);
     app.change_workspace_root(b);
+    app.settle_workspace_load();
     assert_eq!(app.source_control.commit_feedback, None);
     assert!(!app.source_control.commit_feedback_is_error);
 
@@ -1023,6 +1025,7 @@ fn workspace_switch_clears_commit_feedback_and_ignores_stale_push() {
     });
     assert!(app.git_net_job.is_some(), "the push is in flight");
     app.change_workspace_root(a);
+    app.settle_workspace_load();
     go.send(()).unwrap();
     wait_for_git_net(&mut app);
     assert_eq!(app.status, "Pushed");
@@ -1632,6 +1635,7 @@ fn tags_menu_creates_lightweight_and_annotated_pushes_and_deletes_remote() {
         })
     );
     app.submit_input_prompt();
+    wait_for_git_net(&mut app);
     assert!(app.input_prompt.is_none());
     assert!(
         crate::git::list_tags(tmp.path())
@@ -1644,10 +1648,31 @@ fn tags_menu_creates_lightweight_and_annotated_pushes_and_deletes_remote() {
     );
     git_ok(tmp.path(), &["tag", "-d", "v9.9.9"]);
 
+    // While another Git job runs the prompt keeps what was typed.
+    app.dispatch_scm_action(ScmAction::CreateTag);
+    append_and_submit_prompt(&mut app, "v0.1");
+    let (_running, rx) = std::sync::mpsc::channel();
+    app.git_net_job = Some((String::from("clone"), tmp.path().to_path_buf(), rx));
+    append_and_submit_prompt(&mut app, "Drafted");
+    assert_eq!(app.status, "Git: clone is still running");
+    assert!(app.input_prompt.is_some());
+    app.git_net_job = None;
+    app.submit_input_prompt();
+    wait_for_git_net(&mut app);
+    assert_eq!(
+        git_stdout(
+            tmp.path(),
+            &["tag", "-l", "--format=%(contents:subject)", "v0.1"]
+        ),
+        "Drafted"
+    );
+    git_ok(tmp.path(), &["tag", "-d", "v0.1"]);
+
     // Annotated tag, pushed to bare origin.
     app.dispatch_scm_action(ScmAction::CreateTag);
     append_and_submit_prompt(&mut app, "v1.0");
     append_and_submit_prompt(&mut app, "Release 1.0");
+    wait_for_git_net(&mut app);
     assert_eq!(git_stdout(tmp.path(), &["cat-file", "-t", "v1.0"]), "tag");
     assert_eq!(
         git_stdout(
@@ -1703,6 +1728,51 @@ fn tags_menu_creates_lightweight_and_annotated_pushes_and_deletes_remote() {
     assert_eq!(app.status, "Delete remote tag: no remote to push tags to");
 }
 
+/// #1582: explicit tag actions choose a destination, including remotes
+/// other than the default, and preserve the separate delete confirmation.
+#[test]
+fn tag_remote_picker_preselects_the_default_and_guards_repo_changes() {
+    use crate::widgets::scm_menu::ScmAction;
+    let (tmp, remotes) = unpublished_topic_repo(&["backup", "origin"]);
+    let root = tmp.path();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    git_ok(root, &["tag", "v1"]);
+    app.dispatch_scm_action(ScmAction::PushTags);
+    let picker = app.list_picker.as_ref().unwrap();
+    assert_eq!(picker.selected_row().unwrap().id, "origin");
+    assert!(app.git_net_job.is_none());
+    type_keys(&mut app, "backup");
+    app.confirm_list_picker();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remotes[0].path(), &["tag"]), "v1");
+    assert_eq!(git_ok(remotes[1].path(), &["tag"]), "");
+
+    git_ok(root, &["config", "remote.pushDefault", "backup"]);
+    app.dispatch_scm_action(ScmAction::DeleteRemoteTag);
+    let picker = app.list_picker.as_ref().unwrap();
+    assert_eq!(picker.selected_row().unwrap().id, "backup");
+    app.confirm_list_picker();
+    wait_for_git_net(&mut app);
+    assert_eq!(
+        app.list_picker.as_ref().unwrap().title,
+        "Delete Remote Tag from backup"
+    );
+    app.confirm_list_picker();
+    assert_eq!(git_ok(remotes[0].path(), &["tag"]), "v1");
+    app.submit_input_prompt();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remotes[0].path(), &["tag"]), "");
+    assert_eq!(git_ok(root, &["tag"]), "v1");
+
+    for action in [ScmAction::PushTags, ScmAction::DeleteRemoteTag] {
+        app.dispatch_scm_action(action);
+        app.remote_tag_root = Some(remotes[0].path().to_path_buf());
+        app.confirm_list_picker();
+        assert!(app.git_net_job.is_none());
+        assert!(app.status.contains("another repository"), "{}", app.status);
+    }
+}
+
 /// #1582: the remote-tag deletion stays bound to the repository whose
 /// remote was listed. When Source Control has moved to another root by
 /// the time the listing lands, the picker is chosen from, or the
@@ -1747,6 +1817,136 @@ fn a_remote_tag_is_not_deleted_after_source_control_moved_repos() {
         git_stdout(bare.path(), &["tag"]),
         "v3",
         "kept on the remote"
+    );
+}
+
+/// #988: Merge, Rebase, Delete Branch, and Create Branch from tailor the
+/// branch picker's title, status hint, branch filter, and Create-row
+/// availability; deleting an unmerged branch prompts to force-delete with `-D`.
+#[test]
+fn branch_picker_adapts_per_purpose_and_confirms_force_delete_of_unmerged_branch() {
+    use crate::widgets::input_prompt::InputPurpose;
+    use crate::widgets::scm_menu::ScmAction;
+
+    let tmp = make_committed_repo();
+    git_ok(tmp.path(), &["switch", "-c", "spike"]);
+    std::fs::write(tmp.path().join("spike.txt"), "unmerged work\n").unwrap();
+    git_ok(tmp.path(), &["add", "spike.txt"]);
+    git_ok(tmp.path(), &["commit", "-m", "unmerged spike commit"]);
+    git_ok(tmp.path(), &["switch", "main"]);
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    // Merge picker: titled "Merge Branch", hides current branch `main`, hides Create row.
+    app.dispatch_scm_action(ScmAction::Merge);
+    {
+        let p = app.branch_picker.as_ref().expect("Merge opens picker");
+        assert_eq!(p.title, "Merge Branch");
+        assert!(!p.allow_create);
+        assert!(
+            p.branches.iter().all(|b| !b.is_current),
+            "Merge must omit current branch: {:?}",
+            p.branches
+        );
+        assert!(app.status.starts_with("Merge branch:"), "{}", app.status);
+    }
+    type_keys(&mut app, "release/2.0");
+    assert_eq!(app.branch_picker.as_ref().unwrap().row_count(), 0);
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.branch_picker.is_none());
+    assert_eq!(
+        app.branch_purpose,
+        crate::app::BranchPurpose::Checkout,
+        "closing a non-checkout picker resets branch_purpose to Checkout"
+    );
+
+    for (action, title, hide_current) in [
+        (ScmAction::Rebase, "Rebase onto Branch", true),
+        (ScmAction::CreateBranchFrom, "Create Branch from", false),
+    ] {
+        app.dispatch_scm_action(action);
+        let p = app.branch_picker.as_ref().unwrap();
+        assert_eq!(p.title, title);
+        assert!(!p.allow_create);
+        assert_eq!(p.branches.iter().any(|b| b.is_current), !hide_current);
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+    }
+
+    // Delete picker: titled "Delete Branch", omits `main`, offers force-delete on unmerged `spike`.
+    app.dispatch_scm_action(ScmAction::DeleteBranch);
+    {
+        let p = app.branch_picker.as_ref().expect("Delete opens picker");
+        assert_eq!(p.title, "Delete Branch");
+        assert!(!p.allow_create);
+        assert!(p.branches.iter().all(|b| !b.is_current && !b.is_remote));
+        assert!(app.status.starts_with("Delete branch:"), "{}", app.status);
+    }
+    type_keys(&mut app, "spike");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.branch_picker.is_none());
+    let prompt = app
+        .input_prompt
+        .as_ref()
+        .expect("unmerged branch delete must open force-delete confirmation");
+    assert!(
+        matches!(
+            &prompt.purpose,
+            InputPurpose::ForceDeleteBranch { name, .. } if name == "spike"
+        ),
+        "unexpected prompt purpose: {:?}",
+        prompt.purpose
+    );
+    assert!(
+        prompt.title.contains("not fully merged"),
+        "{}",
+        prompt.title
+    );
+
+    // Cancelling with Esc keeps the branch intact.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.input_prompt.is_none());
+    assert!(
+        crate::git::list_branches(tmp.path())
+            .unwrap()
+            .iter()
+            .any(|b| b.checkout_name == "spike"),
+        "cancelling force-delete must keep the branch"
+    );
+
+    // A different commit at the same name was never confirmed.
+    pick_branch_858(&mut app, ScmAction::DeleteBranch, "spike");
+    git_ok(tmp.path(), &["branch", "-f", "spike", "main"]);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.status.contains("changed while confirming"),
+        "{}",
+        app.status
+    );
+    assert!(crate::git::local_branch_tip(tmp.path(), "spike").is_some());
+    git_ok(tmp.path(), &["branch", "-f", "spike", "spike@{1}"]);
+
+    // Confirming with Enter runs `git branch -D spike`.
+    pick_branch_858(&mut app, ScmAction::DeleteBranch, "spike");
+    assert!(app.input_prompt.is_some());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.input_prompt.is_none());
+    assert!(
+        app.status.starts_with("Deleted branch spike"),
+        "unexpected status after force delete: {}",
+        app.status
+    );
+    assert!(
+        !crate::git::list_branches(tmp.path())
+            .unwrap()
+            .iter()
+            .any(|b| b.checkout_name == "spike"),
+        "confirmed force-delete must remove the unmerged branch"
     );
 }
 
@@ -1910,6 +2110,7 @@ fn in_progress_merge_cherry_pick_bisect_and_idle_guards() {
     app.run_command(Command::GitAbortOperation);
     assert!(app.status.contains("No merge"), "{}", app.status);
     app.run_command(Command::GitContinueOperation);
+    wait_for_git_net(&mut app);
     assert!(app.status.contains("No "), "{}", app.status);
     assert_eq!(git_stdout(p, &["rev-parse", "HEAD"]), before);
     assert!(
@@ -1922,6 +2123,7 @@ fn in_progress_merge_cherry_pick_bisect_and_idle_guards() {
     assert!(!git_succeeds(p, &["merge", "feat"]), "merge must conflict");
     assert_eq!(crate::git::repo_operation(p), Some(RepoOp::Merge));
     app.run_command(Command::GitContinueOperation);
+    wait_for_git_net(&mut app);
     assert_eq!(crate::git::repo_operation(p), Some(RepoOp::Merge));
     assert!(app.status.contains("Commit"), "{}", app.status);
     app.dispatch_scm_action(ScmAction::AbortOperation);
@@ -1973,6 +2175,7 @@ fn rebase_continue_skip_and_commit_mid_rebase_finish_on_branch() {
     std::fs::write(p.join("f"), "resolved\n").unwrap();
     assert!(git_succeeds(p, &["add", "f"]));
     app.run_command(Command::GitContinueOperation);
+    wait_for_git_net(&mut app);
     assert_eq!(crate::git::repo_operation(p), None, "{}", app.status);
     assert_eq!(git_stdout(p, &["symbolic-ref", "--short", "HEAD"]), "feat");
     assert_eq!(git_stdout(p, &["log", "--format=%s", "-2"]), "feat\nmain");
@@ -2004,8 +2207,67 @@ fn rebase_continue_skip_and_commit_mid_rebase_finish_on_branch() {
     git_ok(p, &["reset", "-q", "--hard", &orig_feat]);
     assert!(!git_succeeds(p, &["rebase", "main"]));
     app.run_command(Command::GitSkipOperation);
+    wait_for_git_net(&mut app);
     assert_eq!(crate::git::repo_operation(p), None, "{}", app.status);
     assert_eq!(std::fs::read_to_string(p.join("f")).unwrap(), "mainline\n");
+}
+
+/// #1387 review: a commit whose hooks outlast a switch to another repository
+/// reports there what it left undone. It neither pushes the repository now
+/// shown nor continues the rebase behind the user's back.
+#[test]
+fn a_commit_finishing_after_a_repository_switch_runs_nothing_in_the_other_one() {
+    use crate::git::RepoOp;
+    let (_tmp, mut app, a, b) = scm_with_two_repositories();
+    app.pin_scm_repository(a.clone());
+    let a_root = app.scm_root();
+    let gate = a_root.join(".git/go");
+    let hook = a_root.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nwhile [ ! -f .git/go ]; do sleep 0.02; done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    std::fs::write(a_root.join("one"), "1").unwrap();
+    git_ok(&a_root, &["add", "one"]);
+    app.source_control.message = String::from("one");
+    app.commit_and_push_source_control();
+    app.pin_scm_repository(b.clone());
+    std::fs::write(&gate, "").unwrap();
+    wait_for_git_net(&mut app);
+    assert!(app.status.contains("Push did not run"), "{}", app.status);
+    assert_eq!(git_stdout(&a_root, &["log", "--format=%s", "-1"]), "one");
+
+    // The same commit, with a rebase waiting for it.
+    app.pin_scm_repository(a);
+    let base = git_stdout(&a_root, &["rev-parse", "HEAD"]);
+    std::fs::write(a_root.join("one"), "ours").unwrap();
+    git_ok(&a_root, &["commit", "-q", "-a", "-m", "ours"]);
+    git_ok(&a_root, &["branch", "other", &base]);
+    git_ok(&a_root, &["checkout", "-q", "other"]);
+    std::fs::write(a_root.join("one"), "theirs").unwrap();
+    git_ok(&a_root, &["commit", "-q", "-a", "-m", "theirs"]);
+    assert!(!git_succeeds(&a_root, &["rebase", "-"]));
+    std::fs::write(a_root.join("one"), "both").unwrap();
+    git_ok(&a_root, &["add", "one"]);
+    std::fs::remove_file(&gate).unwrap();
+    app.source_control.message = String::from("both");
+    app.commit_and_push_source_control();
+    app.pin_scm_repository(b);
+    std::fs::write(&gate, "").unwrap();
+    wait_for_git_net(&mut app);
+    assert!(
+        app.status.contains("rebase was not continued and Push"),
+        "{}",
+        app.status
+    );
+    assert!(matches!(
+        crate::git::repo_operation(&a_root),
+        Some(RepoOp::Rebase { .. })
+    ));
 }
 
 /// #1647: mid-rebase HEAD names the branch being rebased in status pill and
@@ -2071,6 +2333,66 @@ fn unpublished_topic_repo(remotes: &[&str]) -> (tempfile::TempDir, Vec<tempfile:
     std::fs::write(tmp.path().join("seed.txt"), b"two\n").unwrap();
     git_stdout(tmp.path(), &["commit", "-qam", "two"]);
     (tmp, bares)
+}
+
+/// #1582: the user can follow annotated tags without publishing every tag.
+#[test]
+fn push_follow_tags_respects_reachability_and_the_applied_user_setting() {
+    let (tmp, bares) = unpublished_topic_repo(&["origin"]);
+    let root = tmp.path();
+    let remote = bares[0].path();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    git_ok(root, &["tag", "local"]);
+    git_ok(root, &["tag", "-am", "Release", "v1"]);
+    let other = git_ok(root, &["commit-tree", "HEAD^{tree}", "-m", "Unpublished"]);
+    git_ok(root, &["tag", "-am", "Private", "private", &other]);
+
+    // An ordinary push obeys Git's configuration, even on first publication.
+    git_ok(root, &["config", "push.followTags", "false"]);
+    app.push_source_control();
+    wait_for_git_net(&mut app);
+    assert!(
+        !app.source_control.commit_feedback_is_error,
+        "{}",
+        app.status
+    );
+    assert_eq!(git_ok(remote, &["tag", "-l"]), "");
+
+    // Reload the opt-in and push again with no new commits (#1582's repro).
+    app.apply_merged_settings(&crate::prefs::Prefs {
+        push_follow_tags: true,
+        ..Default::default()
+    });
+    app.push_source_control();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remote, &["tag", "-l"]), "v1");
+    assert_eq!(git_ok(remote, &["cat-file", "-t", "v1"]), "tag");
+
+    git_ok(root, &["tag", "-am", "Sync", "v2"]);
+    app.sync_source_control();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remote, &["tag", "-l"]), "v1\nv2");
+
+    // Commit & Push also follows tags when it has to set an upstream.
+    git_ok(root, &["checkout", "-qb", "next"]);
+    git_ok(root, &["tag", "-am", "Publish", "v3"]);
+    std::fs::write(root.join("seed.txt"), "three\n").unwrap();
+    app.source_control.message = String::from("three");
+    app.commit_and_push_source_control();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remote, &["tag", "-l"]), "v1\nv2\nv3");
+    assert_eq!(
+        git_ok(remote, &["log", "-1", "--format=%s", "next"]),
+        "three"
+    );
+
+    // Turning the setting off leaves a user's own Git preference alone.
+    app.apply_merged_settings(&crate::prefs::Prefs::default());
+    git_ok(root, &["config", "push.followTags", "true"]);
+    git_ok(root, &["tag", "-am", "Configured", "v4"]);
+    app.push_source_control();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remote, &["tag", "-l"]), "v1\nv2\nv3\nv4");
 }
 
 /// #1245 / #858: Push, Commit & Push, and Sync on unpublished branches each
@@ -2193,6 +2515,87 @@ fn push_refuses_ambiguous_or_missing_remotes_and_sync_pulls_tracked_branch() {
         git_stdout(bares[0].path(), &["branch", "--list", "topic"]),
         ""
     );
+}
+
+/// #3280: Shift extends a range, Alt+click adds or removes one row, and S and
+/// U stage and unstage just the selection. A plain click goes back to one.
+#[test]
+fn several_picked_changes_stage_and_unstage_in_one_action() {
+    let tmp = make_committed_repo();
+    for f in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+        std::fs::write(tmp.path().join(f), b"new\n").unwrap();
+    }
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(wait_for_changes(&mut app, |a| a
+        .source_control
+        .entries
+        .len()
+        == 5));
+    app.set_sidebar_view(SidebarView::SourceControl);
+    app.focus_pane(Pane::Tree);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 50)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let area = app.source_control.last_list_area;
+    let click = |app: &mut App, name: &str, modifiers| {
+        let row = (area.y..area.bottom())
+            .find(|&y| {
+                app.source_control
+                    .entry_at_y(y)
+                    .is_some_and(|i| app.source_control.entries[i].path == name)
+            })
+            .unwrap();
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + 4,
+            row,
+            modifiers,
+        });
+    };
+    let picked = |app: &App| -> Vec<String> {
+        let sc = &app.source_control;
+        sc.multi_selection
+            .iter()
+            .map(|&i| sc.entries[i].path.clone())
+            .collect()
+    };
+    let staged = |app: &App| -> Vec<String> {
+        app.source_control
+            .entries
+            .iter()
+            .filter(|e| e.kind.section() == crate::git::ChangeSection::Staged)
+            .map(|e| e.path.clone())
+            .collect()
+    };
+
+    click(&mut app, "a.txt", KeyModifiers::NONE);
+    click(&mut app, "c.txt", KeyModifiers::SHIFT);
+    assert_eq!(picked(&app), ["a.txt", "b.txt", "c.txt"]);
+    click(&mut app, "b.txt", KeyModifiers::ALT);
+    click(&mut app, "e.txt", KeyModifiers::CONTROL);
+    assert_eq!(picked(&app), ["a.txt", "c.txt", "e.txt"]);
+    assert!(app.status.contains("3 changes selected"), "{}", app.status);
+    app.focus_pane(Pane::Tree);
+    let press = |app: &mut App, code, m| app.handle_key(KeyEvent::new(code, m)).unwrap();
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+    assert!(app.status.contains("Staged 3 files"), "{}", app.status);
+    assert!(wait_for_changes(&mut app, |a| staged(a).len() == 3));
+    assert_eq!(staged(&app), ["a.txt", "c.txt", "e.txt"]);
+
+    // The selection followed its files into Staged Changes, so U undoes it.
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::NONE);
+    assert!(app.status.contains("Unstaged 3 files"), "{}", app.status);
+    assert!(wait_for_changes(&mut app, |a| staged(a).is_empty()));
+
+    // The keyboard's range grows and shrinks from the selected row.
+    term.draw(|f| app.render(f)).unwrap();
+    click(&mut app, "b.txt", KeyModifiers::NONE);
+    assert_eq!(picked(&app), ["b.txt"], "a plain click selects one row");
+    app.focus_pane(Pane::Tree);
+    press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+    press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+    assert_eq!(picked(&app), ["b.txt", "c.txt", "d.txt"]);
+    press(&mut app, KeyCode::Up, KeyModifiers::SHIFT);
+    assert_eq!(picked(&app), ["b.txt", "c.txt"]);
 }
 
 /// Staging and unstaging a single entry, staging a porcelain-quoted filename
@@ -4050,6 +4453,9 @@ fn restoring_a_snapshot_carries_or_clears_provenance_seats() {
 
     app.open_timeline_diff(f.clone(), String::from("local:1000"));
     assert!(app.history_restore.is_some());
+    // Its seats are the ones it had when shown, whatever is there by now.
+    let shown = crate::history::snapshot_file_in(hist.path(), &f, 1_000).unwrap();
+    std::fs::remove_file(shown.with_extension("seats")).unwrap();
     app.editor.open(&f).unwrap();
     app.restore_history_snapshot();
     assert_eq!(std::fs::read(&f).unwrap(), v1);
@@ -4216,6 +4622,7 @@ fn repositories_overview_lists_every_folder_and_a_pin_overrides_the_follow() {
 
     let mut app = App::new(a.clone()).unwrap();
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     let b_canon = b.canonicalize().unwrap();
 
     // Both workers report their repos; the per-frame sync builds the rows.
@@ -4365,10 +4772,18 @@ fn clicking_a_commit_graph_row_opens_the_commit_patch_tab() {
         Some(Path::new(&format!("commit {short}"))),
         "the active tab must be the clicked commit's patch"
     );
-    let body = app.editor.lines.join("\n");
+    // The diff viewer, which colours added and removed lines (#3264).
+    let diff = app.editor.diff.as_ref().expect("a diff, not plain text");
+    let body = diff.right_lines.join("\n");
     assert!(
         body.contains("first commit") && body.contains("diff --git"),
         "the patch tab must carry the commit message and its diff"
+    );
+    assert!(
+        diff.rows
+            .iter()
+            .any(|r| matches!(r, crate::diff::DiffRow::Added { .. })),
+        "the commit's added lines are marked as added"
     );
 }
 
@@ -4987,6 +5402,7 @@ fn commit_graph_context_menu_actions_branch_tag_cherry_pick_revert_and_detach() 
     right_click_commit(&mut app, "add feature flag");
     pick_commit_menu(&mut app, None, "Create Tag Here...");
     append_and_submit_prompt(&mut app, "v0.1");
+    wait_for_git_net(&mut app);
     assert_eq!(git_stdout(p, &["rev-parse", "v0.1^{commit}"]), feat_tip);
     assert_eq!(git_stdout(p, &["rev-parse", "HEAD"]), head_before_tag);
 
@@ -6291,6 +6707,7 @@ fn pick_branch_858(app: &mut App, action: crate::widgets::scm_menu::ScmAction, b
     type_keys(app, branch);
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
+    wait_for_git_net(app);
 }
 
 /// #858: Merge and Rebase name conflicts instead of `Auto-merging` / progress
@@ -6400,15 +6817,18 @@ fn a_failed_scm_op_names_the_operation_and_git_s_error_line() {
     );
     one_line(&app);
 
-    app.dispatch_scm_action(ScmAction::DeleteBranch);
-    assert!(app.branch_picker.is_some());
-    assert_eq!(app.branch_purpose, crate::app::BranchPurpose::Delete);
-    type_keys(&mut app, "main");
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
-        .unwrap();
+    // A non-current local branch checked out in a linked worktree cannot be
+    // deleted; Delete Branch still lists it and surfaces git's `error:` line.
+    let wt_dir = tempfile::tempdir().unwrap();
+    let wt_path = wt_dir.path().join("busy-wt");
+    git_ok(
+        tmp.path(),
+        &["worktree", "add", "-b", "busy", wt_path.to_str().unwrap()],
+    );
+    pick_branch_858(&mut app, ScmAction::DeleteBranch, "busy");
     assert!(
         app.status
-            .starts_with("Delete branch failed: error: cannot delete branch 'main'"),
+            .starts_with("Delete branch failed: error: cannot delete branch 'busy'"),
         "{:?}",
         app.status
     );
@@ -6419,6 +6839,7 @@ fn a_failed_scm_op_names_the_operation_and_git_s_error_line() {
     append_and_submit_prompt(&mut app, "v1");
     // The optional message (#1582), left blank.
     app.submit_input_prompt();
+    wait_for_git_net(&mut app);
     assert_eq!(
         app.status,
         "Create tag failed: fatal: tag 'v1' already exists"
@@ -7438,6 +7859,97 @@ fn branch_picker_filters_remote_heads_tracks_picked_remote_and_handles_slash_rem
     assert_eq!(git_ok(&clone, &["branch", "--show-current"]), "main");
 }
 
+/// Remote bases stay selectable when their local copies are behind
+/// (#988). The checkout picker keeps its separate de-duplication rule.
+#[test]
+fn branch_picker_merges_the_fetched_upstream_even_with_a_local_copy() {
+    use crate::widgets::scm_menu::ScmAction;
+    let (tmp, clone) = clone_with_two_remotes();
+    let upstream = tmp.path().join("up");
+    std::fs::write(upstream.join("teammate.txt"), "from upstream\n").unwrap();
+    git_ok(&upstream, &["add", "teammate.txt"]);
+    git_ok(&upstream, &["commit", "-m", "teammate"]);
+    git_ok(&clone, &["fetch", "origin"]);
+    let mut app = App::new(clone.clone()).unwrap();
+    for action in [
+        ScmAction::Rebase,
+        ScmAction::CreateBranchFrom,
+        ScmAction::Merge,
+    ] {
+        app.dispatch_scm_action(action);
+        let picker = app.branch_picker.as_ref().unwrap();
+        assert_eq!(
+            picker.selected_existing_branch().as_deref(),
+            Some("origin/main")
+        );
+        assert!(!picker.branches.iter().any(|b| b.display.ends_with("/HEAD")));
+        if action == ScmAction::Merge {
+            // A clone running elsewhere puts it off and keeps the choice.
+            let (_running, rx) = std::sync::mpsc::channel();
+            app.git_net_job = Some((String::from("clone"), clone.clone(), rx));
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            assert_eq!(app.status, "Git: clone is still running");
+            assert!(app.branch_picker.is_some());
+            app.git_net_job = None;
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+        } else {
+            app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+                .unwrap();
+        }
+    }
+    wait_for_git_net(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(clone.join("teammate.txt")).unwrap(),
+        "from upstream\n"
+    );
+    assert_eq!(
+        git_ok(&clone, &["rev-parse", "HEAD"]),
+        git_ok(&upstream, &["rev-parse", "HEAD"])
+    );
+}
+
+/// Selecting a local branch that shares its name with a tag passes
+/// `refs/heads/<name>` so Merge, Rebase, and Create Branch From act on the
+/// branch rather than resolving to the tag (#988).
+#[test]
+fn branch_picker_disambiguates_branch_from_same_named_tag() {
+    use crate::widgets::scm_menu::ScmAction;
+    let (tmp, _) = repo_with_seed("base\n");
+    let repo = tmp.path();
+    git_ok(repo, &["tag", "release"]);
+    git_ok(repo, &["switch", "-c", "release"]);
+    std::fs::write(repo.join("release.txt"), "from branch\n").unwrap();
+    git_ok(repo, &["add", "release.txt"]);
+    git_ok(repo, &["commit", "-m", "release branch commit"]);
+    let branch_tip = git_ok(repo, &["rev-parse", "refs/heads/release"]);
+    git_ok(repo, &["switch", "main"]);
+
+    let mut app = App::new(repo.to_path_buf()).unwrap();
+    app.dispatch_scm_action(ScmAction::Merge);
+    let picker = app.branch_picker.as_mut().unwrap();
+    for ch in "release".chars() {
+        picker.push_char(ch);
+    }
+    assert_eq!(
+        picker.selected_existing_branch().as_deref(),
+        Some("release")
+    );
+    assert_eq!(
+        picker.selected_existing_ref().as_deref(),
+        Some("refs/heads/release")
+    );
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    wait_for_git_net(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("release.txt")).unwrap(),
+        "from branch\n"
+    );
+    assert_eq!(git_ok(repo, &["rev-parse", "HEAD"]), branch_tip);
+}
+
 /// A modified file whose tab has unsaved edits, opened from Source Control
 /// (#1572): `seed.txt` is `a = 2` on disk against `a = 1` at HEAD, and its
 /// open tab reads `# a = 2`.
@@ -7535,7 +8047,7 @@ fn unsaved_file_scm_diff_shows_buffer_reuses_tab_and_gates_hunk_actions() {
 fn scm_diff_finds_unsaved_copy_in_inactive_split_and_reuses_clean_tab() {
     let (_tmp, _f, mut app, idx) = scm_app_with_an_unsaved_modified_file();
     app.split_editor();
-    assert!(!app.editor.dirty, "the active group's copy is clean");
+    assert!(app.editor.dirty, "the split shares the live edits");
     app.open_source_control_entry(idx);
     let diff = app.editor.diff.as_ref().expect("a diff view is open");
     assert_eq!(
@@ -7657,6 +8169,7 @@ fn the_source_control_badge_counts_every_row_in_every_folder() {
 
     let mut app = App::new(a.clone()).unwrap();
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     let b_canon = b.canonicalize().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
@@ -7708,6 +8221,7 @@ fn initialize_repository_targets_shown_folder_and_prevents_reinit() {
     std::fs::write(b.join("g.txt"), "y\n").unwrap();
     let mut app = App::new(a).unwrap();
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     let b = b.canonicalize().unwrap();
     app.set_sidebar_view(SidebarView::SourceControl);
     app.editor.open_pinned(&b.join("g.txt")).unwrap();
@@ -7763,13 +8277,14 @@ fn scm_with_two_repositories() -> (
     let mk_repo = |name: &str| {
         let dir = tmp.path().join(name);
         std::fs::create_dir(&dir).unwrap();
-        git_ok(&dir, &["init", "-q"]);
+        crate::test_git::git_init_with_identity(&dir);
         std::fs::write(dir.join("f.txt"), "x\n").unwrap();
         dir.canonicalize().unwrap()
     };
     let (a, b) = (mk_repo("repa"), mk_repo("repb"));
     let mut app = App::new(a.clone()).unwrap();
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     app.set_sidebar_view(SidebarView::SourceControl);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
@@ -7971,12 +8486,14 @@ fn nested_repos_card_lists_skips_hidden_walks_buttons_and_opens() {
     assert_eq!(app.source_control.card_button, 0);
     press(&mut app, KeyCode::Down, KeyModifiers::NONE);
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    app.settle_workspace_load();
     assert_eq!(app.workspace_root(), other_canon.as_path());
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     scm_card_ready(&mut app, 140, 50);
     let (btn, _) = app.source_control.nested_repo_button_areas[0].clone();
     left_click(&mut app, btn.x + btn.width / 2, btn.y + 1);
+    app.settle_workspace_load();
     assert_eq!(app.workspace_root(), sub_canon.as_path());
 }
 
@@ -8091,6 +8608,62 @@ fn initialize_repository_palette_guards_existing_nested_and_parent_repos() {
     app.run_command(Command::GitInitializeRepository);
     assert!(!tmp.path().join(".git").exists(), "status: {}", app.status);
     assert!(app.status.contains("subfolders"), "{}", app.status);
+}
+
+/// The pointer is an I-beam over the commit message box, as over editor text,
+/// and an arrow elsewhere in the Source Control view.
+#[test]
+fn the_pointer_is_an_i_beam_over_the_commit_message_box() {
+    let (_tmp, mut app) = scm_ready_to_commit();
+    draw(&mut app, 120, 40);
+    let input = app.source_control.last_input_area;
+    assert!(input.width > 0);
+    assert_eq!(
+        app.pointer_shape_at(input.x + 2, input.y + 1),
+        crate::pointer_shape::PointerShape::Text
+    );
+    assert_eq!(
+        app.pointer_shape_at(input.x + 2, input.bottom() + 3),
+        crate::pointer_shape::PointerShape::Arrow
+    );
+}
+
+/// A normalized match with an insertion and a deletion can add a display
+/// row. A later selection must still stage only the file line shown (#1014).
+#[test]
+fn scm_diff_selection_after_whitespace_realignment_stages_the_shown_line() {
+    use crate::widgets::diff::{DiffSide, DiffWhitespace};
+    let (tmp, f) = repo_with_seed("a\nb\nc\nkeep\nlater\nlast\n");
+    let root = tmp.path();
+    std::fs::write(&f, "wrap\n  a\n  b\nkeep\nLATER\nLAST\n").unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    assert!(wait_for_changes(&mut app, |a| a
+        .source_control
+        .entries
+        .iter()
+        .any(|e| e.path == "seed.txt")));
+    let idx = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "seed.txt")
+        .unwrap();
+    app.open_source_control_entry(idx);
+    let diff = app.editor.diff.as_mut().unwrap();
+    diff.set_whitespace_mode(DiffWhitespace::Leading);
+    assert_eq!(diff.total_rows(), 7);
+    assert!(
+        diff.raw_selection(0, 0).is_err(),
+        "a split raw replacement needs an explicit choice"
+    );
+    diff.start_selection(DiffSide::Right, 5, 0);
+    diff.extend_selection_to(5, 5);
+    app.stage_hunk_at_caret();
+    assert_eq!(app.status, "Staged selected lines in seed.txt");
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "a\nb\nc\nkeep\nLATER\nlast\n"
+    );
 }
 
 /// #1090: after staging part of a hunk via Stage Selected Ranges, both `U`
@@ -8257,4 +8830,101 @@ fn unstage_hunk_refuses_a_view_older_than_head() {
         "alpha\nY\ngamma\n",
         "the staged Y stays"
     );
+}
+
+/// Opens the Source Control row of `seed.txt` in `section`, once it is there.
+fn open_seed_row(app: &mut App, section: crate::git::ChangeSection) {
+    let is_row = |e: &crate::git::ChangeEntry| e.path == "seed.txt" && e.kind.section() == section;
+    app.active_git_bypass_debounce();
+    app.refresh_git_status_debounced();
+    assert!(wait_for_changes(app, |a| a
+        .source_control
+        .entries
+        .iter()
+        .any(is_row)));
+    let row = app.source_control.entries.iter().position(is_row).unwrap();
+    app.open_source_control_entry(row);
+}
+
+/// #3307: a Staged Changes row shows HEAD against what is staged, not the
+/// file, whose later edits the commit leaves out. A hunk can be unstaged
+/// from it, and it follows the index.
+#[test]
+fn a_staged_row_shows_the_staged_version() {
+    use crate::git::ChangeSection;
+    let (tmp, f) = repo_with_seed("one\ntwo\n");
+    std::fs::write(&f, "one\nTWO\n").unwrap();
+    git_ok(tmp.path(), &["add", "seed.txt"]);
+    std::fs::write(&f, "one\nTWO\nlater\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    open_seed_row(&mut app, ChangeSection::Staged);
+    let diff = app.editor.diff.as_ref().unwrap();
+    assert_eq!(diff.right_lines, ["one", "TWO"]);
+    assert_eq!(diff.right_name().as_deref(), Some("seed.txt (staged)"));
+    assert!(!diff.right_is_editable());
+    let screen = draw_screen(&mut app, 140, 30);
+    assert!(screen.contains("seed.txt (staged)"), "{screen}");
+
+    // The file's own row still shows the file.
+    open_seed_row(&mut app, ChangeSection::Changes);
+    let diff = app.editor.diff.as_ref().unwrap();
+    assert_eq!(diff.right_lines, ["one", "TWO", "later"]);
+    assert_eq!(diff.right_name().as_deref(), Some("seed.txt"));
+
+    // An index that moves on moves the open view with it.
+    open_seed_row(&mut app, ChangeSection::Staged);
+    git_ok(tmp.path(), &["add", "seed.txt"]);
+    assert!(app.refresh_open_diff_views(true, &[], &no_paths()));
+    let diff = app.editor.diff.as_ref().unwrap();
+    assert_eq!(diff.right_lines, ["one", "TWO", "later"]);
+
+    app.jump_diff_change(true);
+    app.request_revert_hunk_at_caret();
+    assert!(app.pending_revert_hunk.is_none());
+    assert!(app.status.contains("staged version"), "{}", app.status);
+    app.unstage_hunk_at_caret();
+    assert!(app.status.starts_with("Unstaged hunk"), "{}", app.status);
+    assert_eq!(
+        git_stdout_untrimmed(tmp.path(), &["show", ":seed.txt"]),
+        "one\ntwo\n"
+    );
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "one\nTWO\nlater\n");
+}
+
+/// #3308: with something staged, the unsaved-changes prompt says that the
+/// edits it saves stay out of the commit; without, it does not.
+#[test]
+fn the_unsaved_prompt_says_saved_edits_stay_unstaged() {
+    const NOTE: &str = "Saving does not stage";
+    let (tmp, mut app) = scm_with_unsaved_tab();
+    app.commit_source_control();
+    let screen = draw_screen(&mut app, 120, 40);
+    assert!(screen.contains("Save All & Commit"), "{screen}");
+    assert!(!screen.contains(NOTE), "nothing is staged: {screen}");
+    app.cancel_pending_unsaved_scm();
+
+    git_ok(tmp.path(), &["add", "seed.txt"]);
+    app.active_git_bypass_debounce();
+    app.refresh_git_status_debounced();
+    assert!(wait_for_changes(&mut app, |a| a
+        .source_control
+        .entries
+        .iter()
+        .any(|e| e.kind.section() == crate::git::ChangeSection::Staged)));
+    app.commit_source_control();
+    for (w, h) in [(120, 40), (70, 30)] {
+        let screen = draw_screen(&mut app, w, h);
+        assert!(screen.contains(NOTE), "{screen}");
+        assert!(screen.contains("[Esc]"), "the keys stay in view: {screen}");
+    }
+    // Unstaged since, and not known yet: the commit then takes the edits too.
+    let screen = draw_screen(&mut app, 160, 40);
+    assert!(
+        screen.contains("While anything is staged, Commit"),
+        "{screen}"
+    );
+    app.cancel_pending_unsaved_scm();
+    app.commit_all_source_control();
+    assert!(!app.pending_unsaved_scm.as_ref().unwrap().staged_only);
 }

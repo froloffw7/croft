@@ -75,7 +75,7 @@ fn debug_stop_clears_panel_skips_post_tasks_and_ended_session_retains_console() 
     // Internal stop before relaunch runs no post-debug cleanup task.
     let (_tmp, mut app) = app_with_cleanup_task();
     app.debug.sessions.push("A", stub_member(false));
-    app.debug.post_tasks = vec![String::from("cleanup")];
+    app.debug.post_tasks = vec![(app.active_workspace_root(), String::from("cleanup"))];
     app.debug_stop();
     assert_eq!(last_task_label(&app), None);
 }
@@ -364,7 +364,7 @@ fn toggle_inline_values_clears_trailers_on_disable() {
 
 /// A stand-in adapter that writes every request croft sends it to `log`
 /// and never answers, so a test reads exactly what a click asked for.
-fn recording_member(log: &std::path::Path) -> crate::dap::session::DapSession {
+pub(super) fn recording_member(log: &std::path::Path) -> crate::dap::session::DapSession {
     crate::dap::session::DapSession::launch_with(
         "sh",
         &[String::from("-c"), format!("cat > '{}'", log.display())],
@@ -552,9 +552,7 @@ fn python_debuggee_venv_discovery_for_f5_and_launch_json() {
 
     let ctx = SubstCtx {
         workspace_folder: root.clone(),
-        file: None,
-        inputs: Default::default(),
-        folders: Vec::new(),
+        ..Default::default()
     };
     let request_of = |json: &str| {
         let cfg = parse_launch_json(json, ".vscode/launch.json").remove(0);
@@ -589,13 +587,17 @@ fn python_debuggee_venv_discovery_for_f5_and_launch_json() {
         super::debuggee_python(&pkg, &root, Some(&empty_path)),
         Some(root_venv.clone())
     );
-    let req =
-        crate::dap::session::launch_request(&file, &super::project_python_for(&pkg, &root), false);
-    assert_eq!(req["arguments"]["python"][0], &*root_venv.to_string_lossy());
-    assert_eq!(
-        App::run_spec_for(&file, &root).unwrap().program,
-        root_venv.to_string_lossy()
+    let req = crate::dap::session::launch_request(
+        &file,
+        &super::project_python_for(&pkg, &root),
+        &root,
+        false,
     );
+    assert_eq!(req["arguments"]["python"][0], &*root_venv.to_string_lossy());
+    let spec = App::run_spec_for(&file, &root).unwrap();
+    assert_eq!(spec.program, root_venv.to_string_lossy());
+    assert_eq!(spec.cwd, root);
+    assert_eq!(req["arguments"]["cwd"], &*spec.cwd.to_string_lossy());
     assert_eq!(
         request_of(program_cfg)["arguments"]["python"][0],
         &*root_venv.to_string_lossy()
@@ -615,11 +617,12 @@ fn python_debuggee_venv_discovery_for_f5_and_launch_json() {
         super::debuggee_python(&root, &root, None),
         Some(root_venv.clone())
     );
+    let module = request_of(r#"[{"name":"M","type":"python","module":"svc.main","cwd":"svc"}]"#);
     assert_eq!(
-        request_of(r#"[{"name":"M","type":"python","module":"svc.main","cwd":"svc"}]"#)["arguments"]
-            ["python"][0],
+        module["arguments"]["python"][0],
         &*svc_venv.to_string_lossy()
     );
+    assert_eq!(module["arguments"]["cwd"], &*svc.to_string_lossy());
     let tools = root.join("tools");
     std::fs::create_dir_all(&tools).unwrap();
     let tools_venv = make_venv(&tools, ".venv");
@@ -656,6 +659,235 @@ fn make_venv_of(dir: &Path, venv_name: &str, version: &str) -> PathBuf {
     )
     .unwrap();
     py
+}
+
+/// #1373: Python: Select Interpreter saves a per-workspace choice that
+/// overrides an in-tree `.venv`, shows the active interpreter in the status
+/// bar on Python files, and opens the picker when that chip is clicked.
+#[cfg(unix)]
+#[test]
+fn select_python_interpreter_overrides_venv_persists_and_shows_status_chip() {
+    use crate::widgets::command_palette::Command;
+    use crate::widgets::list_picker::ListPurpose;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("cfg");
+    let ws = tmp.path().join("oproj");
+    std::fs::create_dir_all(&ws).unwrap();
+    let in_tree_py = make_venv_of(&ws, ".venv", "3.10.1");
+    let external_env = tmp.path().join("oenv");
+    let external_py = make_venv_of(tmp.path(), "oenv", "3.11.7");
+    let script = ws.join("report.py");
+    std::fs::write(&script, "print('hi')\n").unwrap();
+
+    let mut app = App::new(ws.clone()).unwrap();
+    app.config_dir = cfg.clone();
+    app.editor.open_pinned(&script).unwrap();
+    app.sync_open_file_poll_mtime();
+
+    // Before selecting, in-tree `.venv` wins.
+    assert_eq!(super::project_python_for(&ws, &ws), in_tree_py);
+
+    // Run Python: Select Interpreter -> choose "Enter interpreter path…" -> type `/tmp/.../oenv`.
+    app.run_command(Command::SelectPythonInterpreter);
+    let picker = app
+        .list_picker
+        .as_ref()
+        .expect("Select Interpreter opens ListPicker");
+    assert_eq!(picker.purpose, ListPurpose::PythonInterpreter);
+    assert_eq!(picker.rows[0].id, "enter_path");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.input_prompt.is_some());
+    for c in external_env.display().to_string().chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+
+    // Saved override beats in-tree `.venv` for debug/run and persists to disk.
+    assert_eq!(super::project_python_for(&ws, &ws), external_py);
+    let spec = App::run_spec_for(&script, &ws).unwrap();
+    assert_eq!(spec.program, external_py.to_string_lossy());
+    assert!(cfg.join("python_interpreters.json").is_file());
+
+    // Status bar renders `3.11 (oenv)` on the Python file and clicking it opens the picker.
+    let backend = ratatui::backend::TestBackend::new(160, 40);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let buf = term.backend().buffer();
+    let last_y = buf.area.height - 1;
+    let row: String = (0..buf.area.width)
+        .map(|x| buf[(x, last_y)].symbol())
+        .collect();
+    assert!(
+        row.contains("3.11 (oenv)"),
+        "expected interpreter chip in status bar, got: {row:?}"
+    );
+    let hit = app.status_hits.python_interpreter;
+    assert!(hit.width > 0, "interpreter chip must record a hit area");
+
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: hit.x + 1,
+        row: hit.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(
+        app.list_picker
+            .as_ref()
+            .is_some_and(|p| p.purpose == ListPurpose::PythonInterpreter),
+        "clicking the interpreter chip opens Python: Select Interpreter"
+    );
+    assert_eq!(
+        crate::notebook_kernel::notebook_python(&ws, &ws, None),
+        external_py
+    );
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    // A notebook in no workspace folder runs on the primary one's Python, so
+    // its restart starts a new session on the choice too, once the old one is
+    // told to stop.
+    let outside = tmp.path().join("outside.ipynb");
+    let cells = r#"{"cells":[{"cell_type":"code","source":"1"}],"nbformat":4,"metadata":{}}"#;
+    std::fs::write(&outside, cells).unwrap();
+    let (run, _kernel, requests) = crate::notebook_kernel::NotebookRun::for_test();
+    app.notebook_kernels.insert(outside.clone(), run);
+    app.kernel_pythons.insert(outside.clone(), None);
+    app.select_python_interpreter(Some(external_py.clone()));
+    let before = app.editor.path.clone().unwrap();
+    app.editor.open(&outside).unwrap();
+    app.notebook_kernel_request(crate::notebook_kernel::Request::Restart);
+    let asked = requests.recv_timeout(std::time::Duration::from_secs(10));
+    assert!(
+        matches!(asked, Ok(crate::notebook_kernel::Request::Shutdown)),
+        "{asked:?}"
+    );
+    app.notebook_kernels.clear();
+    app.editor.open(&before).unwrap();
+    app.select_python_interpreter(Some(ws.join("missing")));
+    assert_eq!(
+        crate::python_env::explicit_interpreter(&ws),
+        Some(external_py.clone())
+    );
+    crate::python_env::clear_workspace(&ws);
+    app.load_saved_python_interpreter_for_root(&ws);
+    assert_eq!(
+        crate::python_env::explicit_interpreter(&ws),
+        Some(external_py)
+    );
+    app.run_command(Command::SelectPythonInterpreter);
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(super::project_python_for(&ws, &ws), in_tree_py);
+    assert_eq!(
+        crate::python_env::saved_interpreter_for(&cfg.join("python_interpreters.json"), &ws),
+        None
+    );
+
+    crate::python_env::clear_workspace(&ws);
+}
+
+#[test]
+fn select_python_interpreter_targets_active_workspace_folder_in_multi_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("cfg");
+    let primary = tmp
+        .path()
+        .join("primary")
+        .canonicalize()
+        .unwrap_or_else(|_| {
+            std::fs::create_dir_all(tmp.path().join("primary")).unwrap();
+            tmp.path().join("primary").canonicalize().unwrap()
+        });
+    let secondary = tmp.path().join("secondary");
+    std::fs::create_dir_all(&secondary).unwrap();
+    let secondary = secondary.canonicalize().unwrap();
+
+    let primary_py = make_venv_of(&primary, ".venv", "3.10.2");
+    let secondary_py = make_venv_of(&secondary, ".venv", "3.11.4");
+    let alt_env_py = make_venv_of(tmp.path(), "alt-sec", "3.12.5");
+    let primary_script = primary.join("main.py");
+    let secondary_script = secondary.join("worker.py");
+    std::fs::write(&primary_script, "print('p')\n").unwrap();
+    std::fs::write(&secondary_script, "print('s')\n").unwrap();
+
+    let mut app = App::new(primary.clone()).unwrap();
+    app.config_dir = cfg.clone();
+    app.add_workspace_folder(secondary.clone());
+    app.settle_workspace_load();
+
+    // Open secondary folder's Python file and select an override.
+    app.editor.open_pinned(&secondary_script).unwrap();
+    app.select_python_interpreter(Some(alt_env_py.clone()));
+
+    // Secondary folder gets the override; primary folder keeps its own `.venv`.
+    assert_eq!(
+        super::project_python_for(&secondary, &secondary),
+        alt_env_py
+    );
+    assert_eq!(super::project_python_for(&primary, &primary), primary_py);
+    assert_eq!(
+        App::run_spec_for(&secondary_script, &secondary)
+            .unwrap()
+            .program,
+        alt_env_py.to_string_lossy()
+    );
+
+    // Status chip follows the active file's owning folder.
+    assert!(
+        app.python_status_for_active_root()
+            .contains("3.12 (alt-sec)"),
+        "{}",
+        app.python_status_for_active_root()
+    );
+    app.editor.open_pinned(&primary_script).unwrap();
+    assert!(
+        app.python_status_for_active_root().contains("3.10 (.venv)"),
+        "{}",
+        app.python_status_for_active_root()
+    );
+
+    // Re-adding the secondary folder in a fresh App restores its saved choice.
+    crate::python_env::clear_workspace(&secondary);
+    assert_eq!(
+        super::project_python_for(&secondary, &secondary),
+        secondary_py
+    );
+    let mut app2 = App::new(primary.clone()).unwrap();
+    app2.config_dir = cfg;
+    app2.add_workspace_folder(secondary.clone());
+    app2.settle_workspace_load();
+    assert_eq!(
+        super::project_python_for(&secondary, &secondary),
+        alt_env_py
+    );
+    app2.editor.open_pinned(&secondary_script).unwrap();
+    assert!(
+        app2.python_status_for_active_root()
+            .contains("3.12 (alt-sec)"),
+        "{}",
+        app2.python_status_for_active_root()
+    );
+
+    // A folder inside another is its own workspace: clearing its choice goes
+    // back to its own environment, not to the outer folder's choice.
+    let nested = primary.join("service");
+    std::fs::create_dir_all(&nested).unwrap();
+    let nested_py = make_venv_of(&nested, ".venv", "3.13.1");
+    app2.editor.open_pinned(&primary_script).unwrap();
+    app2.select_python_interpreter(Some(alt_env_py.clone()));
+    assert_eq!(super::project_python_for(&nested, &nested), alt_env_py);
+    app2.add_workspace_folder(nested.clone());
+    app2.settle_workspace_load();
+    assert_eq!(super::project_python_for(&nested, &nested), nested_py);
+
+    crate::python_env::clear_workspace(&nested);
+    crate::python_env::clear_workspace(&primary);
+    crate::python_env::clear_workspace(&secondary);
 }
 
 /// #864: `debuggee_python_note` refuses interpreters below debugpy's 3.10
@@ -781,9 +1013,7 @@ fn launch_and_debug_test_python_interpreter_extraction() {
 
     let ctx = SubstCtx {
         workspace_folder: root.to_path_buf(),
-        file: None,
-        inputs: Default::default(),
-        folders: Vec::new(),
+        ..Default::default()
     };
     let base = |py: &str| {
         crate::dap::session::pytest_debug_launch_request(Path::new(py), root, "test_mode")
@@ -1198,6 +1428,7 @@ fn workspace_switch_clears_picked_debug_target_and_recounts_entries() {
     assert_eq!(app.run_debug.config_count, 2);
     assert_eq!(app.run_debug.selected_config.as_deref(), Some("Run API"));
     app.change_workspace_root(b.clone());
+    app.settle_workspace_load();
     assert_eq!(app.selected_debug_config, None);
     assert_eq!(app.run_debug.selected_config, None, "before any refresh");
     app.refresh_run_debug();
@@ -1210,6 +1441,7 @@ fn workspace_switch_clears_picked_debug_target_and_recounts_entries() {
     app.refresh_run_debug();
     assert_eq!(app.run_debug.selected_config.as_deref(), Some("Stack"));
     app.change_workspace_root(b.clone());
+    app.settle_workspace_load();
     app.refresh_run_debug();
     assert_eq!(app.selected_debug_compound, None);
     assert_eq!(app.run_debug.selected_config, None);
@@ -1219,6 +1451,7 @@ fn workspace_switch_clears_picked_debug_target_and_recounts_entries() {
     app.set_sidebar_view(SidebarView::RunDebug);
     assert_eq!(app.run_debug.config_count, 2);
     app.change_workspace_root(b);
+    app.settle_workspace_load();
     assert_eq!(app.run_debug.config_count, 1);
     assert_eq!(app.run_debug.selected_config, None);
 }
@@ -1722,6 +1955,7 @@ fn watch_pre_launch_task_blocks_on_errors_and_ordinary_task_waits_for_exit() {
         is_build: false,
         is_default: false,
         problem_matcher: matcher,
+        runs_pytest: false,
         is_background: background,
         vscode: None,
     };
@@ -1821,6 +2055,7 @@ fn debugging_a_test_breaks_at_its_last_failure_and_cleans_up_after() {
         Some(true),
         "the assertion's line carries a breakpoint the user never set"
     );
+    assert!(app.capture_session_state().breakpoints.is_empty());
     // The note rides on whichever launch message the user actually sees:
     // setting it as the status here would be overwritten moments later.
     assert!(
@@ -2111,6 +2346,117 @@ fn add_debug_configuration_wizard_writes_launch_and_attach_entries() {
     );
 }
 
+/// #1425: read the opened file, respect display names, and repeat a
+/// selection from its own file even when another folder has that name.
+#[test]
+fn workspace_launch_picker_repeat_and_folder_tasks_follow_the_declaring_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let api = base.join("api");
+    let web = base.join("web");
+    let file = base.join("team.code-workspace");
+    for root in [&api, &web] {
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::write(
+            root.join(".vscode/tasks.json"),
+            r#"{"tasks":[{"label":"prepare","type":"shell","command":"true"}]}"#,
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        api.join(".vscode/launch.json"),
+        r#"[{"name":"Serve","type":"primary-adapter"}]"#,
+    )
+    .unwrap();
+    let web_launch = web.join(".vscode/launch.json");
+    let web_configs = r#"{"configurations":[
+        {"name":"Serve","type":"secondary-adapter"},
+        {"name":"Worker","type":"debugpy","program":"${workspaceFolder}/worker.py","preLaunchTask":"prepare","postDebugTask":"cleanup"}
+    ]}"#;
+    std::fs::write(&web_launch, web_configs).unwrap();
+    std::fs::write(
+        &file,
+        r#"{
+        // The alias need not be the directory's basename.
+        "folders":[{"path":"api"},{"path":"web","name":"Frontend"}],
+        "launch":{
+            "configurations":[
+                {"name":"Workspace app","type":"debugpy","program":"${workspaceFolder:Frontend}/main.py","preLaunchTask":"prepare"},
+                {"name":"Hidden","type":"debugpy","presentation":{"hidden":true}},
+            ],
+            "compounds":[{"name":"Web only","configurations":[{"folder":"Frontend","name":"Worker"}]}],
+        }
+    }"#,
+    )
+    .unwrap();
+
+    let mut app = App::new(base.clone()).unwrap();
+    app.open_workspace_file(&file);
+    app.settle_workspace_load();
+    app.refresh_run_debug();
+    assert_eq!(app.run_debug.config_count, 5);
+    app.open_debug_config_picker();
+    let rows = &app.list_picker.as_ref().unwrap().rows;
+    assert_eq!(rows.len(), 7);
+    assert!(
+        rows.iter().any(
+            |r| r.label.starts_with("Workspace app") && r.label.contains("team.code-workspace")
+        )
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.label.starts_with("Web only") && r.label.contains("team.code-workspace"))
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.label.contains("Frontend/.vscode/launch.json"))
+    );
+    assert!(!rows.iter().any(|r| r.label.contains("Hidden")));
+    let index = rows
+        .iter()
+        .position(|r| r.label.contains("secondary-adapter"))
+        .unwrap();
+    app.list_picker.as_mut().unwrap().selected = index;
+    app.confirm_list_picker();
+    assert!(app.status.contains("secondary-adapter"), "{}", app.status);
+
+    std::fs::write(
+        &web_launch,
+        web_configs.replace("secondary-adapter", "edited-adapter"),
+    )
+    .unwrap();
+    app.start_selected_debug();
+    assert!(app.status.contains("edited-adapter"), "{}", app.status);
+    pick_debug_row(&mut app, "Workspace app");
+    let PendingLaunchStep::Resolved(rc) = &app.pending_debug_launch.as_ref().unwrap().step else {
+        panic!("workspace app")
+    };
+    assert_eq!(rc.program.as_deref(), web.join("main.py").to_str());
+    assert_eq!(rc.cwd.as_deref(), Some(api.as_path()));
+
+    pick_debug_row(&mut app, "Web only");
+    let PendingLaunchStep::Resolved(rc) = &app.pending_debug_launch.as_ref().unwrap().step else {
+        panic!("web worker")
+    };
+    assert_eq!(rc.program.as_deref(), web.join("worker.py").to_str());
+    assert_eq!(rc.cwd.as_deref(), Some(web.as_path()));
+    assert_eq!(
+        app.debug.post_tasks,
+        [(web.clone(), String::from("cleanup"))]
+    );
+
+    // Re-reading the workspace drops a removed definition. A normal
+    // directory switch also forgets all workspace-file metadata.
+    std::fs::write(&file, r#"{"folders":[{"path":"api"},{"path":"web"}]}"#).unwrap();
+    app.refresh_run_debug();
+    assert_eq!(app.run_debug.config_count, 3);
+    app.change_workspace_root(web.clone());
+    app.settle_workspace_load();
+    assert!(app.workspace_file.is_none());
+    assert!(app.selected_debug_compound.is_none());
+    assert!(app.debug.selected_origin.is_none());
+}
+
 /// #1425, #1414: in a multi-root workspace, a compound member naming another
 /// folder resolves its program and `preLaunchTask` in that folder, and a
 /// parked JS launch keeps the workspace folder it was resolved against even if
@@ -2187,6 +2533,7 @@ fn multi_root_parked_launches_keep_their_folder_for_compounds_and_js() {
     .unwrap();
     let mut app = App::new(a.clone()).unwrap();
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     let root = app.active_workspace_root();
     let cfg = configs::parse_launch_json(
         r#"{ "configurations": [
@@ -2213,6 +2560,70 @@ fn multi_root_parked_launches_keep_their_folder_for_compounds_and_js() {
         serde_json::json!(root.to_string_lossy()),
         "the launch carries the root the config was resolved against"
     );
+}
+
+/// A launch waits for the transitive input, then the prerequisite and
+/// finally the root command. Editor changes while it waits must not change
+/// what it runs, and a stopped launch cannot be revived by a late mark.
+#[test]
+fn chained_launch_freezes_editor_state_and_prompts_for_dependency_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let vscode = root.join(".vscode");
+    std::fs::create_dir(&vscode).unwrap();
+    let source = root.join("app.py");
+    std::fs::write(&source, "one\ntwo\n").unwrap();
+    std::fs::write(
+        vscode.join("tasks.json"),
+        r#"{
+        "inputs":[{"id":"mode","type":"promptString","description":"Build mode"}],
+        "tasks":[
+            {"label":"prepare","command":"echo ${input:mode}"},
+            {"label":"before","dependsOn":"prepare","command":"echo ${relativeFile} ${lineNumber}"}
+        ]
+    }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        vscode.join("launch.json"),
+        r#"[{
+        "name":"Run after build","type":"debugpy","program":"${file}","preLaunchTask":"before"
+    }]"#,
+    )
+    .unwrap();
+    let mut app = App::new(root).unwrap();
+    assert!(app.open_file_at_launch(&source));
+    app.editor.cursor_row = 1;
+    launch_named_1424(&mut app, "Run after build");
+    assert_eq!(app.input_prompt.as_ref().unwrap().title, "Build mode");
+    assert!(app.pending_task_chains.is_empty());
+    app.input_prompt.as_mut().unwrap().value = String::from("fast");
+    app.submit_input_prompt();
+    assert!(app.input_prompt.is_none());
+    assert!(app.pending_debug_launch.is_none());
+    assert_eq!(app.pending_task_chains.len(), 1);
+    app.editor.cursor_row = 0;
+    let pane = app
+        .terminals
+        .iter()
+        .find(|t| t.label() == "Task: prepare")
+        .unwrap()
+        .uid();
+    assert!(app.settle_task_chains(&[(pane, String::from("echo fast"), Some(0))], &[], &[]));
+    let wait = app
+        .pending_debug_launch
+        .as_ref()
+        .expect("root starts after prepare");
+    assert_eq!(wait.command, "echo app.py 2");
+    assert!(app.pending_task_chains.is_empty());
+
+    launch_named_1424(&mut app, "Run after build");
+    app.input_prompt.as_mut().unwrap().value = String::from("other");
+    app.submit_input_prompt();
+    assert_eq!(app.pending_task_chains.len(), 1);
+    app.debug_stop_by_user();
+    assert!(app.pending_task_chains.is_empty());
+    assert!(app.pending_debug_launch.is_none());
 }
 
 /// #1424: a launch.json `inputs` workspace. "Run with args" uses
@@ -2585,11 +2996,156 @@ fn raised_exceptions_toggle_adapts_to_adapter_filters_before_and_after_init() {
     app.debug_stop();
 }
 
+/// #975: Alt+F9 works before any debug session starts, persists per workspace,
+/// carries into every new session during configuration, and BREAKPOINTS lists
+/// checkable exception filters both at rest and for the active adapter.
+#[test]
+fn raised_exceptions_can_be_toggled_before_session_persists_and_shows_in_breakpoints() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("sessions");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.session_dir = Some(store.clone());
+
+    // 1. Before any session: Alt+F9 arms raised exceptions instead of refusing,
+    //    persists to disk, and reflects in the idle BREAKPOINTS checkboxes.
+    app.debug_toggle_raised_exceptions();
+    assert_eq!(app.status, "Breaking on raised exceptions (and uncaught)");
+    assert_eq!(app.debug.exception_prefs.raised, Some(true));
+    app.set_sidebar_view(SidebarView::RunDebug);
+    let term = draw_terminal(&mut app, 112, 36);
+    let (x, y) = find_painted(&term, "Uncaught Exceptions", 0..112).expect("idle checkbox");
+    left_click(&mut app, x, y);
+    assert_eq!(app.debug.exception_prefs.uncaught, Some(false));
+    assert_eq!(app.debug.exception_prefs.raised, Some(true));
+    left_click(&mut app, x, y);
+    assert_eq!(app.debug.exception_prefs.uncaught, Some(true));
+    app.save_session_for_next_launch().unwrap();
+    assert!(
+        app.run_debug
+            .exception_filters
+            .iter()
+            .any(|f| f.id == "raised" && f.enabled),
+        "idle BREAKPOINTS must show Raised Exceptions checked"
+    );
+
+    // 2. A fresh App loading the same workspace store restores the choice and
+    //    applies it to a new debugpy session during `initialize` -> `initialized`.
+    let mut app2 = App::new(tmp.path().to_path_buf()).unwrap();
+    app2.session_dir = Some(store.clone());
+    // Launch before the background read has been polled, as a fast F5 can do.
+    app2.read_saved_session(false);
+    app2.adopt_debug_session(
+        "Python",
+        stub_emitting(&[
+            r#"{"seq":1,"type":"response","request_seq":1,"success":true,"command":"initialize","body":{"exceptionBreakpointFilters":[{"filter":"raised","label":"Raised Exceptions"},{"filter":"uncaught","label":"Uncaught Exceptions","default":true},{"filter":"userUnhandled","label":"User Uncaught Exceptions"}]}}"#,
+        ]),
+        LaunchSlot::Replace,
+    );
+    poll_until(&mut app2, |a| {
+        a.debug
+            .sessions
+            .focused()
+            .is_some_and(|s| !s.capabilities.is_null())
+    });
+    let filters = app2
+        .debug
+        .sessions
+        .focused()
+        .unwrap()
+        .exception_filters
+        .clone();
+    assert!(
+        filters.contains(&String::from("raised")) && filters.contains(&String::from("uncaught")),
+        "new session must inherit saved raised+uncaught filters: {filters:?}"
+    );
+    // BREAKPOINTS lists the adapter's real filters (including userUnhandled).
+    app2.sync_breakpoint_list();
+    assert_eq!(app2.run_debug.exception_filters.len(), 3);
+    assert!(
+        app2.run_debug
+            .exception_filters
+            .iter()
+            .any(|f| f.id == "userUnhandled" && !f.enabled)
+    );
+    // Clicking/toggling `userUnhandled` updates the live session and persists.
+    app2.set_sidebar_view(SidebarView::RunDebug);
+    app2.focus_pane(Pane::Tree);
+    app2.refresh_debug_panel();
+    draw(&mut app2, 120, 40);
+    use crate::widgets::run_debug::DebugRowKind;
+    let index = app2.run_debug.debug_rows.iter().position(|row| {
+        matches!(&row.kind, DebugRowKind::ExceptionFilter { id, .. } if id == "userUnhandled")
+    }).expect("the adapter-specific filter");
+    let y = (0..40)
+        .find(|&y| app2.run_debug.debug_row_at(y) == Some(index))
+        .unwrap();
+    let x = app2.run_debug.last_area.x + 3;
+    left_click(&mut app2, x, y);
+    assert_eq!(app2.run_debug.row_cursor, Some(index));
+    press_in_run_debug(&mut app2, KeyCode::Char(' '));
+    assert!(
+        !app2
+            .debug
+            .sessions
+            .focused()
+            .unwrap()
+            .has_exception_filter("userUnhandled")
+    );
+    press_in_run_debug(&mut app2, KeyCode::Enter);
+    assert!(
+        app2.debug
+            .sessions
+            .focused()
+            .unwrap()
+            .has_exception_filter("userUnhandled")
+    );
+    app2.save_session_for_next_launch().unwrap();
+    let reloaded =
+        crate::session_state::SessionState::load(&app2.saved_session_path().unwrap()).unwrap();
+    assert_eq!(
+        reloaded.exception_prefs.overrides.get("userUnhandled"),
+        Some(&true)
+    );
+
+    // 3. A second session (run 2) STILL inherits `raised` + `userUnhandled`.
+    app2.adopt_debug_session(
+        "Python 2",
+        stub_emitting(&[
+            r#"{"seq":1,"type":"response","request_seq":1,"success":true,"command":"initialize","body":{"exceptionBreakpointFilters":[{"filter":"raised","label":"Raised Exceptions"},{"filter":"uncaught","label":"Uncaught Exceptions","default":true},{"filter":"userUnhandled","label":"User Uncaught Exceptions"}]}}"#,
+        ]),
+        LaunchSlot::Replace,
+    );
+    poll_until(&mut app2, |a| {
+        a.debug
+            .sessions
+            .focused()
+            .is_some_and(|s| !s.capabilities.is_null())
+    });
+    let run2 = app2
+        .debug
+        .sessions
+        .focused()
+        .unwrap()
+        .exception_filters
+        .clone();
+    assert!(
+        run2.contains(&String::from("raised"))
+            && run2.contains(&String::from("uncaught"))
+            && run2.contains(&String::from("userUnhandled")),
+        "run 2 must preserve all saved exception filters: {run2:?}"
+    );
+}
+
 /// #1421: expensive scopes start collapsed and toggle open/closed on click,
 /// cheap scopes stay open without chevrons, and two expensive scopes sharing a
 /// name toggle independently by index.
 #[test]
 fn expensive_scopes_toggle_independently_while_cheap_scopes_stay_open() {
+    // initialize and launch use 1 and 2, then the stop asks for the stack
+    // and threads. Only the scopes response to that frame's request (5)
+    // belongs in the panel.
+    const STACK: &str = r#"{"seq":2,"type":"response","request_seq":3,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":7,"name":"work"}]}}"#;
+    const STALE: &str = r#"{"seq":4,"type":"response","request_seq":9,"success":true,"command":"scopes","body":{"scopes":[]}}"#;
     use crate::widgets::run_debug::DebugRowKind;
     let tmp = tempfile::tempdir().unwrap();
 
@@ -2599,7 +3155,9 @@ fn expensive_scopes_toggle_independently_while_cheap_scopes_stay_open() {
         "Node",
         stub_emitting(&[
             STOPPED_EVENT,
-            r#"{"seq":2,"type":"response","request_seq":9,"success":true,"command":"scopes","body":{"scopes":[{"name":"Local: work","variablesReference":10,"expensive":false},{"name":"Global","variablesReference":20,"expensive":true}]}}"#,
+            STACK,
+            r#"{"seq":3,"type":"response","request_seq":5,"success":true,"command":"scopes","body":{"scopes":[{"name":"Local: work","variablesReference":10,"expensive":false},{"name":"Global","variablesReference":20,"expensive":true}]}}"#,
+            STALE,
         ]),
     );
     poll_until(&mut app, |a| {
@@ -2666,7 +3224,9 @@ fn expensive_scopes_toggle_independently_while_cheap_scopes_stay_open() {
         "Node",
         stub_emitting(&[
             STOPPED_EVENT,
-            r#"{"seq":2,"type":"response","request_seq":9,"success":true,"command":"scopes","body":{"scopes":[{"name":"Global","variablesReference":20,"expensive":true},{"name":"Global","variablesReference":30,"expensive":true}]}}"#,
+            STACK,
+            r#"{"seq":3,"type":"response","request_seq":5,"success":true,"command":"scopes","body":{"scopes":[{"name":"Global","variablesReference":20,"expensive":true},{"name":"Global","variablesReference":30,"expensive":true}]}}"#,
+            STALE,
         ]),
     );
     poll_until(&mut app, |a| {
@@ -2729,7 +3289,7 @@ while True:
         break
     c = req["command"]
     if c == "initialize":
-        reply(req, {{"supportsClipboardContext": CLIP}})
+        reply(req, {{"supportsClipboardContext": CLIP,"supportsCompletionsRequest": True}})
         send({{"type": "event", "event": "initialized"}})
     elif c == "configurationDone":
         reply(req)
@@ -2745,6 +3305,12 @@ while True:
     elif c == "variables":
         reply(req, {{"variables": [{{"name": "payload", "value": "'{{\"user\": \"ada\"...", "type": "str",
             "variablesReference": 0, "evaluateName": "payload"}}]}})
+    elif c == "completions":
+        args = req["arguments"]
+        assert args["frameId"] == 11 and args["column"] == 3 and args["text"] == "it"
+        reply(req, {{"targets": [
+            {{"label": "items", "start": 1, "length": 2, "sortText": "b"}},
+            {{"label": "item", "start": 1, "length": 2, "sortText": "a"}}]}})
     elif c == "evaluate":
         ctx = req["arguments"].get("context")
         expr = req["arguments"].get("expression")
@@ -2822,6 +3388,767 @@ fn run_debug_menu_entry(app: &mut App, idx: usize, label: &str) {
         .1;
     let root = app.tree.root.clone();
     app.dispatch_menu_action(action, root);
+}
+
+/// #1422: Tab asks about the selected frame and caret. Accepting an item
+/// edits the draft. Late answers and Escape must leave it alone.
+#[test]
+fn debug_repl_completion_picker_accepts_by_key_or_click_and_discards_late_replies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(mut app) = app_paused_with_a_payload(tmp.path(), false) else {
+        return;
+    };
+    app.show_tree = true;
+    app.set_sidebar_view(SidebarView::RunDebug);
+    app.focus_pane(Pane::Tree);
+    app.refresh_debug_panel();
+    let open = |app: &mut App| {
+        app.run_debug.clear_repl();
+        app.handle_paste("it");
+        press_in_run_debug(app, KeyCode::Tab);
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(2),
+            "completion list",
+            || {
+                app.poll_dap();
+                draw_screen(app, 120, 32).contains("COMPLETIONS  1/2")
+            },
+        );
+    };
+    open(&mut app);
+    press_in_run_debug(&mut app, KeyCode::Down);
+    assert!(draw_screen(&mut app, 120, 32).contains("› items"));
+    press_in_run_debug(&mut app, KeyCode::Enter);
+    assert_eq!(app.run_debug.repl_input, "items");
+    assert!(app.debug.console.is_empty());
+    open(&mut app);
+    let y = draw_screen(&mut app, 120, 32)
+        .lines()
+        .position(|line| line.contains("› item"))
+        .unwrap();
+    let x = app.run_debug.last_area.x + 4;
+    left_click(&mut app, x, y as u16);
+    assert_eq!(app.run_debug.repl_input, "item");
+    open(&mut app);
+    press_in_run_debug(&mut app, KeyCode::Esc);
+    assert_eq!(app.sidebar_view, SidebarView::RunDebug);
+    assert_eq!(app.run_debug.repl_input, "it");
+    press_in_run_debug(&mut app, KeyCode::Tab);
+    press_in_run_debug(&mut app, KeyCode::Char('x'));
+    app.debug
+        .sessions
+        .focused_mut()
+        .unwrap()
+        .evaluate("barrier", "repl");
+    poll_until(&mut app, |a| {
+        a.debug.console.iter().any(|l| l.text.contains("barrier"))
+    });
+    assert!(app.debug.console.iter().any(|l| l.text.contains("barrier")));
+    assert!(!draw_screen(&mut app, 120, 32).contains("COMPLETIONS"));
+    assert_eq!(app.run_debug.repl_input, "itx");
+    app.debug_stop();
+}
+
+/// Recalled input keeps an unsent draft and its caret. Bracketed and
+/// clipboard pastes edit the same prompt without evaluating anything.
+#[test]
+fn debug_repl_history_paste_and_caret_share_the_live_prompt() {
+    let (_tmp, mut app, _term, log) = debug_toolbar_app(true);
+    app.focus_pane(Pane::Tree);
+    for expr in ["a", "a", "b"] {
+        app.handle_paste(expr);
+        press_in_run_debug(&mut app, KeyCode::Enter);
+    }
+    for code in [
+        KeyCode::Char('a'),
+        KeyCode::Char('b'),
+        KeyCode::Left,
+        KeyCode::Char('X'),
+    ] {
+        press_in_run_debug(&mut app, code);
+    }
+    assert_eq!(app.run_debug.repl_input, "aXb");
+    for (code, text) in [
+        (KeyCode::Up, "b"),
+        (KeyCode::Up, "a"),
+        (KeyCode::Up, "a"),
+        (KeyCode::Down, "b"),
+        (KeyCode::Down, "aXb"),
+    ] {
+        press_in_run_debug(&mut app, code);
+        assert_eq!(app.run_debug.repl_input, text);
+    }
+    assert_eq!(app.run_debug.repl_caret(), 2);
+    app.handle_paste("📦\r\n\t漢");
+    assert_eq!(app.run_debug.repl_input, "aX📦\n\t漢b");
+    // The test terminal stores a blank continuation cell after a wide glyph.
+    let screen = draw_screen(&mut app, 120, 32);
+    assert!(
+        screen
+            .lines()
+            .any(|s| s.replace(' ', "").contains("aX📦↵⇥漢b")),
+        "{screen}"
+    );
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.run_debug.repl_caret(), 0);
+    app.clipboard_reader = || Some(String::from("max(items)"));
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.run_debug.repl_input, "max(items)aX📦\n\t漢b");
+    app.handle_key(key(KeyCode::Char('e'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(
+        app.run_debug.repl_caret(),
+        app.run_debug.repl_input.chars().count()
+    );
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named
+        .backlog
+        .push(crate::dap::session::DapEvent::Evaluated {
+            context: "repl".into(),
+            expression: "price = 7\nprice * 3".into(),
+            result: "21".into(),
+            success: true,
+            variables_ref: 0,
+        });
+    app.poll_dap();
+    let lines: Vec<_> = app.debug.console.iter().map(|l| l.text.as_str()).collect();
+    assert!(
+        lines.ends_with(&["❯ price = 7", "  price * 3", "21"]),
+        "{lines:?}"
+    );
+    app.debug_stop();
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(2), "three requests", || {
+        std::fs::read_to_string(&log)
+            .is_ok_and(|s| s.matches("\"command\":\"evaluate\"").count() >= 3)
+    });
+    let requests = std::fs::read_to_string(log).unwrap();
+    assert_eq!(requests.matches("\"command\":\"evaluate\"").count(), 3);
+    assert!(!requests.contains("max(items)"));
+}
+
+/// #1405 review fix: clicking or activating the already-selected thread in a
+/// paused multithreaded session is a no-op and must not wipe watch references
+/// or Console Results, while switching to another thread still clears them.
+#[test]
+fn reselecting_current_thread_preserves_watch_and_console_result_handles() {
+    use crate::dap::session::{DapEvent, SessionPhase};
+    use crate::widgets::run_debug::DebugRowKind;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("requests.log");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut session = recording_member(&log);
+    session.phase = SessionPhase::Stopped;
+    session.stopped_thread = Some(1);
+    session.selected_frame = Some(10);
+    session.threads = vec![(1, String::from("Main")), (2, String::from("Worker"))];
+    app.debug.sessions.replace_with("d.py", session);
+    app.watch_exprs = vec![String::from("data")];
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("watch"),
+        expression: String::from("data"),
+        result: String::from("{'k': 1}"),
+        success: true,
+        variables_ref: 7,
+    });
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("repl"),
+        expression: String::from("obj"),
+        result: String::from("[1, 2]"),
+        success: true,
+        variables_ref: 11,
+    });
+    app.poll_dap();
+
+    let thread1_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| matches!(r.kind, DebugRowKind::Thread { id: 1, .. }))
+        .expect("thread 1 row");
+    app.debug_panel_click(thread1_idx);
+    app.refresh_debug_panel();
+    assert_eq!(app.watch_refs.get("data"), Some(&7));
+    assert_eq!(app.debug.repl_results.len(), 1);
+    assert_eq!(app.debug.repl_results[0].variables_ref, 11);
+
+    let thread2_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| matches!(r.kind, DebugRowKind::Thread { id: 2, .. }))
+        .expect("thread 2 row");
+    app.debug_panel_click(thread2_idx);
+    assert!(app.watch_refs.is_empty());
+    assert!(app.debug.repl_results.is_empty());
+    assert_eq!(
+        app.debug.sessions.focused().unwrap().stopped_thread,
+        Some(2)
+    );
+}
+
+/// #1405: an `evaluate` response with `variablesReference: 7` on a watch
+/// produces an expandable watch row with a chevron; expanding it sends
+/// `variables` for reference 7 and renders its children under the watch row;
+/// a watch with `variablesReference: 0` stays a leaf; structured REPL results
+/// expand the same way; and hovering/selecting a watch row exposes its full
+/// unclipped value.
+#[test]
+fn expandable_watch_and_repl_results_fetch_children_and_show_full_value() {
+    use crate::dap::session::{DapEvent, SessionPhase, Variable};
+    use crate::widgets::run_debug::DebugRowKind;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("requests.log");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut session = recording_member(&log);
+    session.phase = SessionPhase::Stopped;
+    session.stopped_thread = Some(1);
+    session.selected_frame = Some(10);
+    app.debug.sessions.replace_with("d.py", session);
+    app.show_tree = true;
+    app.set_sidebar_view(SidebarView::RunDebug);
+    app.focus_pane(Pane::Tree);
+
+    // Watch one structured expression (`data["users"]`) and one leaf (`n`).
+    app.watch_exprs = vec![String::from("data[\"users\"]"), String::from("n")];
+    let full_val = String::from(
+        "[{'name': 'ann', 'age': 31}, {'name': 'bob', 'age': 25}, {'name': 'cara', 'age': 29}]",
+    );
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("watch"),
+        expression: String::from("data[\"users\"]"),
+        result: full_val.clone(),
+        success: true,
+        variables_ref: 7,
+    });
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("watch"),
+        expression: String::from("n"),
+        result: String::from("2"),
+        success: true,
+        variables_ref: 0,
+    });
+    // Also evaluate a structured REPL expression in the Debug Console.
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("repl"),
+        expression: String::from("data"),
+        result: String::from("{'users': [...], 'n': 2}"),
+        success: true,
+        variables_ref: 11,
+    });
+    app.poll_dap();
+
+    let watch_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                &r.kind,
+                DebugRowKind::Watch {
+                    expression,
+                    reference: 7,
+                    expandable: true,
+                    expanded: false,
+                    ..
+                } if expression == "data[\"users\"]"
+            )
+        })
+        .expect("structured watch row must be marked expandable with reference 7");
+
+    assert!(
+        app.run_debug.debug_rows.iter().any(|r| {
+            matches!(
+                &r.kind,
+                DebugRowKind::Watch {
+                    expression,
+                    reference: 0,
+                    expandable: false,
+                    expanded: false,
+                    ..
+                } if expression == "n"
+            )
+        }),
+        "watch with variablesReference: 0 must stay a leaf"
+    );
+
+    let repl_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                &r.kind,
+                DebugRowKind::ReplResult {
+                    expression,
+                    reference: 11,
+                    expanded: false,
+                    ..
+                } if expression == "data"
+            )
+        })
+        .expect("structured REPL result must appear as expandable row");
+
+    assert!(repl_idx > watch_idx);
+    // Draw in a narrow sidebar so the watch value clips, and verify the hover
+    // tooltip surfaces the full unclipped value.
+    let screen = draw_screen(&mut app, 100, 30);
+    assert!(
+        screen.contains("▸ data[\"users\"] ="),
+        "expandable watch row must render a chevron:\n{screen}"
+    );
+    assert!(
+        screen.contains("▸ ❯ data ="),
+        "expandable REPL row must render a chevron:\n{screen}"
+    );
+    let watch_y = (0..30)
+        .find(|&y| app.run_debug.debug_row_at(y) == Some(watch_idx))
+        .expect("watch row is drawn");
+    let tip = app.ui_tooltip_text_at(app.run_debug.last_area.x + 4, watch_y);
+    assert_eq!(
+        tip.as_deref(),
+        Some(format!("data[\"users\"] = {full_val}").as_str()),
+        "hovering a clipped watch row must show its full value in a tooltip"
+    );
+
+    // While the pointer rests on this row, a new result must replace its
+    // tooltip, even though neither the expression nor its position changed.
+    use crossterm::event::MouseEventKind;
+    let x = app.run_debug.last_area.x + 4;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: x,
+        row: watch_y,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.poll_ui_tooltip();
+    app.ui_tooltip = Some(crate::widgets::hover_popup::HoverPopup::new_compact(
+        app.ui_tooltip_label.as_deref().unwrap().to_string(),
+        (x, watch_y),
+    ));
+    let users = String::from("data[\"users\"]");
+    app.watch_vals.insert(users.clone(), ("[new]".into(), true));
+    app.refresh_debug_panel();
+    draw(&mut app, 100, 30);
+    assert!(app.poll_ui_tooltip());
+    assert_eq!(
+        app.ui_tooltip_label.as_deref(),
+        Some("data[\"users\"] = [new]")
+    );
+    app.watch_vals.insert(users, (full_val.clone(), true));
+    app.refresh_debug_panel();
+    draw(&mut app, 100, 30);
+    // Expanding the watch row sends `variables` for reference 7 and selects its full value.
+    app.run_debug.row_cursor = Some(watch_idx);
+    press_in_run_debug(&mut app, KeyCode::Enter);
+    assert_eq!(app.status, format!("data[\"users\"] = {full_val}"));
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named.backlog.push(DapEvent::Evaluated {
+        context: "watch".into(),
+        expression: "data[\"users\"]".into(),
+        result: "[updated]".into(),
+        success: true,
+        variables_ref: 7,
+    });
+    app.poll_dap();
+    assert_eq!(app.status, "data[\"users\"] = [updated]");
+    // Also expand the REPL result row (reference 11).
+    let repl_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| matches!(&r.kind, DebugRowKind::ReplResult { reference: 11, .. }))
+        .unwrap();
+    app.debug_panel_click(repl_idx);
+
+    // Populate returned children for refs 7 and 11 and refresh: both render
+    // variable child rows directly underneath their parent rows.
+    if let Some(session) = app.debug.sessions.focused_mut() {
+        session.variables.insert(
+            7,
+            vec![
+                Variable {
+                    name: String::from("0"),
+                    value: String::from("{'name': 'ann', 'age': 31}"),
+                    type_name: String::from("dict"),
+                    variables_ref: 8,
+                    evaluate_name: Some(String::from("data[\"users\"][0]")),
+                },
+                Variable {
+                    name: String::from("1"),
+                    value: String::from("{'name': 'bob', 'age': 25}"),
+                    type_name: String::from("dict"),
+                    variables_ref: 9,
+                    evaluate_name: Some(String::from("data[\"users\"][1]")),
+                },
+            ],
+        );
+        session.variables.insert(
+            11,
+            vec![Variable {
+                name: String::from("'n'"),
+                value: String::from("2"),
+                type_name: String::from("int"),
+                variables_ref: 0,
+                evaluate_name: Some(String::from("data['n']")),
+            }],
+        );
+    }
+    app.refresh_debug_panel();
+
+    let watch_pos = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                &r.kind,
+                DebugRowKind::Watch {
+                    reference: 7,
+                    expanded: true,
+                    ..
+                }
+            )
+        })
+        .expect("watch row stays marked expanded");
+    assert!(
+        matches!(
+            &app.run_debug.debug_rows[watch_pos + 1].kind,
+            DebugRowKind::Variable { name, reference: 8, expandable: true, .. } if name == "0"
+        ),
+        "first watch child must render directly under the expanded watch row"
+    );
+    assert!(
+        matches!(
+            &app.run_debug.debug_rows[watch_pos + 2].kind,
+            DebugRowKind::Variable { name, reference: 9, expandable: true, .. } if name == "1"
+        ),
+        "second watch child must render under the expanded watch row"
+    );
+
+    let repl_pos = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                &r.kind,
+                DebugRowKind::ReplResult {
+                    reference: 11,
+                    expanded: true,
+                    ..
+                }
+            )
+        })
+        .expect("REPL result row stays marked expanded");
+    assert!(
+        matches!(
+            &app.run_debug.debug_rows[repl_pos + 1].kind,
+            DebugRowKind::Variable { name, value, .. } if name == "'n'" && value == "2"
+        ),
+        "REPL result child must render directly under the expanded REPL row"
+    );
+
+    assert!(
+        matches!(
+            &app.debug_row_menu(repl_pos)[0].1,
+            MenuAction::CopyDebugValue {
+                expression: None,
+                ..
+            }
+        ),
+        "copying a result must never repeat the command"
+    );
+    // A debugger can return the same object again as one of its own
+    // descendants. Show the back edge once, without recursing through it.
+    app.debug.sessions.focused_mut().unwrap().variables.insert(
+        8,
+        vec![Variable {
+            name: "owner".into(),
+            value: "[...]".into(),
+            type_name: "list".into(),
+            variables_ref: 7,
+            evaluate_name: None,
+        }],
+    );
+    app.debug.expanded.extend([7, 8]);
+    app.refresh_debug_panel();
+    let back_edge = debug_row_index(&app, "owner").unwrap();
+    assert!(matches!(
+        &app.run_debug.debug_rows[back_edge].kind,
+        DebugRowKind::Variable {
+            parent_ref: 8,
+            expandable: false,
+            ..
+        }
+    ));
+    assert!(app.run_debug.debug_rows.len() < 30);
+
+    // The next stop uses different ids. An open watch reopens and asks
+    // for the new children, the old console result disappears.
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named.backlog.push(DapEvent::Continued);
+    named.backlog.push(DapEvent::Stopped {
+        thread_id: 1,
+        reason: "step".into(),
+    });
+    named.backlog.push(DapEvent::Evaluated {
+        context: "watch".into(),
+        expression: "data[\"users\"]".into(),
+        result: "[{}]".into(),
+        success: true,
+        variables_ref: 17,
+    });
+    app.poll_dap();
+    assert!(app.debug.repl_results.is_empty());
+    assert!(app.debug.expanded.is_empty());
+    assert!(app.run_debug.debug_rows.iter().any(|r| matches!(
+        r.kind,
+        DebugRowKind::Watch {
+            reference: 17,
+            expanded: true,
+            ..
+        }
+    )));
+    app.remove_watch_expression(0);
+    assert!(app.watch_expanded.is_empty() && app.watch_refs.is_empty());
+    // Stop the session so the recording adapter flushes stdin, then confirm
+    // `variables` requests were sent for both references 7 and 11.
+    app.debug_stop();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(2),
+        "adapter log contains variables requests for watch refs 7 and 17 and REPL ref 11",
+        || {
+            std::fs::read_to_string(&log)
+                .map(|w| {
+                    w.contains("\"command\":\"variables\"")
+                        && w.contains("\"variablesReference\":7")
+                        && w.contains("\"variablesReference\":11")
+                        && w.contains("\"variablesReference\":17")
+                })
+                .unwrap_or(false)
+        },
+    );
+}
+
+/// #976: the console and both assignment requests update the same stopped
+/// frame. Count watch evaluations as well, since a watch can have side effects.
+#[test]
+fn debug_repl_evaluation_refreshes_variables_and_set_variable_updates_row() {
+    if !has_python3() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("work.py");
+    std::fs::write(&script, "total = 1\nprint(total)\n").unwrap();
+    let log = tmp.path().join("requests.jsonl");
+    let adapter = tmp.path().join("fake.py");
+    std::fs::write(
+        &adapter,
+        r#"import json, sys
+total = "1"
+seq = 0
+def send(**msg):
+    global seq
+    seq += 1
+    raw = json.dumps(dict(seq=seq, **msg)).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode() + raw)
+    sys.stdout.buffer.flush()
+while True:
+    header = sys.stdin.buffer.readline()
+    if not header:
+        break
+    length = int(header.split(b":")[1])
+    while sys.stdin.buffer.readline().strip():
+        pass
+    req = json.loads(sys.stdin.buffer.read(length))
+    with open(sys.argv[1], "a") as f:
+        f.write(json.dumps(req) + "\n")
+    cmd = req["command"]
+    args = req.get("arguments", {})
+    body = {}
+    ok = True
+    if cmd == "initialize":
+        body = dict(supportsSetVariable=True, supportsSetExpression=True)
+    elif cmd == "threads":
+        body = dict(threads=[dict(id=1, name="main")])
+    elif cmd == "stackTrace":
+        body = dict(stackFrames=[dict(id=10, name="work", line=2, source=dict(path=sys.argv[2]))])
+    elif cmd == "scopes":
+        body = dict(scopes=[dict(name="Locals", variablesReference=100)])
+    elif cmd == "variables":
+        body = dict(variables=[dict(name="total", value=total, type="int",
+                                    variablesReference=0, evaluateName="obj.total")])
+    elif cmd == "evaluate":
+        if args["context"] == "repl" and args["expression"] == "total = 100":
+            total = "100"
+        body = dict(result=str(int(total) * 10) if args["context"] == "watch" else "")
+    elif cmd in ("setVariable", "setExpression"):
+        ok = args["value"].isdigit()
+        if ok:
+            total = args["value"]
+            body = dict(value=total, type="int", variablesReference=0)
+    send(type="response", request_seq=req["seq"], success=ok, command=cmd, body=body,
+         message="" if ok else "integer required")
+    if cmd == "initialize":
+        send(type="event", event="initialized")
+    elif cmd == "configurationDone":
+        send(type="event", event="stopped", body=dict(reason="breakpoint", threadId=1))
+    elif cmd == "disconnect":
+        break
+"#,
+    )
+    .unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(app.open_file_at_launch(&script));
+    let session = crate::dap::session::DapSession::launch_with(
+        "python3",
+        &[
+            adapter.display().to_string(),
+            log.display().to_string(),
+            script.display().to_string(),
+        ],
+        tmp.path(),
+        serde_json::json!({"type": "request", "command": "launch", "arguments": {}}),
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    app.adopt_debug_session("Fake", session, LaunchSlot::Replace);
+    app.add_watch_expression(String::from("total * 10"));
+    app.inline_values_enabled = true;
+    let check = |app: &mut App, value: &str| {
+        let watch = format!("{value}0");
+        let ready = |a: &App| {
+            a.debug
+                .sessions
+                .focused()
+                .and_then(|s| s.lookup_local("total"))
+                .is_some_and(|v| v.value == value)
+                && a.watch_vals.get("total * 10") == Some(&(watch.clone(), true))
+                && a.editor.inline_values.get(&1) == Some(&format!("total = {value}"))
+        };
+        poll_until(app, ready);
+        assert!(
+            ready(app),
+            "expected {value}, watches {:?}, inline {:?}",
+            app.watch_vals,
+            app.editor.inline_values
+        );
+    };
+    check(&mut app, "1");
+    app.run_debug.repl_input = String::from("total = 100");
+    app.debug_repl_submit();
+    check(&mut app, "100");
+
+    let idx = debug_row_index(&app, "total").unwrap();
+    run_debug_menu_entry(&mut app, idx, "Set Value");
+    let prompt = app.input_prompt.as_mut().unwrap();
+    assert_eq!(prompt.value, "100");
+    prompt.value = String::from("250");
+    app.submit_input_prompt();
+    check(&mut app, "250");
+
+    app.sidebar_view = SidebarView::RunDebug;
+    app.show_tree = true;
+    app.focus_pane(Pane::Tree);
+    app.run_debug.row_cursor = Some(idx);
+    app.debug.sessions.focused_mut().unwrap().capabilities["supportsSetVariable"] = false.into();
+    press_in_run_debug(&mut app, KeyCode::F(2));
+    app.input_prompt.as_mut().unwrap().value = String::from("bad");
+    app.submit_input_prompt();
+    poll_until(&mut app, |a| a.status.contains("integer required"));
+    assert!(app.status.contains("integer required"), "{}", app.status);
+    check(&mut app, "250");
+    press_in_run_debug(&mut app, KeyCode::Enter);
+    app.input_prompt.as_mut().unwrap().value = String::from("90");
+    app.submit_input_prompt();
+    check(&mut app, "90");
+    let requests: Vec<serde_json::Value> = std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let writes: Vec<_> = requests
+        .iter()
+        .filter(|r| matches!(r["command"].as_str(), Some("setVariable" | "setExpression")))
+        .collect();
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[0]["command"], "setVariable");
+    assert_eq!(
+        writes[0]["arguments"],
+        serde_json::json!({"name":"total","variablesReference":100,"value":"250"})
+    );
+    assert_eq!(writes[2]["command"], "setExpression");
+    assert_eq!(
+        writes[2]["arguments"],
+        serde_json::json!({"expression":"obj.total","frameId":10,"value":"90"})
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["arguments"]["context"] == "watch")
+            .count(),
+        4
+    );
+    app.debug_stop();
+}
+
+/// A prompt left open across a step cannot assign to reused ids. Without
+/// capabilities neither the menu nor F2 offers a write.
+#[test]
+fn set_debug_variable_rejects_unsupported_and_stale_targets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(mut app) = app_paused_with_a_payload(tmp.path(), false) else {
+        return;
+    };
+    let idx = debug_row_index(&app, "payload").unwrap();
+    assert!(!debug_menu_labels(&app.debug_row_menu(idx)).contains(&"Set Value"));
+    app.sidebar_view = SidebarView::RunDebug;
+    app.show_tree = true;
+    app.focus_pane(Pane::Tree);
+    app.run_debug.row_cursor = Some(idx);
+    press_in_run_debug(&mut app, KeyCode::F(2));
+    assert!(app.input_prompt.is_none());
+    let session = app.debug.sessions.focused_mut().unwrap();
+    session.capabilities = serde_json::Value::Null;
+    assert!(
+        session
+            .variable_target(5, "payload", Some("payload"))
+            .is_none()
+    );
+    session.capabilities["supportsSetExpression"] = true.into();
+    assert!(session.variable_target(5, "payload", None).is_none());
+    run_debug_menu_entry(&mut app, idx, "Set Value");
+    app.input_prompt.as_mut().unwrap().value = "42".into();
+    app.debug.sessions.focused_mut().unwrap().load_frame(11);
+    poll_until(&mut app, |a| {
+        a.debug
+            .sessions
+            .focused()
+            .unwrap()
+            .lookup_local("payload")
+            .is_some()
+    });
+    assert!(
+        app.debug
+            .sessions
+            .focused()
+            .unwrap()
+            .lookup_local("payload")
+            .is_some()
+    );
+    app.submit_input_prompt();
+    assert!(
+        app.status.contains("Could not set payload"),
+        "{}",
+        app.status
+    );
+    app.debug_stop();
 }
 
 /// #1546: variable, watch, and frame context menus copy full values via the
@@ -2965,6 +4292,7 @@ fn debug_row_menus_without_clipboard_support_or_evaluate_name() {
         DebugRow {
             indent: 2,
             kind: DebugRowKind::Variable {
+                parent_ref: 1,
                 reference: 0,
                 expandable: false,
                 expanded: false,
@@ -3328,6 +4656,72 @@ fn exception_info_names_exception_while_stopped_and_ignores_late_answer_after_co
     assert!(!feedback.contains("KeyError"), "feedback: {feedback}");
 }
 
+/// #1403: both kinds of rejection keep the original stop. The menu
+/// uses its clicked line even if the caret is somewhere else, and an
+/// action left over from an old stop is harmless.
+#[test]
+fn jump_to_cursor_moves_the_marker_only_after_the_adapter_stops() {
+    use crate::widgets::command_palette::Command;
+    if !has_python3() {
+        return;
+    }
+    let (tmp, src, _, session) = crate::dap::session::tests::goto_targets_session(true, false);
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(app.open_file_at_launch(&src));
+    app.focus_pane(Pane::Editor);
+    let title = "Debug: Jump to Cursor";
+    assert!(!run_palette_row_titled(&mut app, title));
+    app.run_command(Command::DebugJumpToCursor);
+    assert_eq!(app.status, "Jump to Cursor: no debug session");
+    app.debug.sessions.push("app.py", session);
+    let start = (src.clone(), 1);
+    poll_until(&mut app, |a| a.editor.stop_line.as_ref() == Some(&start));
+    assert_eq!(app.editor.stop_line.as_ref(), Some(&start));
+
+    app.editor.cursor_row = 4;
+    assert!(run_palette_row_titled(&mut app, title));
+    poll_until(&mut app, |a| a.status == "Can't jump to line 5");
+    assert_eq!(app.status, "Can't jump to line 5");
+    assert_eq!(app.editor.stop_line.as_ref(), Some(&start));
+
+    app.editor.cursor_row = 5;
+    app.handle_key(key(
+        KeyCode::F(10),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    poll_until(&mut app, |a| a.status == "Can't jump to line 6");
+    assert_eq!(app.status, "Can't jump to line 6");
+    assert_eq!(app.editor.stop_line.as_ref(), Some(&start));
+
+    app.open_text_menu(6, 0, (10, 10));
+    let menu = app.context_menu.take().unwrap();
+    assert!(menu_action_of(&menu.items, "Run to Cursor").is_some());
+    let action = menu_action_of(&menu.items, "Jump to Cursor")
+        .unwrap()
+        .clone();
+    app.dispatch_menu_action(action.clone(), src.clone());
+    let jumped = (src.clone(), 7);
+    poll_until(&mut app, |a| a.editor.stop_line.as_ref() == Some(&jumped));
+    assert_eq!(app.editor.stop_line.as_ref(), Some(&jumped));
+    assert_eq!(app.run_debug.feedback.as_deref(), Some("Paused (goto)"));
+    app.dispatch_menu_action(action, src.clone());
+    assert!(app.status.contains("paused frame changed"));
+
+    app.debug.sessions.focused_mut().unwrap().capabilities = serde_json::json!({});
+    app.open_text_menu(6, 0, (10, 10));
+    let menu = app.context_menu.take().unwrap();
+    assert!(menu_action_of(&menu.items, "Run to Cursor").is_some());
+    assert!(menu_action_of(&menu.items, "Jump to Cursor").is_none());
+    assert!(!run_palette_row_titled(&mut app, title));
+    app.run_command(Command::DebugJumpToCursor);
+    assert_eq!(
+        app.status,
+        "Jump to Cursor is not supported by this debugger"
+    );
+    app.debug_stop();
+}
+
 /// #1543, #611: Continue/Step/Step Into Target commands are listed & bindable;
 /// Continue and Run to Cursor report cleanly with no session; paused Step Out
 /// sends `stepOut`, and Step Into Target opens a picker for multiple calls and
@@ -3391,11 +4785,14 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     assert!(run_palette_row_titled(&mut app, "Debug: Step Out"));
     assert!(sent("\"command\":\"stepOut\""));
 
-    app.offer_step_in_targets(vec![
-        (1, String::from("load('data.csv')")),
-        (2, String::from("scale(2)")),
-        (3, String::from("transform(...)")),
-    ]);
+    app.offer_step_in_targets(
+        vec![
+            (1, String::from("load('data.csv')")),
+            (2, String::from("scale(2)")),
+            (3, String::from("transform(...)")),
+        ],
+        0,
+    );
     let picker = app
         .list_picker
         .as_ref()
@@ -3414,9 +4811,13 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     );
 
     // One target or zero targets step immediately without opening a picker.
-    app.offer_step_in_targets(vec![(9, String::from("only()"))]);
+    app.offer_step_in_targets(vec![(9, String::from("only()"))], 0);
     assert!(app.list_picker.is_none());
-    app.offer_step_in_targets(Vec::new());
+    app.offer_step_in_targets(Vec::new(), 0);
+    assert!(app.list_picker.is_none());
+    // A reply tagged with a superseded inspection never steps or opens a picker.
+    app.offer_step_in_targets(vec![(11, String::from("stale()"))], 999);
+    app.offer_step_in_targets(Vec::new(), 999);
     assert!(app.list_picker.is_none());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut text = String::new();
@@ -3429,6 +4830,7 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     }
     app.debug_stop();
     assert!(text.contains("\"targetId\":9"), "{text}");
+    assert!(!text.contains("\"targetId\":11"), "{text}");
     assert_eq!(text.matches("\"command\":\"stepIn\"").count(), 3, "{text}");
 }
 
@@ -3477,7 +4879,10 @@ fn breakpoints_list_orders_jumps_removes_and_handles_burst_clicks() {
         app.editor.breakpoints[&a].contains(&1),
         "only that one goes"
     );
-    assert!(!app.editor.breakpoint_conditions[&a].contains_key(&3));
+    assert!(
+        !app.editor.breakpoint_conditions.contains_key(&a),
+        "removing the last condition also removes its empty map"
+    );
     assert_eq!(app.run_debug.breakpoints.len(), 2, "the list follows");
 
     // Two `✕` clicks in one burst remove the two drawn rows, not a shifted row.
@@ -3517,9 +4922,7 @@ fn resolved_attach(json: &str) -> crate::dap::configs::ResolvedConfig {
         .expect("one config");
     let ctx = crate::dap::configs::SubstCtx {
         workspace_folder: tmp.path().to_path_buf(),
-        file: None,
-        inputs: Default::default(),
-        folders: Vec::new(),
+        ..Default::default()
     };
     crate::dap::configs::resolve(&cfg, &ctx).expect("resolves")
 }
@@ -4448,42 +5851,75 @@ fn f5_names_a_project_python_older_than_3_14() {
     );
 }
 
-/// #864 against a real debugpy: Debug Test at Cursor runs pytest under
-/// the venv nearest the test file, as F5 and Live Run pick it, not only a
-/// workspace-root `.venv`. The only venv here is `svc/venv`, holding a
-/// stand-in `pytest` module that records `sys.prefix`; the root-only lookup
-/// ran a `python3` without it.
-/// Needs `~/.croft/debug-venv` and a `python3` with `venv`.
-#[test]
-#[ignore = "requires ~/.croft/debug-venv (uv + debugpy)"]
-fn debug_test_at_cursor_runs_pytest_under_the_nearest_venv() {
+/// Run a minimal pytest module against the active file. Put the stop inside
+/// the user's test because debugpy can exclude site-packages under justMyCode. The
+/// breakpoint is restored from a closed tab (#1049).
+fn debug_pytest_prefix(select_external: bool) -> String {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    std::fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("project");
     let svc = root.join("svc");
     std::fs::create_dir_all(&svc).unwrap();
-    let site = real_venv(&svc.join("venv"));
+    std::fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
+    let local = real_venv(&svc.join("venv"));
+    let external = base.join("shared env");
+    let site = if select_external {
+        real_venv(&external)
+    } else {
+        local
+    };
     let pytest = site.join("pytest");
     std::fs::create_dir_all(&pytest).unwrap();
     std::fs::write(pytest.join("__init__.py"), "").unwrap();
     let main = pytest.join("__main__.py");
-    std::fs::write(&main, "import sys\nprefix = sys.prefix\nprint(prefix)\n").unwrap();
+    // justMyCode skips the venv's site-packages. Stop in the user's
+    // project, exactly where a real test or one of its helpers lives.
+    std::fs::write(
+        &main,
+        "import runpy\nrunpy.run_path('svc/check_prefix.py')\n",
+    )
+    .unwrap();
+    let helper = svc.join("check_prefix.py");
+    std::fs::write(&helper, "import sys\nprefix = sys.prefix\nprint(prefix)\n").unwrap();
     let test = svc.join("test_app.py");
     std::fs::write(&test, "def test_prefix():\n    assert True\n").unwrap();
+    let mut initial = App::new(root.clone()).unwrap();
+    initial.editor.open_pinned(&helper).unwrap();
+    initial.debug_toggle_breakpoint_line(3);
+    initial.editor.close_tab(0);
+    initial.settle_bookmarks();
+    let state = initial.capture_session_state();
+    drop(initial);
     let mut app = App::new(root.clone()).unwrap();
+    if select_external {
+        crate::python_env::set_workspace_explicit(&root, Some(external.join("bin/python")));
+    }
+    let _ = app.apply_session_state(&state);
     app.editor.open(&test).unwrap();
     app.editor.cursor_row = 1;
-    app.editor
-        .breakpoints
-        .entry(main.clone())
-        .or_default()
-        .insert(3);
+    assert!(!app.editor.breakpoints.contains_key(&helper));
     app.debug_test_at_cursor();
     let prefix = debug_until_local(&mut app, "prefix", 90);
     let status = app.status.clone();
     app.debug_stop();
-    let prefix = prefix.unwrap_or_else(|| panic!("no stop in pytest; status {status:?}"));
+    crate::python_env::clear_workspace(&root);
+    prefix.unwrap_or_else(|| panic!("no stop in pytest; status {status:?}"))
+}
+
+/// #864: Debug Test at Cursor finds the venv nearest the test file.
+#[test]
+#[ignore = "requires ~/.croft/debug-venv (uv + debugpy)"]
+fn debug_test_at_cursor_runs_pytest_under_the_nearest_venv() {
+    let prefix = debug_pytest_prefix(false);
     assert!(prefix.contains("svc/venv"), "sys.prefix {prefix}");
+}
+
+/// #1373: a workspace choice overrides the nested venv for Debug Test too.
+#[test]
+#[ignore = "requires ~/.croft/debug-venv (uv + debugpy)"]
+fn debug_test_at_cursor_runs_pytest_under_the_selected_python_interpreter() {
+    let prefix = debug_pytest_prefix(true);
+    assert!(prefix.contains("shared env"), "sys.prefix {prefix}");
 }
 
 /// #250, against a real lldb-dap: a Rust binary that needs a CLI argument
@@ -4718,6 +6154,7 @@ fn debug_console_mirrors_chunks_progress_repl_and_skips_telemetry() {
         expression: format!("describe('{tag}')"),
         result: format!("'{tag} described'"),
         success: true,
+        variables_ref: 0,
     });
     p.backlog.push(DapEvent::Evaluated {
         context: String::from("repl"),
@@ -4726,6 +6163,7 @@ fn debug_console_mirrors_chunks_progress_repl_and_skips_telemetry() {
             "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n\nKeyError: 'missing'\n",
         ),
         success: false,
+        variables_ref: 0,
     });
     app.poll_dap();
     let in_panel = app.debug.console.iter().filter(|l| l.text == wide).count();
@@ -4877,6 +6315,7 @@ fn debug_console_parses_ansi_colours_across_events_and_keeps_plain_and_repl_unst
         expression: String::from("1 + 1"),
         result: String::from("2"),
         success: true,
+        variables_ref: 0,
     });
     app.poll_dap();
     app.debug_stop();
@@ -5038,7 +6477,7 @@ fn cargo_launches_and_bare_launch_config_refusals() {
     // Single CodeLLDB cargo launch queues its build; bare lldb is refused.
     let app = launch("Debug executable 'rc'");
     assert!(
-        !app.pending_cargo_launches.is_empty() && !app.run_debug.feedback_is_error,
+        !app.pending_program_launches.is_empty() && !app.run_debug.feedback_is_error,
         "{}",
         app.status
     );
@@ -5049,7 +6488,7 @@ fn cargo_launches_and_bare_launch_config_refusals() {
         app.status
     );
     let app = launch("BareLldb");
-    assert!(app.pending_cargo_launches.is_empty());
+    assert!(app.pending_program_launches.is_empty());
     assert!(app.run_debug.feedback_is_error);
     assert!(
         app.status.contains("an lldb launch needs a \"program\""),
@@ -5064,11 +6503,18 @@ fn cargo_launches_and_bare_launch_config_refusals() {
         .find(|c| c.name == "Both")
         .unwrap();
     app.launch_compound(&compound);
-    assert_eq!(app.pending_cargo_launches.len(), 2, "{}", app.status);
+    assert_eq!(app.pending_program_launches.len(), 2, "{}", app.status);
     assert!(!app.run_debug.feedback_is_error, "{}", app.status);
     assert!(app.status.contains("building A, B"), "{}", app.status);
     app.debug_stop_by_user();
-    assert!(app.pending_cargo_launches.is_empty());
+    assert!(app.pending_program_launches.is_empty());
+
+    // Debugging a test drops a launch still building, which would replace
+    // the test's session when its build ends.
+    let mut app = launch("Debug executable 'rc'");
+    assert_eq!(app.pending_program_launches.len(), 1, "{}", app.status);
+    app.debug_named_test_now(String::from("test_adds"));
+    assert!(app.pending_program_launches.is_empty());
 }
 
 /// A CMake project whose `main.cpp` needs its include folder and a second
@@ -5310,6 +6756,7 @@ fn app_with_debug_rows(root: &Path) -> App {
     app.focus_pane(Pane::Tree);
     let row = |indent, kind| DebugRow { indent, kind };
     let variable = |name: &str| DebugRowKind::Variable {
+        parent_ref: 1,
         reference: 0,
         expandable: false,
         expanded: false,
@@ -5371,6 +6818,9 @@ fn app_with_debug_rows(root: &Path) -> App {
                 available: true,
                 changed: false,
                 pending: false,
+                reference: 0,
+                expandable: false,
+                expanded: false,
             },
         ),
         row(1, DebugRowKind::WatchAdd),
@@ -5391,6 +6841,85 @@ fn app_with_debug_rows(root: &Path) -> App {
     ];
     draw(&mut app, 120, 40);
     app
+}
+
+/// Scrolling a tall VARIABLES tree works with either the prompt or the
+/// rows focused. A rebuild must not snap the viewport back (#962).
+#[test]
+fn debug_tree_wheel_paging_drag_and_collapse() {
+    use crate::widgets::run_debug::DebugRowKind;
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_debug_rows(tmp.path());
+    assert_eq!(app.run_debug.last_scrollbar, Rect::default());
+    let rows = app.run_debug.debug_rows.clone();
+    let mut expanded = rows.clone();
+    expanded.splice(
+        5..5,
+        (0..80).map(|i| {
+            let mut row = rows[4].clone();
+            if let DebugRowKind::Variable { name, .. } = &mut row.kind {
+                *name = format!("key_{i:02}");
+            }
+            row
+        }),
+    );
+    app.run_debug.replace_rows(expanded.clone());
+    draw(&mut app, 120, 40);
+    let bar = app.run_debug.last_scrollbar;
+    assert_eq!(bar.width, 1);
+    let page = app.run_debug.last_debug_rows_shown;
+    assert_eq!(page, usize::from(bar.height));
+    assert!(page > 5 && page < 40);
+    let x = bar.x - 8;
+    let y = bar.y + 4;
+    app.run_debug.repl_input = "invoice".into();
+    press_in_run_debug(&mut app, KeyCode::PageDown);
+    assert_eq!(app.run_debug.debug_scroll, page);
+    assert_eq!(app.run_debug.row_cursor, None);
+    press_in_run_debug(&mut app, KeyCode::PageUp);
+    assert_eq!(app.run_debug.debug_scroll, 0);
+    assert_eq!(app.run_debug.repl_input, "invoice");
+
+    app.run_debug.put_row_cursor(4);
+    wheel(&mut app, MouseEventKind::ScrollDown, x, y);
+    assert_eq!(app.run_debug.debug_scroll, 3);
+    assert_eq!(app.run_debug.debug_row_at(y), Some(4), "last frame");
+    wheel(&mut app, MouseEventKind::ScrollDown, x, y);
+    app.run_debug.replace_rows(expanded.clone());
+    draw(&mut app, 120, 40);
+    assert_eq!(app.run_debug.debug_scroll, 6);
+    assert_eq!(app.run_debug.row_cursor, Some(6));
+    assert_eq!(app.run_debug.debug_row_at(y), Some(10));
+
+    let end = bar.y + bar.height - 1;
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), bar.x, end));
+    assert_eq!(app.run_debug.debug_scroll, expanded.len() - page);
+    draw(&mut app, 120, 40);
+    assert_eq!(app.run_debug.debug_row_at(end), Some(expanded.len() - 1));
+    assert_eq!(app.run_debug.debug_row_at(end + 1), None);
+    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), x, bar.y));
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, bar.y));
+    assert_eq!(app.run_debug.debug_scroll, 0);
+    assert_eq!(app.watch_exprs, ["a + b"]);
+
+    press_in_run_debug(&mut app, KeyCode::End);
+    draw(&mut app, 120, 40);
+    assert_eq!(app.run_debug.debug_scroll, expanded.len() - page);
+    wheel(&mut app, MouseEventKind::ScrollDown, x, y);
+    assert_eq!(app.run_debug.debug_scroll, expanded.len() - page);
+    wheel(&mut app, MouseEventKind::ScrollUp, x, y);
+    assert_eq!(app.run_debug.debug_scroll, expanded.len() - page - 3);
+    draw(&mut app, 120, 48);
+    assert_eq!(
+        app.run_debug.debug_scroll + app.run_debug.last_debug_rows_shown,
+        expanded.len()
+    );
+    app.run_debug.replace_rows(rows);
+    draw(&mut app, 120, 40);
+    assert_eq!(app.run_debug.debug_scroll, 0);
+    assert_eq!(app.run_debug.last_scrollbar, Rect::default());
+    assert_eq!(app.run_debug.repl_input, "invoice");
 }
 
 /// #2748: debug rows skip section headers on navigation, hand keys back on
@@ -5684,6 +7213,7 @@ fn debugger_setup_parked_launch_dropped_by_stop_debug_test_and_workspace_switch(
     assert_eq!(app.parked_setup_launches(), 1);
     let other = tempfile::tempdir().unwrap();
     app.change_workspace_root(other.path().to_path_buf());
+    app.settle_workspace_load();
     assert_eq!(app.parked_setup_launches(), 0);
 }
 
@@ -5895,6 +7425,409 @@ fn run_debug_sidebar_open_config_row_and_file_switch_refresh() {
         app.run_debug.feedback.as_deref(),
         Some("Program exited"),
         "deferred post-session sync preserves session-end feedback"
+    );
+}
+
+/// A Run request must not attach to a process or execute the wrong file
+/// after the selected configuration is deleted (#1404).
+#[test]
+fn run_without_debugging_refuses_attach_and_stale_selections() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join(".vscode")).unwrap();
+    std::fs::write(
+        root.join(".vscode/launch.json"),
+        r#"[{"name":"Remote","type":"debugpy","request":"attach","port":12345}]"#,
+    )
+    .unwrap();
+    let mut app = app_with_open_file(&root, "wrong.py", "pass\n");
+    app.selected_debug_config = Some("Remote".into());
+    let previous = app.terminals.len();
+    app.handle_key(key(KeyCode::F(5), KeyModifiers::ALT))
+        .unwrap();
+    assert!(app.status.contains("Use F5 to attach"), "{}", app.status);
+    assert!(app.debug.sessions.is_empty());
+    std::fs::remove_file(root.join(".vscode/launch.json")).unwrap();
+    assert!(run_palette_row_titled(
+        &mut app,
+        "Debug: Run Without Debugging"
+    ));
+    assert!(app.status.contains("no longer exists"), "{}", app.status);
+    assert_eq!(app.terminals.len(), previous);
+    assert!(app.selected_debug_config.is_none());
+    assert!(app.debug.sessions.is_empty());
+}
+
+/// Run Without Debugging keeps Stop and Restart on the toolbar without
+/// offering pause or step commands to a program running freely.
+#[test]
+fn run_without_debugging_toolbar_keeps_restart_and_stop_only() {
+    use crate::widgets::run_debug::DebugControl;
+    let (_tmp, mut app, _, _) = debug_toolbar_app(false);
+    app.debug.sessions.focused_mut().unwrap().no_debug = true;
+    app.refresh_debug_panel();
+    let _term = draw_terminal(&mut app, 120, 32);
+    for control in DebugControl::toolbar(false) {
+        assert_eq!(
+            debug_control_cell(&app, control).is_some(),
+            matches!(control, DebugControl::Stop | DebugControl::Restart)
+        );
+    }
+    app.debug_pause();
+    assert!(app.status.contains("Pause is unavailable"));
+    app.debug_stop();
+}
+
+/// #1404: with a launch.json configuration selected, the Run button's label
+/// and action (and `Debug: Run Without Debugging`) launch the configuration
+/// with `noDebug: true` and its `args`/`env` instead of running the bare
+/// active file; with no configuration selected, the button still runs the
+/// active file; and a terminated `noDebug` session reports "Run ended"
+/// instead of "Program exited without hitting a breakpoint".
+#[test]
+fn run_without_debugging_follows_selected_config_and_falls_back_to_active_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let app_py = root.join("app.py");
+    std::fs::write(&app_py, "print('hi')\n").unwrap();
+    std::fs::create_dir_all(root.join(".vscode")).unwrap();
+    std::fs::write(
+        root.join(".vscode/tasks.json"),
+        r#"{
+            "version": "2.0.0",
+            "tasks": [{ "label": "prep", "type": "shell", "command": "echo prep" }]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".vscode/launch.json"),
+        r#"{
+            "version": "0.2.0",
+            "configurations": [{
+                "name": "App (dev)",
+                "type": "debugpy",
+                "request": "launch",
+                "program": "${workspaceFolder}/app.py",
+                "args": ["--port", "8000"],
+                "env": { "APP_MODE": "dev" },
+                "preLaunchTask": "prep",
+                "stopOnEntry": true
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let mut app = App::new(root.clone()).unwrap();
+    app.editor.open(&app_py).unwrap();
+    app.set_sidebar_view(SidebarView::RunDebug);
+    assert_eq!(app.run_debug.button_label(), "Run app.py");
+
+    // 1) No config selected -> Run button runs the active file in a terminal.
+    let panes_before = app.terminals.len();
+    app.run_debug_button_action();
+    assert!(
+        app.pending_debug_launch.is_none(),
+        "with no config selected, Run must not start a launch.json launch"
+    );
+    assert!(
+        app.terminals.len() > panes_before,
+        "with no config selected, Run must launch the active file in a terminal"
+    );
+
+    // 2) With "App (dev)" selected -> button says "Run App (dev)" and runs the
+    //    config through the launch.json pipeline with `noDebug: true`.
+    app.selected_debug_config = Some(String::from("App (dev)"));
+    app.refresh_run_debug();
+    assert_eq!(app.run_debug.button_label(), "Run App (dev)");
+
+    app.run_debug_button_action();
+    let parked = app
+        .pending_debug_launch
+        .take()
+        .expect("selected config runs through launch_debug_config and parks on preLaunchTask");
+    let crate::app::PendingLaunchStep::Resolved(rc) = parked.step else {
+        panic!("expected PendingLaunchStep::Resolved");
+    };
+    assert!(rc.no_debug, "Run Without Debugging must set no_debug");
+    assert!(
+        !rc.stop_on_entry,
+        "Run Without Debugging must override stopOnEntry"
+    );
+    assert_eq!(rc.args, ["--port", "8000"]);
+    assert_eq!(rc.env.get("APP_MODE").map(String::as_str), Some("dev"));
+    let req = crate::dap::configs::debugpy_request(&rc, std::path::Path::new("/usr/bin/python3"));
+    assert_eq!(req["arguments"]["noDebug"], true);
+    assert_eq!(
+        req["arguments"]["args"],
+        serde_json::json!(["--port", "8000"])
+    );
+    assert_eq!(req["arguments"]["env"]["APP_MODE"], "dev");
+
+    // 3) Terminating a `noDebug` session reports "Run ended" even when editor
+    //    breakpoints are present (never "Program exited without hitting a breakpoint").
+    app.editor
+        .breakpoints
+        .entry(app_py.clone())
+        .or_default()
+        .insert(1);
+    let mut session = stub_emitting(&[r#"{"seq":1,"type":"event","event":"terminated"}"#]);
+    session.no_debug = true;
+    app.debug.sessions.replace_with("App (dev)", session);
+    poll_until(&mut app, |a| a.debug.sessions.is_empty());
+    assert_eq!(app.run_debug.feedback.as_deref(), Some("Run ended"));
+    assert_eq!(app.status, "Run ended");
+}
+
+/// #1032: a DAP `runInTerminal` reverse request spawns the debuggee in a new
+/// focused croft terminal pane with the requested cwd/env, replies with its
+/// `processId`, and accepts interactive stdin typed into that terminal.
+#[test]
+fn dap_run_in_terminal_spawns_interactive_terminal_and_replies_with_pid() {
+    let tmp = tempfile::tempdir().unwrap();
+    use crate::test_budget::await_spawned;
+    use std::time::Duration;
+    let reply_path = tmp.path().join("dap-reply.log");
+    std::fs::write(tmp.path().join("marker"), "HERE").unwrap();
+    let req_json = serde_json::json!({
+        "seq": 9,
+        "type": "request",
+        "command": "runInTerminal",
+        "arguments": {
+            "kind": "integrated",
+            "title": "Ask Debug",
+            "cwd": tmp.path().to_string_lossy(),
+            "args": [
+                "/bin/sh",
+                "-c",
+                r#"IFS= read -r name; printf 'GOT:%s:%s:%s:%s\n' "$GREETING" "$name" "$(cat marker)" "${HOME-unset}""#
+            ],
+            "env": { "GREETING": "HELLO", "HOME": null }
+        }
+    })
+    .to_string();
+    // A fake adapter records all replies in its own working directory.
+    let script = format!(
+        "printf 'Content-Length: %d\\r\\n\\r\\n%s' {} '{}'; cat > dap-reply.log",
+        req_json.len(),
+        req_json.replace('\'', "'\\''"),
+    );
+    for (background, switch_mid_poll) in [(false, false), (true, false), (true, true)] {
+        let session = crate::dap::session::DapSession::launch_with(
+            "sh",
+            &[String::from("-c"), script.clone()],
+            tmp.path(),
+            serde_json::json!({"type": "request", "command": "launch", "arguments": {"console":"integratedTerminal"}}),
+            std::collections::BTreeMap::new(),
+        )
+        .expect("fake adapter spawns");
+
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        let initial_terms = app.terminals.len();
+        app.set_bottom_panel_tab(BottomPanelTab::Problems);
+        let initial_focus = app.focus;
+        app.debug.sessions.push("Ask", session);
+        if background {
+            app.debug.sessions.push("Other", stub_member(false));
+            app.debug.sessions.focus(usize::from(!switch_mid_poll));
+        }
+        if switch_mid_poll {
+            // The second member stopped just as Ask requested a terminal.
+            let mut events = Vec::new();
+            await_spawned(Duration::from_millis(750), "a terminal request", || {
+                events.extend(app.debug.sessions.focused_mut().unwrap().poll());
+                !events.is_empty()
+            });
+            app.refocus_debug_session(1, &mut events);
+            assert_eq!(app.terminals.len(), initial_terms + 1);
+        } else {
+            await_spawned(
+                Duration::from_millis(750),
+                "the debug terminal to open",
+                || {
+                    app.poll_dap();
+                    app.terminals.len() > initial_terms
+                },
+            );
+        }
+        if background {
+            assert!(app.focus == initial_focus);
+            assert_eq!(app.bottom_panel_tab, BottomPanelTab::Problems);
+            assert_eq!(app.debug.sessions.focused_name(), Some("Other"));
+        } else {
+            assert!(app.focus == Pane::Terminal);
+            assert!(app.show_terminal);
+            assert_eq!(app.bottom_panel_tab, BottomPanelTab::Terminal);
+            assert_eq!(app.active_terminal, initial_terms);
+        }
+        let term = &mut app.terminals[initial_terms];
+        term.write_input(b"croft\r");
+        await_spawned(
+            Duration::from_millis(750),
+            "the debuggee to read stdin",
+            || term.visible_text().contains("GOT:HELLO:croft:HERE:unset"),
+        );
+        await_spawned(
+            Duration::from_millis(500),
+            "the adapter to receive the PID",
+            || {
+                std::fs::read_to_string(&reply_path)
+                    .unwrap_or_default()
+                    .contains("\"processId\"")
+            },
+        );
+        let reply = std::fs::read_to_string(&reply_path).unwrap();
+        assert!(reply.contains("\"request_seq\":9"), "{reply}");
+        assert!(reply.contains("\"success\":true"), "{reply}");
+        assert!(reply.contains("\"command\":\"runInTerminal\""), "{reply}");
+        app.debug_stop();
+        std::fs::remove_file(&reply_path).unwrap();
+    }
+}
+
+/// #1032: a program whose adapter did not end it after Stop, as when its
+/// connection broke, is ended by croft once the grace period is over.
+#[test]
+fn stopping_ends_a_terminal_program_its_adapter_left_running() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut open = |label: &str| {
+        let term =
+            PtyTerminal::new_running_with_env("cat", &[], tmp.path(), &[], Some(label.to_string()))
+                .unwrap();
+        let uid = term.uid();
+        app.terminals.push(term);
+        uid
+    };
+    let (debugged, other) = (open("debugged"), open("other"));
+    let mut session = stub_member(false);
+    session.terminal_panes.push(debugged);
+    app.debug.sessions.push("Ask", session);
+    app.debug_stop();
+    let exited = |app: &mut App, uid: u64| {
+        let term = app.terminals.iter_mut().find(|t| t.uid() == uid).unwrap();
+        term.poll_exit();
+        term.has_exited()
+    };
+    let now = std::time::Instant::now();
+    app.end_leftover_terminals(now);
+    assert!(!exited(&mut app, debugged), "the adapter gets its time");
+    app.end_leftover_terminals(now + crate::app::debugger::TERMINAL_END_GRACE);
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(750),
+        "the program to be ended",
+        || exited(&mut app, debugged),
+    );
+    assert!(!exited(&mut app, other), "no other pane is touched");
+
+    // The same when the adapter ends the session itself, for a member in the
+    // background too, and in a pane closed meanwhile (Undo Close holds it).
+    for background in [false, true] {
+        let mut ended = stub_emitting(&[r#"{"seq":1,"type":"event","event":"terminated"}"#]);
+        let left = app.terminals.pop().unwrap();
+        ended.terminal_panes.push(left.uid());
+        app.closed_terminals.push(crate::app::ClosedTerminal {
+            term: left,
+            idx: 0,
+            closed_at: std::time::Instant::now(),
+        });
+        app.debug.sessions.push("Ends", ended);
+        if background {
+            app.debug.sessions.push("Runs", stub_member(false));
+            app.debug.sessions.focus(1);
+        }
+        let members = app.debug.sessions.len();
+        poll_until(&mut app, |a| a.debug.sessions.len() < members);
+        app.end_leftover_terminals(
+            std::time::Instant::now() + crate::app::debugger::TERMINAL_END_GRACE,
+        );
+        let term = &mut app.closed_terminals.last_mut().unwrap().term;
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_millis(750),
+            "the program in the closed pane to be ended",
+            || {
+                term.poll_exit();
+                term.has_exited()
+            },
+        );
+    }
+}
+
+/// #1032: a compound's later members add their terminals without taking the
+/// keyboard from the member the debugger shows.
+#[test]
+fn a_background_members_terminal_leaves_the_focused_one_active() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let term = |label: &str| {
+        PtyTerminal::new_running_with_env("cat", &[], tmp.path(), &[], Some(label.to_string()))
+            .unwrap()
+    };
+    let before = app.terminals.len();
+    app.show_debug_terminal(term("first"), true);
+    let shown = app.active_terminal;
+    assert!(app.focus == Pane::Terminal);
+    app.show_debug_terminal(term("second"), false);
+    assert_eq!(app.terminals.len(), before + 2);
+    assert_eq!(app.active_terminal, shown);
+    assert!(app.focus == Pane::Terminal);
+}
+
+/// The macOS system adapter can launch a target but fail to attach to
+/// its own terminal launcher. Its dedicated PTY must outlive setup, get
+/// keyboard focus and close when the target exits (#1032).
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires lldb-dap (Xcode Command Line Tools) + cc"]
+fn lldb_terminal_launch_reads_stdin_and_closes_the_pane_on_exit() {
+    use crate::test_budget::await_spawned;
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("ask.c"),
+        r#"#include <stdio.h>
+int main(void) {
+    char name[64];
+    fprintf(stderr, "Enter name: ");
+    if (!fgets(name, sizeof(name), stdin)) return 1;
+    printf("Hello %s", name);
+    return 0;
+}"#,
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new("cc")
+            .args(["-g", "ask.c", "-o", "ask"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::create_dir(root.join(".vscode")).unwrap();
+    std::fs::write(root.join(".vscode/launch.json"),
+        r#"{"configurations":[{"name":"Ask","type":"lldb","program":"${workspaceFolder}/ask","terminal":"integrated"}]}"#).unwrap();
+    let mut app = App::new(root).unwrap();
+    pick_debug_row(&mut app, "Ask");
+    assert!(app.focus == Pane::Terminal, "{}", app.status);
+    let pane = app.active_terminal;
+    await_spawned(Duration::from_secs(6), "LLDB's input prompt", || {
+        app.poll_dap();
+        app.terminals[pane].visible_text().contains("Enter name:")
+    });
+    app.terminals[pane].write_input(b"Grace Hopper\r");
+    await_spawned(
+        Duration::from_secs(6),
+        "the end of the LLDB session and terminal",
+        || {
+            app.poll_dap();
+            app.terminals[pane].poll_exit();
+            app.debug.sessions.is_empty() && app.terminals[pane].has_exited()
+        },
+    );
+    assert!(
+        app.terminals[pane]
+            .visible_text()
+            .contains("Hello Grace Hopper")
     );
 }
 
@@ -6218,6 +8151,7 @@ fn a_rust_lldb_launch_keeps_its_folder_while_it_waits_for_formatters() {
     let other = other_tmp.path().canonicalize().unwrap();
     std::fs::write(other.join("notes.txt"), "notes\n").unwrap();
     app.add_workspace_folder(other.clone());
+    app.settle_workspace_load();
 
     launch_named_1424(&mut app, "Rs");
     if lldb_dap_path().is_none() {

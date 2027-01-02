@@ -275,60 +275,7 @@ pub(super) const LAYOUT_ICON_CELLS_H: u16 = 1;
 /// icons, a one-column gap after the first two and a one-column right pad.
 pub(super) const LAYOUT_ICONS_W: u16 = (LAYOUT_ICON_CELLS_W + 1) * 3;
 
-/// Which edge the primary side bar (and the activity bar that flanks it) dock
-/// to. VS Code's "Primary Side Bar Position". Persisted via `crate::prefs`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum SideBarPosition {
-    #[default]
-    Left,
-    Right,
-}
-
-/// Horizontal span of the bottom panel (the terminal stack). Mirrors VS
-/// Code's "Panel Alignment" (#1429): `Center` (default) spans the editor
-/// column; `Left` and `Right` extend the panel under the side bar (and
-/// activity bar) on that side; `Justify` stretches the panel across the full
-/// content width. Persisted.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum PanelAlignment {
-    Left,
-    #[default]
-    Center,
-    Right,
-    Justify,
-}
-
-impl PanelAlignment {
-    /// Every alignment with its picker id and label, in the Customize
-    /// Layout popup's order (View: Set Panel Alignment…, #852).
-    pub(super) const OPTIONS: [(PanelAlignment, &'static str, &'static str); 4] = [
-        (PanelAlignment::Left, "left", "Left"),
-        (PanelAlignment::Center, "center", "Center"),
-        (PanelAlignment::Right, "right", "Right"),
-        (PanelAlignment::Justify, "justify", "Justify"),
-    ];
-}
-
-/// Where the quick input (command palette / Go to File) anchors vertically.
-/// VS Code's "Quick Input Position". Persisted.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum QuickInputPosition {
-    #[default]
-    Top,
-    Center,
-}
-
-impl QuickInputPosition {
-    /// Both positions with their picker id and label, in the Customize
-    /// Layout popup's order (View: Set Quick Input Position…, #852).
-    pub(super) const OPTIONS: [(QuickInputPosition, &'static str, &'static str); 2] = [
-        (QuickInputPosition::Top, "top", "Top"),
-        (QuickInputPosition::Center, "center", "Center"),
-    ];
-}
+pub(crate) use crate::layout_prefs::{PanelAlignment, QuickInputPosition, SideBarPosition};
 
 /// The editor rect for Centered Layout (#1585): `width` columns in the
 /// middle of `area`, or all of `area` when it is no wider than that.
@@ -710,6 +657,7 @@ pub(super) enum Bar {
     Remote,
     Search,
     SourceControl,
+    RunDebug,
     Testing,
     CommitGraph,
     Problems,
@@ -1421,11 +1369,11 @@ impl App {
         false
     }
 
-    /// Developer: Toggle Screencast Mode (VS Code's; Shift+F8 here): the
+    /// Developer: Toggle Screencast Mode (VS Code's; Ctrl+Shift+F8 here): the
     /// keys pressed show on screen for a recording until it is toggled off.
     pub(super) fn toggle_screencast_mode(&mut self) {
         self.status = String::from(if self.screencast.toggle() {
-            "Screencast Mode on: the keys you press show at the bottom (Shift+F8 to stop)"
+            "Screencast Mode on: the keys you press show at the bottom (Ctrl+Shift+F8 to stop)"
         } else {
             "Screencast Mode off"
         });
@@ -1436,12 +1384,18 @@ impl App {
     /// shell, which reads a sudo password with echo off. What the shell
     /// does echo is on screen already.
     pub(super) fn screencast_hides_typing(&self) -> bool {
-        self.input_prompt.as_ref().is_some_and(|p| p.masked)
-            || self
-                .connect_dialog
-                .as_ref()
-                .is_some_and(|d| d.input_is_secret())
-            || (self.focus == Pane::Terminal && !self.popup_open())
+        self.input_prompt.as_ref().is_some_and(|p| {
+            p.masked
+                || matches!(
+                    p.purpose,
+                    crate::widgets::input_prompt::InputPurpose::WebDialog { .. }
+                        | crate::widgets::input_prompt::InputPurpose::BrowserAddress { .. }
+                )
+        }) || self
+            .connect_dialog
+            .as_ref()
+            .is_some_and(|d| d.input_is_secret())
+            || ((self.focus == Pane::Terminal || self.web_preview_focused()) && !self.popup_open())
     }
 
     /// Screencast Mode's keys, over everything else, in the workspace above
@@ -1764,6 +1718,9 @@ impl App {
     }
 
     pub(super) fn set_sidebar_view(&mut self, view: SidebarView) {
+        if view != SidebarView::RunDebug {
+            self.run_debug.dismiss_repl_completions();
+        }
         // Choosing a sidebar view is a deliberate sidebar action, so it must
         // reveal under auto-hide (#260). No pin is needed: every arm below
         // focuses Pane::Tree, and auto-hide only collapses on a move to the
