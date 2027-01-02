@@ -1,4 +1,4 @@
-//! The debug sessions' events, drained every frame: stops and the paused line, output, a
+//! The debug sessions' events, drained every frame: stops, output, terminal requests, a
 //! session ending (and which one, in a compound) and the message it leaves.
 
 use super::*;
@@ -29,10 +29,26 @@ impl App {
     /// the session down when the debuggee exits.
     pub fn poll_dap(&mut self) -> bool {
         use crate::dap::session::{DapEvent, SessionPhase};
+        self.end_leftover_terminals(std::time::Instant::now());
         if self.debug.sessions.is_empty() {
             return false;
         }
         let mut changed_background = false;
+        // F5 can beat the startup worker. Keep initialization queued until
+        // saved breakpoints are available, so an early exception cannot run
+        // past the saved filters. Later polls still drain every member.
+        if self.saved_session.is_some()
+            && self
+                .debug
+                .sessions
+                .iter_mut()
+                .any(|s| s.capabilities.is_null())
+        {
+            changed_background = self.poll_saved_session();
+            if self.saved_session.is_some() {
+                return changed_background;
+            }
+        }
         // EVERY session is polled, not just the focused one (#310). `poll` is
         // the protocol state machine, not a passive read: it is where
         // `initialized` triggers the breakpoint push and `configurationDone`,
@@ -55,6 +71,13 @@ impl App {
         let mut background_ended: Vec<usize> = Vec::new();
         // (session index, category, text) of each background output event.
         let mut background_output: Vec<(usize, String, String)> = Vec::new();
+        // `runInTerminal` reverse requests from background compound members
+        // must be answered immediately so the adapter does not stall waiting
+        // for the user to focus that member (#1032).
+        let mut background_run_in_terminal: Vec<(
+            usize,
+            crate::dap::session::RunInTerminalRequest,
+        )> = Vec::new();
         // By index, not name: a compound can list one configuration twice,
         // so two members can share a name.
         let mut background_stopped: Option<usize> = None;
@@ -81,6 +104,9 @@ impl App {
                         background_output.push((index, category, text));
                     }
                     DapEvent::Output { .. } => {}
+                    DapEvent::RunInTerminal(req) => {
+                        background_run_in_terminal.push((index, req));
+                    }
                     other => {
                         if matches!(other, DapEvent::Stopped { .. }) {
                             background_stopped.get_or_insert(index);
@@ -97,6 +123,9 @@ impl App {
         for (index, category, text) in background_output {
             self.debug_console_push_output(index, &category, &text, true);
         }
+        for (index, req) in background_run_in_terminal {
+            self.handle_dap_run_in_terminal(index, req, false);
+        }
         // Highest index first, so removing one does not move the next.
         let mut ended_names = Vec::new();
         // Where the stopped member sits once the ended ones are gone: gone
@@ -111,6 +140,7 @@ impl App {
                     self.debug.console_dropped,
                 );
                 gone.session.disconnect();
+                self.end_terminals_later(&mut gone.session);
                 ended_names.push(gone.name);
             }
         }
@@ -170,28 +200,116 @@ impl App {
                     let focused = self.debug.sessions.focused_index();
                     self.debug_console_push_output(focused, &category, &text, false);
                 }
-                // REPL submissions echo "❯ expr" then the result; watch/hover
-                // results are consumed elsewhere.
+                // REPL submissions echo "❯ expr" then the result; structured
+                // results (`variablesReference > 0`) are also recorded so they
+                // can be expanded like variables in the debug panel (#1405).
                 DapEvent::Evaluated {
                     context,
                     expression,
                     result,
-                    ..
+                    success,
+                    variables_ref,
                 } if context == "repl" => {
-                    self.debug_console_push(format!("❯ {expression}"));
+                    for (i, line) in expression.lines().enumerate() {
+                        let prefix = if i == 0 { "❯ " } else { "  " };
+                        self.debug_console_push(format!("{prefix}{}", line.replace('\t', "    ")));
+                    }
                     // A console line each (#932): a traceback is many lines,
                     // and as one entry only its first was ever visible.
                     for line in result.lines() {
                         self.debug_console_push(line.to_string());
                     }
+                    if success && variables_ref > 0 {
+                        // Keep the latest object for each expression. Expanding
+                        // a result must never run the console command again.
+                        const REPL_RESULTS_CAP: usize = 32;
+                        self.debug
+                            .repl_results
+                            .retain(|r| r.expression != expression);
+                        self.debug.repl_results.insert(
+                            0,
+                            ReplResult {
+                                expression,
+                                value: result,
+                                variables_ref,
+                                expanded: false,
+                            },
+                        );
+                        self.debug.repl_results.truncate(REPL_RESULTS_CAP);
+                    }
+                    // #976: a REPL evaluation may mutate program state
+                    // (`total = 100`, `items.append(x)`). Re-fetch paused
+                    // variables, watches, and inline values so UI stays live.
+                    self.refresh_paused_inspection();
+                }
+                DapEvent::Completions { request_seq, items } => {
+                    let empty = items.is_empty();
+                    if self.run_debug.receive_repl_completions(request_seq, items) && empty {
+                        self.status = "No Debug Console completions".into();
+                    }
+                }
+                DapEvent::VariableSet { name, value, error } => {
+                    match error {
+                        None => {
+                            self.status = format!("Set {name} = {value}");
+                            self.refresh_paused_inspection();
+                        }
+                        Some(err) => {
+                            self.status = format!("Could not set {name}: {err}");
+                        }
+                    }
+                    changed = true;
                 }
                 DapEvent::Evaluated {
                     context,
                     expression,
                     result,
                     success,
+                    variables_ref,
                 } if context == "watch" => {
-                    self.watch_vals.insert(expression, (result, success));
+                    // A removed expression may still have a reply in flight,
+                    // and so may one of the workspace this session is from.
+                    let root = self.roots.primary();
+                    let own = self
+                        .debug
+                        .sessions
+                        .focused()
+                        .is_some_and(|s| s.belongs_to(root));
+                    if !own || !self.watch_exprs.contains(&expression) {
+                        continue;
+                    }
+                    // A keyboard preview can outlive its selection when the
+                    // user returns to the prompt. Follow the value, leaving
+                    // any newer status (e.g. an adapter error) alone.
+                    if let Some(shown) = self
+                        .status
+                        .strip_prefix(&expression)
+                        .and_then(|s| s.strip_prefix(" = "))
+                        && (self
+                            .watch_vals
+                            .get(&expression)
+                            .is_some_and(|(v, ok)| *ok && v == shown)
+                            || self.watch_prev.get(&expression).is_some_and(|v| v == shown))
+                    {
+                        let value = if success {
+                            result.as_str()
+                        } else {
+                            "<not available>"
+                        };
+                        self.status = format!("{expression} = {value}");
+                    }
+                    self.watch_vals
+                        .insert(expression.clone(), (result, success));
+                    if success && variables_ref > 0 {
+                        self.watch_refs.insert(expression.clone(), variables_ref);
+                        if self.watch_expanded.contains(&expression)
+                            && let Some(session) = self.debug.sessions.focused_mut()
+                        {
+                            session.expand_variable(variables_ref);
+                        }
+                    } else {
+                        self.watch_refs.remove(&expression);
+                    }
                 }
                 // Copy Value's whole value (#1546), or, when the adapter
                 // could not give it, the value the row showed.
@@ -200,6 +318,7 @@ impl App {
                     expression,
                     result,
                     success,
+                    ..
                 } if context == "clipboard" => {
                     if self
                         .debug
@@ -216,7 +335,14 @@ impl App {
                 // moment each watch expression re-evaluates against the new
                 // top frame (#112).
                 DapEvent::InspectionUpdated => {
-                    self.refresh_watches();
+                    if self
+                        .debug
+                        .sessions
+                        .focused_mut()
+                        .is_some_and(|s| s.take_watch_refresh())
+                    {
+                        self.refresh_watches();
+                    }
                     self.refresh_inline_values();
                     changed = true;
                 }
@@ -224,20 +350,50 @@ impl App {
                     self.run_debug.feedback = Some(format!("Paused ({reason})"));
                     self.run_debug.feedback_is_error = false;
                     self.watch_baseline_pending = true;
+                    self.clear_debug_handles();
+                    if self.list_picker.as_ref().is_some_and(|p| {
+                        matches!(
+                            p.purpose,
+                            crate::widgets::list_picker::ListPurpose::StepInTarget { .. }
+                        )
+                    }) {
+                        self.list_picker = None;
+                    }
                     self.debug.pause_reason = Some(reason);
                     self.debug.revealed_stop = None;
                     self.clear_all_stop_lines();
+                }
+                DapEvent::Continued => {
+                    self.clear_debug_handles();
+                    if self.list_picker.as_ref().is_some_and(|p| {
+                        matches!(
+                            p.purpose,
+                            crate::widgets::list_picker::ListPurpose::StepInTarget { .. }
+                        )
+                    }) {
+                        self.list_picker = None;
+                    }
                 }
                 // What the exception stop threw (#864): the panel's pill and
                 // the status line, which has the width the pill lacks.
                 // Step Into Target (#1543): one call steps straight in, several
                 // are offered by label, and a line with none steps in plainly.
-                DapEvent::StepInTargets { targets } => {
-                    self.offer_step_in_targets(targets);
+                DapEvent::StepInTargets {
+                    targets,
+                    inspection,
+                } => {
+                    self.offer_step_in_targets(targets, inspection);
+                }
+                DapEvent::GotoRejected { line } => {
+                    self.status = format!("Can't jump to line {line}");
                 }
                 DapEvent::ExceptionInfo { summary } => {
                     self.run_debug.feedback = Some(format!("Paused (exception): {summary}"));
                     self.status = format!("Paused on exception: {summary}");
+                }
+                DapEvent::RunInTerminal(req) => {
+                    let focused = self.debug.sessions.focused_index();
+                    self.handle_dap_run_in_terminal(focused, req, true);
                 }
                 DapEvent::BreakpointsUpdated => {
                     // Mirror the adapter's unverified set into the editor so the
@@ -290,6 +446,11 @@ impl App {
                     && let Some(reason) = self.debug.pause_reason.take()
                 {
                     let at = if has_source { loc.as_ref() } else { None };
+                    if reason == "goto"
+                        && let Some((_, line)) = at
+                    {
+                        self.status = format!("Jumped to line {line}");
+                    }
                     let said = self.debug_pause_announcement(&reason, at, &frame);
                     self.announce_event(said);
                     changed = true;
@@ -345,6 +506,7 @@ impl App {
                     .sessions
                     .focused()
                     .and_then(|s| s.launch_error.clone());
+                let was_no_debug = self.debug.sessions.focused().is_some_and(|s| s.no_debug);
                 if let Some(mut gone) = self.debug.sessions.remove(ended) {
                     mirror_open_console_lines(
                         &mut gone.console,
@@ -352,6 +514,7 @@ impl App {
                         self.debug.console_dropped,
                     );
                     gone.session.disconnect();
+                    self.end_terminals_later(&mut gone.session);
                 }
                 // `stopAll: true` (#567): the siblings go too, those still
                 // waiting for their debugger among them (#2803), and the
@@ -387,14 +550,21 @@ impl App {
                 let had_breakpoints = !self.editor.breakpoints.is_empty();
                 match launch_error {
                     Some(reason) => {
-                        let msg = format!("Could not start debugging: {reason}");
+                        let msg = if was_no_debug {
+                            format!("Could not start running: {reason}")
+                        } else {
+                            format!("Could not start debugging: {reason}")
+                        };
                         self.status = msg.clone();
                         self.run_debug.feedback = Some(msg);
                         self.run_debug.feedback_is_error = true;
                     }
                     None => {
-                        let msg =
-                            debug_end_message(had_breakpoints, self.debug.ever_stopped).to_string();
+                        let msg = if was_no_debug {
+                            String::from("Run ended")
+                        } else {
+                            debug_end_message(had_breakpoints, self.debug.ever_stopped).to_string()
+                        };
                         // The status bar still read "Debugging x — F5
                         // continue · F10 step over" after the end (#867).
                         // stopAll's own explanation above is left standing,
@@ -427,5 +597,115 @@ impl App {
         // Rebuild the Call Stack / Variables panel from the (now-updated) session.
         self.refresh_debug_panel();
         changed
+    }
+
+    /// Fulfill an adapter's `runInTerminal` reverse request (#1032): spawn the
+    /// requested command + argv + env + cwd inside a new croft terminal pane so
+    /// interactive programs (`input()`, `sys.stdin`, `getpass`, TUI apps) have
+    /// a real TTY, reply with the child PID, and focus the terminal pane when
+    /// `focus_terminal` is true.
+    pub(super) fn handle_dap_run_in_terminal(
+        &mut self,
+        session_index: usize,
+        req: crate::dap::session::RunInTerminalRequest,
+        focus_terminal: bool,
+    ) {
+        let Some(session) = self.debug.sessions.get(session_index) else {
+            return;
+        };
+        if session.phase == crate::dap::session::SessionPhase::Terminated {
+            session.respond_run_in_terminal(&req, Err("Debug session ended"));
+            return;
+        }
+        if !session.awaits_terminal(&req) {
+            return;
+        }
+        let Some((program, args)) = req.args.split_first() else {
+            session.respond_run_in_terminal(&req, Err("Missing terminal program"));
+            return;
+        };
+        // Terminal tab labels must not reveal launcher arguments or environment data.
+        let label = req.title.as_deref().unwrap_or("Debug terminal");
+        match PtyTerminal::new_running_with_env(
+            program,
+            args,
+            &req.cwd,
+            &req.env,
+            Some(label.to_string()),
+        ) {
+            Ok(term) => {
+                let pid = term.shell_pid().and_then(|p| u32::try_from(p).ok());
+                let verb = if session.no_debug {
+                    "Running"
+                } else {
+                    "Debugging"
+                };
+                if !session.respond_run_in_terminal(&req, Ok(pid)) {
+                    // Nothing is left to debug the program or to stop it.
+                    // Dropping the pane ends it.
+                    drop(term);
+                    self.status = String::from("The debugger went away before its terminal opened");
+                    return;
+                }
+                if let Some(session) = self.debug.sessions.get_mut(session_index) {
+                    session.terminal_panes.push(term.uid());
+                }
+                self.show_debug_terminal(term, focus_terminal);
+                if focus_terminal {
+                    self.terminal_status(format!("{verb} in terminal: {label}"));
+                }
+            }
+            Err(e) => {
+                let msg = format!("Failed to spawn debug terminal: {e}");
+                session.respond_run_in_terminal(&req, Err(&msg));
+                self.debug_console_push(msg.clone());
+                self.status = msg;
+            }
+        }
+    }
+
+    /// `session` is over: what still runs in its terminals has
+    /// [`TERMINAL_END_GRACE`] left. Also for one its adapter ended, which
+    /// does not say that the program it had croft start has exited.
+    pub(in crate::app) fn end_terminals_later(
+        &mut self,
+        session: &mut crate::dap::session::DapSession,
+    ) {
+        let end_at = std::time::Instant::now() + TERMINAL_END_GRACE;
+        let panes = std::mem::take(&mut session.terminal_panes);
+        let due = panes.into_iter().map(|pane| (pane, end_at));
+        self.debug.ending_terminals.extend(due);
+    }
+
+    /// End the programs still running in the terminals of stopped sessions
+    /// whose time is up at `now`.
+    pub(in crate::app) fn end_leftover_terminals(&mut self, now: std::time::Instant) {
+        let ending = &mut self.debug.ending_terminals;
+        if ending.is_empty() {
+            return;
+        }
+        let (due, later) = ending.iter().partition(|(_, at)| *at <= now);
+        *ending = later;
+        let due: Vec<(u64, std::time::Instant)> = due;
+        // A closed pane keeps running while Undo Close can bring it back.
+        let closed = self.closed_terminals.iter_mut().map(|c| &mut c.term);
+        for term in self.terminals.iter_mut().chain(closed) {
+            if due.iter().any(|(pane, _)| *pane == term.uid()) {
+                term.end_program();
+            }
+        }
+    }
+
+    /// Add a debuggee's terminal to the panel. Only the focused member of a
+    /// compound takes the keyboard to its pane: typing must reach the program
+    /// the debugger shows. Another member's pane goes last and leaves the
+    /// focus and the pane order alone.
+    pub(in crate::app) fn show_debug_terminal(&mut self, term: PtyTerminal, focus: bool) {
+        if focus {
+            self.set_bottom_panel_tab(BottomPanelTab::Terminal);
+            self.insert_terminal(term);
+        } else {
+            self.terminals.push(term);
+        }
     }
 }

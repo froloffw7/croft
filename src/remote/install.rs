@@ -5,6 +5,10 @@
 use super::*;
 
 pub(super) fn install_remote_croft(ssh: &SshControl, source_stamp: &str) -> Result<()> {
+    // The download, the local build and the question below can each leave
+    // the master with no client for longer than it stays open alone, and
+    // what follows them must not have to log in again (#1006).
+    let _hold = ssh.hold();
     // Fast path: cross-compile a static musl binary on the local Mac and
     // rsync it directly into the remote's ~/.cargo/bin. Skips the
     // crates.io index update, the dependency walk, and the release-mode
@@ -105,7 +109,7 @@ pub(super) fn try_prebuilt_install(
         return Ok(false);
     };
     let version = env!("CARGO_PKG_VERSION");
-    let cache = crate::session_state::dirs_cache_croft().join("prebuilt");
+    let cache = crate::paths::dirs_cache_croft().join("prebuilt");
     let binary = match crate::remote_prebuilt::prepare(
         version,
         triple,
@@ -484,12 +488,16 @@ pub(super) fn activate_command(source_stamp: &str) -> String {
 
 /// Drop the `updating` marker so a remote-launched croft shows its
 /// "Updating" indicator for the whole build+ship, not just the final
-/// remote-side activation. Written before the (long) local cross-compile.
-pub(super) fn mark_remote_updating(ssh: &SshControl) {
+/// remote-side activation. Written before the (long) local cross-compile, and
+/// again with each `stage` after it, which the indicator shows.
+pub(super) fn mark_remote_updating(ssh: &SshControl, stage: &str) {
     let _ = ssh
         .background_command()
         .arg(&ssh.host)
-        .arg("mkdir -p \"$HOME/.cache/croft\" && : > \"$HOME/.cache/croft/updating\"")
+        .arg(format!(
+            "mkdir -p \"$HOME/.cache/croft\" && printf %s {} > \"$HOME/.cache/croft/updating\"",
+            shell_quote(stage)
+        ))
         .status();
 }
 

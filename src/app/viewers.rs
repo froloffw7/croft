@@ -1,4 +1,4 @@
-//! Read-only viewers: the spreadsheet, CSV and SQLite grid, PDF, archives, hex, rendered
+//! Viewer controls for the spreadsheet, CSV and SQLite grid, PDF, archives, hex, rendered
 //! logs, and the Markdown preview with its scroll sync.
 
 use super::*;
@@ -249,9 +249,77 @@ impl App {
             self.run_markdown_block(idx);
             return true;
         }
+        let is_double =
+            self.editor_click
+                .is_double(std::time::Instant::now(), col, row, KeyModifiers::NONE);
+        let nb_click = self
+            .editor
+            .markdown_preview
+            .as_ref()
+            .filter(|m| m.notebook && rect_contains(m.last_area, col, row))
+            .map(|md| {
+                let vis = (row - md.last_area.y) as usize + md.scroll as usize;
+                let clicked_cell = md.notebook_cell_at_row(vis);
+                let editing_cell = md.notebook_editing.as_ref().map(|e| e.cell_index);
+                (vis, clicked_cell, editing_cell, md.last_area.x)
+            });
+        if let Some((vis, clicked_cell, editing_cell, area_x)) = nb_click {
+            self.focus_pane(Pane::Editor);
+            if let Some(cell) = clicked_cell {
+                if is_double {
+                    self.editor_click.clear();
+                } else {
+                    self.editor_click.record(
+                        std::time::Instant::now(),
+                        col,
+                        row,
+                        KeyModifiers::NONE,
+                    );
+                }
+                if let Some(ed_cell) = editing_cell {
+                    if ed_cell != cell {
+                        self.editor.commit_notebook_edit();
+                        self.notebook_select_cell(cell);
+                    } else if let Some(md) = self.editor.markdown_preview.as_mut()
+                        && let Some(ed) = md.notebook_editing.as_mut()
+                    {
+                        let first_vis = md
+                            .row_of_line
+                            .get(ed.first_edit_line)
+                            .copied()
+                            .unwrap_or(ed.first_edit_line);
+                        if let Some(target_row) = vis.checked_sub(first_vis)
+                            && target_row < ed.lines.len()
+                        {
+                            ed.place_caret(
+                                target_row,
+                                usize::from(col.saturating_sub(area_x)),
+                                md.last_area.width,
+                            );
+                            self.editor.refresh_notebook_edit();
+                        }
+                    }
+                    return true;
+                }
+                self.notebook_select_cell(cell);
+                if is_double {
+                    self.notebook_start_edit(Some(cell));
+                    return true;
+                }
+            }
+            if let Some(md) = self.editor.markdown_preview.as_mut()
+                && rect_contains(md.last_area, col, row)
+            {
+                let cell = (row - md.last_area.y, col - md.last_area.x);
+                md.selection = Some((cell, cell));
+                md.dragging = true;
+            }
+            return true;
+        }
         let Some(md) = self.editor.markdown_preview.as_mut() else {
             return false;
         };
+        md.links.focused = None;
         if !rect_contains(md.last_area, col, row) {
             // A press elsewhere drops the selection, like the editor's.
             if md.has_selection() {
@@ -278,6 +346,35 @@ impl App {
         }
         let visual = (row - md.last_area.y) as usize + md.scroll as usize;
         md.run_rows.iter().position(|r| *r == visual)
+    }
+
+    /// The keyboard uses the click handler's targets and scheme checks.
+    pub(super) fn preview_link_key(&mut self, key: KeyEvent) -> bool {
+        let Some(md) = self.editor.markdown_preview.as_mut() else {
+            return false;
+        };
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab
+                if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+            {
+                self.status = match md.focus_link(shift || key.code == KeyCode::BackTab) {
+                    Some(dest) => format!("{dest} (Enter to follow, Esc to clear)"),
+                    None => "No links in this preview".into(),
+                };
+            }
+            KeyCode::Enter if key.modifiers.is_empty() => {
+                let Some(index) = md.links.focused.take() else {
+                    return false;
+                };
+                self.follow_preview_link(index);
+            }
+            KeyCode::Esc if md.links.focused.take().is_some() => {
+                self.status = "Link selection cleared".into();
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Follow link `idx` of the open preview (#931), as VS Code's preview
@@ -774,8 +871,8 @@ impl App {
     /// Sheet: Sort by Column (#578): sort the open CSV/TSV sheet's rows by
     /// the cursor's column, reversing when it is already sorted that way.
     /// A reorder is an edit, as in a spreadsheet: it marks the sheet
-    /// unsaved. xlsx is left out, since its edits are written back by
-    /// row, and so are the read-only kinds.
+    /// unsaved. An extension's tables are left out: their edits are written
+    /// back by row.
     pub(super) fn sort_sheet_by_column(&mut self) {
         let Some(sheet) = self.editor.sheet.as_mut() else {
             self.status = String::from("Open a CSV or TSV file to sort it");
@@ -799,33 +896,39 @@ impl App {
             .filter(|h| !h.is_empty())
             .cloned()
             .unwrap_or_else(|| format!("column {}", col + 1));
-        let ascending = data.sort_by_column(col);
-        sheet.dirty = true;
-        self.editor.mark_dirty();
+        sheet.commit_edit();
+        let ascending = sheet.sort_rows(col);
+        let dirty = sheet.dirty;
+        self.editor.set_dirty(dirty);
         self.status = format!(
             "Sorted by {name}, {}",
             if ascending { "ascending" } else { "descending" }
         );
     }
 
-    /// Keyboard navigation for spreadsheet preview tabs. All gestures are
-    /// scroll-only: arrows pan one row/column, PageUp/PageDown jump by a
-    /// full viewport, Home/End jump to the first/last row, Tab/Shift+Tab
-    /// switch worksheets. Anything else is swallowed so a stray keystroke
-    /// can't insert characters into a buffer the user can't see.
+    /// Navigate and edit sheets. Undo and redo share their command palette
+    /// routes, including while the grid has an unfinished entry.
     pub(super) fn handle_sheet_key(&mut self, key: KeyEvent) {
         let visible = sheet_visible_rows(self.editor.last_inner);
         let Some(sheet) = self.editor.sheet.as_mut() else {
             return;
         };
-        // Cell editing covers CSV/TSV and (via the umya write path,
-        // #178) xlsx; the legacy binary kinds stay read-only.
-        let editable = matches!(
-            sheet.kind,
-            crate::sheet::SheetKind::Csv
-                | crate::sheet::SheetKind::Tsv
-                | crate::sheet::SheetKind::Xlsx
-        );
+        let editable = sheet.editable();
+        let read_only = "This table is read-only";
+        if editable && !key.modifiers.contains(KeyModifiers::ALT) {
+            use crate::widgets::command_palette::Command;
+            if is_editor_undo_key(key) {
+                self.run_command(Command::Undo);
+                return;
+            }
+            if is_editor_redo_key(key)
+                || (key.modifiers == KeyModifiers::CONTROL
+                    && matches!(key.code, KeyCode::Char('y' | 'Y')))
+            {
+                self.run_command(Command::Redo);
+                return;
+            }
+        }
         let total_sheets = sheet.sheets.len();
         let current = sheet.current_sheet;
         let plain = !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -894,8 +997,9 @@ impl App {
                     self.status = String::from("This view is read-only");
                     return;
                 }
-                let (r, c) = sheet.commit_edit().expect("checked");
-                self.editor.mark_dirty();
+                let Some((r, c)) = self.editor.commit_cell() else {
+                    return;
+                };
                 let data = &mut self.editor.sheet.as_mut().expect("checked").sheets[current];
                 data.cur_row = r
                     .saturating_add_signed(next.0 as isize)
@@ -927,34 +1031,29 @@ impl App {
             }
             KeyCode::Left => data.cur_col = data.cur_col.saturating_sub(1),
             KeyCode::PageDown => {
-                // SQLite (#201 review): at the bottom of the loaded
+                // A database (#201 review): at the bottom of the loaded
                 // batch, fetch the NEXT page instead of stopping.
-                if sheet.kind == crate::sheet::SheetKind::Sqlite
-                    && data.cur_row + visible.max(1) >= row_count
-                {
-                    self.sqlite_page_step(1);
+                if sheet.kind.paged() && data.cur_row + visible.max(1) >= row_count {
+                    self.table_page_step(1);
                     return;
                 }
                 data.cur_row = (data.cur_row + visible).min(row_count.saturating_sub(1));
             }
             KeyCode::PageUp => {
-                if sheet.kind == crate::sheet::SheetKind::Sqlite
-                    && data.cur_row == 0
-                    && data.scroll_row == 0
-                {
-                    self.sqlite_page_step(-1);
+                if sheet.kind.paged() && data.cur_row == 0 && data.scroll_row == 0 {
+                    self.table_page_step(-1);
                     return;
                 }
                 data.cur_row = data.cur_row.saturating_sub(visible);
             }
             KeyCode::Home | KeyCode::End
-                if sheet.kind == crate::sheet::SheetKind::Sqlite
+                if sheet.kind.paged()
                     && (key.modifiers.contains(KeyModifiers::CONTROL)
                         || key.modifiers.contains(KeyModifiers::SUPER)) =>
             {
                 // The table's first or last row, not the loaded batch's
                 // (#1222).
-                self.sqlite_jump(key.code == KeyCode::End, visible);
+                self.table_jump(key.code == KeyCode::End, visible);
                 return;
             }
             KeyCode::Home => {
@@ -976,12 +1075,12 @@ impl App {
             KeyCode::Enter | KeyCode::F(2) => {
                 if editable {
                     if row_count > 0 {
-                        let value = data.cell(data.cur_row, data.cur_col).to_string();
+                        let value = data.cell_value(data.cur_row, data.cur_col).to_string();
                         let cursor = value.len();
                         sheet.editing = Some(crate::sheet::CellEdit { value, cursor });
                     }
                 } else {
-                    self.status = String::from("This workbook format is read-only (xls/ods/xlsb)");
+                    self.status = String::from(read_only);
                 }
                 return;
             }
@@ -990,13 +1089,13 @@ impl App {
                 return;
             }
             KeyCode::Delete if editable && row_count > 0 => {
-                let (r, c) = (data.cur_row, data.cur_col);
-                data.set_cell(r, c, String::new());
-                if !sheet.cell_edits.contains(&(current, r, c)) {
-                    sheet.cell_edits.push((current, r, c));
-                }
-                sheet.dirty = true;
-                self.editor.mark_dirty();
+                // Clearing a cell changes the edit set too. Discard consent
+                // for an earlier save just as typing a replacement does.
+                sheet.editing = Some(crate::sheet::CellEdit {
+                    value: String::new(),
+                    cursor: 0,
+                });
+                self.editor.commit_cell();
                 return;
             }
             KeyCode::Tab if total_sheets > 1 => {
@@ -1019,7 +1118,7 @@ impl App {
                         });
                     }
                 } else {
-                    self.status = String::from("This workbook format is read-only (xls/ods/xlsb)");
+                    self.status = String::from(read_only);
                 }
                 return;
             }
@@ -1052,26 +1151,50 @@ impl App {
         true
     }
 
-    /// Archive browser keys (#179): selection movement, Enter extracts
-    /// the member to scratch and opens it through the normal dispatch,
-    /// E prompts for an extraction folder.
-    pub(super) fn handle_archive_key(&mut self, key: KeyEvent) {
-        let Some(view) = self.editor.archive.as_mut() else {
+    /// Keys of the tree an extension's program shows of a file (#3095), as in
+    /// the Explorer; E prompts for a folder to extract a file to.
+    pub(super) fn handle_tree_view_key(&mut self, key: KeyEvent) {
+        let Some(tree) = self.editor.tree.as_mut() else {
             return;
         };
-        let rows = (view.rows_visible as usize).max(1);
-        let last = view.entries.len().saturating_sub(1);
         match key.code {
-            KeyCode::Down => view.selected = (view.selected + 1).min(last),
-            KeyCode::Up => view.selected = view.selected.saturating_sub(1),
-            KeyCode::PageDown => view.selected = (view.selected + rows).min(last),
-            KeyCode::PageUp => view.selected = view.selected.saturating_sub(rows),
-            KeyCode::Home => view.selected = 0,
-            KeyCode::End => view.selected = last,
-            KeyCode::Enter => self.open_selected_archive_member(),
-            KeyCode::Char('e') | KeyCode::Char('E') => self.open_archive_extract_prompt(),
+            KeyCode::Down => tree.step(1),
+            KeyCode::Up => tree.step(-1),
+            KeyCode::PageDown => tree.step(tree.page()),
+            KeyCode::PageUp => tree.step(-tree.page()),
+            KeyCode::Home => tree.select(0),
+            KeyCode::End => tree.select(usize::MAX),
+            KeyCode::Left => tree.left(),
+            KeyCode::Right => tree.right(),
+            KeyCode::Enter => self.open_selected_node(),
+            KeyCode::Char('e' | 'E') => self.open_extract_node_prompt(),
             _ => {}
         }
+    }
+
+    fn open_extract_node_prompt(&mut self) {
+        use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
+        let tree = self.editor.tree.as_ref();
+        let selected = tree.and_then(|t| Some((t, t.selected_node().filter(|n| n.file)?)));
+        let (Some((tree, node)), Some(from)) = (selected, self.editor.path.clone()) else {
+            self.status = String::from("No file to extract here");
+            return;
+        };
+        let purpose = InputPurpose::ExtractNode {
+            from,
+            program: tree.program.clone(),
+            node: node.id.clone(),
+            name: crate::ext_tree::file_name(&node.label),
+        };
+        let suggestion = self.workspace_root().display().to_string();
+        self.open_input_prompt(
+            InputPrompt::new(
+                purpose,
+                String::from("Extract File To"),
+                "destination folder",
+            )
+            .with_value(&suggestion),
+        );
     }
 
     /// Per-archive scratch extraction folder: keyed by the archive's canonical
@@ -1099,87 +1222,6 @@ impl App {
         Ok(crate::paths::archive_scratch_dir()?
             .join(format!("{:016x}", h.finish()))
             .join(archive_name))
-    }
-
-    /// Extract the selected member into a per-archive scratch dir and open
-    /// the extracted FILE read-only through the standard dispatch, so text,
-    /// images, PDFs, sheets, and binaries all render with their real viewers
-    /// and members from different archives never overwrite each other (#1063).
-    pub(super) fn open_selected_archive_member(&mut self) {
-        let Some((path, kind, member, dir)) = self.editor.archive.as_ref().and_then(|v| {
-            let e = v.entries.get(v.selected)?;
-            Some((self.editor.path.clone()?, v.kind, e.path.clone(), e.dir))
-        }) else {
-            return;
-        };
-        if dir {
-            self.status = String::from("Directories only group members; open a file");
-            return;
-        }
-        let dest = match Self::archive_extract_dir(&path) {
-            Ok(d) => d,
-            Err(e) => {
-                self.status = format!("Member open failed: {e}");
-                return;
-            }
-        };
-        let archive_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
-        match crate::archive::extract_member(&path, kind, &member, &dest) {
-            Ok(extracted) => {
-                // Extracted copies live in temp scratch rather than the
-                // archive itself: mark them read-only and owner-only so
-                // accidental saves cannot silently write to a temp file and
-                // other local users cannot read them.
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &extracted,
-                        std::fs::Permissions::from_mode(0o400),
-                    );
-                }
-                if let Err(e) = self.open_at(&extracted, 0, 0) {
-                    self.status = format!("Member open failed: {e}");
-                } else {
-                    // Pin the extracted member so opening a member from a
-                    // second archive keeps both versions open side by side.
-                    self.editor.pin_active();
-                    self.status = format!("Opened {member} from {archive_name} (read-only copy)");
-                }
-            }
-            Err(e) => self.status = format!("Member open failed: {e}"),
-        }
-    }
-
-    pub(super) fn open_archive_extract_prompt(&mut self) {
-        use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
-        let Some((member, dir)) = self
-            .editor
-            .archive
-            .as_ref()
-            .and_then(|v| v.entries.get(v.selected))
-            .map(|e| (e.path.clone(), e.dir))
-        else {
-            return;
-        };
-        if dir {
-            // extract_member extracts ONE member, not a subtree (#198
-            // review): the prompt would fail or write an empty folder.
-            self.status = String::from("Directories only group members; extract a file");
-            return;
-        }
-        let suggestion = self.workspace_root().display().to_string();
-        self.open_input_prompt(
-            InputPrompt::new(
-                InputPurpose::ArchiveExtract { member },
-                String::from("Extract Member To"),
-                "destination folder",
-            )
-            .with_value(&suggestion),
-        );
     }
 
     /// Hex-tab navigation (#172): cursor movement over bytes, Shift
@@ -1314,48 +1356,21 @@ impl App {
             crate::sheet::SheetKind::Csv | crate::sheet::SheetKind::Tsv
         ) {
             self.status = String::from(
-                "Row/column structure edits are CSV/TSV only; xlsx supports cell edits",
+                "Row and column edits are for CSV and TSV files; this table takes cell edits",
             );
             return;
         }
-        view.editing = None;
+        use crate::sheet::StructureEdit;
+        let action = match cmd {
+            Cmd::SheetInsertRowBelow => StructureEdit::InsertRow,
+            Cmd::SheetDeleteRow => StructureEdit::DeleteRow,
+            Cmd::SheetInsertColRight => StructureEdit::InsertCol,
+            Cmd::SheetDeleteCol => StructureEdit::DeleteCol,
+            _ => return,
+        };
         let current = view.current_sheet;
-        let Some(data) = view.sheets.get_mut(current) else {
-            return;
-        };
-        let (r, c) = (data.cur_row, data.cur_col);
-        let changed = match cmd {
-            Cmd::SheetInsertRowBelow => {
-                let at = if data.row_count() == 0 { 0 } else { r + 1 };
-                data.insert_row(at);
-                data.cur_row = at;
-                true
-            }
-            Cmd::SheetDeleteRow => {
-                let did = data.delete_row(r);
-                data.cur_row = r.min(data.row_count().saturating_sub(1));
-                did
-            }
-            Cmd::SheetInsertColRight => {
-                let at = if data.col_count() == 0 { 0 } else { c + 1 };
-                data.insert_col(at);
-                data.cur_col = at;
-                true
-            }
-            Cmd::SheetDeleteCol => {
-                let did = data.delete_col(c);
-                data.cur_col = c.min(data.col_count().saturating_sub(1));
-                did
-            }
-            _ => false,
-        };
-        // Removing the only row that reached the last column shrinks the
-        // sheet's width too, so the caret column can be past the end (#1137).
-        let last_col = data.col_count().saturating_sub(1);
-        data.cur_col = data.cur_col.min(last_col);
-        data.scroll_col = data.scroll_col.min(data.cur_col);
-        if changed {
-            view.dirty = true;
+        let typed = view.commit_edit().is_some();
+        if view.change_structure(action) || typed {
             let visible = sheet_visible_rows(self.editor.last_inner);
             if let Some(view) = self.editor.sheet.as_mut() {
                 sheet_follow_cursor(view, current, visible);
@@ -1366,96 +1381,57 @@ impl App {
         }
     }
 
-    /// Step the active SQLite table to an adjacent page (#201 review),
+    /// Step the active table to an adjacent page (#201 review),
     /// replacing the sheet's rows and keeping the cursor sane.
-    pub(super) fn sqlite_page_step(&mut self, delta: i64) {
+    pub(super) fn table_page_step(&mut self, delta: i64) {
         let Some(view) = self.editor.sheet.as_ref() else {
             return;
         };
         let idx = view.current_sheet;
-        let Some(&(_, page)) = view.sqlite_pages.get(idx) else {
+        let Some(&(_, page)) = view.table_pages.get(idx) else {
             return;
         };
         let next = page.saturating_add_signed(delta as isize);
         if delta > 0 {
             // Do not run past the end: only step when a further page can
             // exist per the loaded batch being full.
-            if view.sheets[idx].row_count() < crate::sqlite_view::ROW_CAP {
+            let full = view.program.as_ref().map(|p| p.page_rows);
+            if full.is_none_or(|full| view.sheets[idx].row_count() < full) {
                 self.status = String::from("Last page");
                 return;
             }
         } else if page == 0 {
             return;
         }
-        self.sqlite_load_page(next, delta < 0);
+        self.table_load_page(next, delta < 0);
     }
 
-    /// Ctrl+Home / Ctrl+End in a SQLite table (#1222): the table's first or
+    /// Ctrl+Home / Ctrl+End in a program's table (#1222): the table's first or
     /// last row, loading its page, not the loaded batch's.
-    pub(super) fn sqlite_jump(&mut self, to_end: bool, visible: usize) {
-        let Some(path) = self.editor.path.clone() else {
+    pub(super) fn table_jump(&mut self, to_end: bool, visible: usize) {
+        if to_end {
+            self.ask_last_table_page();
             return;
-        };
-        let Some(view) = self.editor.sheet.as_ref() else {
-            return;
-        };
-        let idx = view.current_sheet;
-        let Some((table, page)) = view.sqlite_pages.get(idx).cloned() else {
-            return;
-        };
-        let target = if to_end {
-            match crate::sqlite_view::last_page(&path, &table) {
-                Ok(last) => last,
-                Err(e) => {
-                    self.status = format!("Page fetch failed: {e}");
-                    return;
-                }
-            }
-        } else {
-            0
-        };
-        if target != page {
-            self.sqlite_load_page(target, to_end);
         }
-        if let Some(view) = self.editor.sheet.as_mut() {
-            let data = &mut view.sheets[idx];
-            (data.cur_row, data.cur_col) = if to_end {
-                (
-                    data.row_count().saturating_sub(1),
-                    data.col_count().saturating_sub(1),
-                )
-            } else {
-                (0, 0)
-            };
-            sheet_follow_cursor(view, idx, visible);
-        }
-    }
-
-    /// Replace the current SQLite sheet with page `next` of its table, the
-    /// cursor on its last row when `at_end`.
-    pub(super) fn sqlite_load_page(&mut self, next: usize, at_end: bool) {
-        let Some(path) = self.editor.path.clone() else {
-            return;
-        };
         let Some(view) = self.editor.sheet.as_mut() else {
             return;
         };
         let idx = view.current_sheet;
-        let Some((table, _)) = view.sqlite_pages.get(idx).cloned() else {
+        let Some(&(_, page)) = view.table_pages.get(idx) else {
             return;
         };
-        match crate::sqlite_view::table_page(&path, &table, next) {
-            Ok(page) if !page.rows.is_empty() || next == 0 => {
-                let mut data = page.into_sheet(&table, next);
-                if at_end {
-                    data.cur_row = data.row_count().saturating_sub(1);
-                }
-                view.sheets[idx] = data;
-                view.sqlite_pages[idx].1 = next;
-            }
-            Ok(_) => self.status = String::from("Last page"),
-            Err(e) => self.status = format!("Page fetch failed: {e}"),
+        (view.sheets[idx].cur_row, view.sheets[idx].cur_col) = (0, 0);
+        sheet_follow_cursor(view, idx, visible);
+        if page != 0 {
+            self.table_load_page(0, false);
         }
+    }
+
+    /// Ask for page `next` of the current table, the cursor on its last row when
+    /// `at_end`.
+    pub(super) fn table_load_page(&mut self, next: usize, at_end: bool) {
+        use super::ext_tables::Land;
+        self.ask_table_page(next, if at_end { Land::Bottom } else { Land::Top });
     }
 
     /// F3 / "Hex: Find Next": repeat the stored query from just past the
@@ -1555,31 +1531,7 @@ pub(super) fn ceil_char(s: &str, i: usize) -> usize {
 /// `scroll_col` until the cumulative widths place `cur_col` inside the
 /// last painted body width (frame truth from the render).
 pub(super) fn sheet_follow_cursor(view: &mut crate::sheet::SheetView, idx: usize, visible: usize) {
-    let body_w = view.grid.body_w.max(8) as usize;
-    let Some(data) = view.sheets.get_mut(idx) else {
-        return;
-    };
-    if data.cur_row < data.scroll_row {
-        data.scroll_row = data.cur_row;
-    } else if visible > 0 && data.cur_row >= data.scroll_row + visible {
-        data.scroll_row = data.cur_row + 1 - visible;
-    }
-    if data.cur_col < data.scroll_col {
-        data.scroll_col = data.cur_col;
-    } else {
-        // Advance until the cursor column's right edge fits. `get`, since a
-        // caller that shrank the sheet may not have clamped the caret yet.
-        while data.scroll_col < data.cur_col {
-            let Some(span) = data.col_widths.get(data.scroll_col..=data.cur_col) else {
-                break;
-            };
-            let used: usize = span.iter().map(|&w| w as usize + 1).sum();
-            if used <= body_w {
-                break;
-            }
-            data.scroll_col += 1;
-        }
-    }
+    view.follow_cursor(idx, visible);
 }
 
 pub(super) fn sheet_visible_rows(inner: Rect) -> usize {
@@ -1674,6 +1626,7 @@ pub(super) fn seed_log_highlight_default_at_startup(on: bool) {
 pub(super) fn sheet_tab_state(ed: &Editor) -> Option<crate::session_state::OpenTabState> {
     let path = ed.path.clone()?;
     let (unsaved_text, sheet_cells) = ed.sheet_backup()?;
+    let program = ed.sheet.as_ref().and_then(|s| s.program.as_ref());
     Some(crate::session_state::OpenTabState {
         path: Some(path),
         cursor_row: 0,
@@ -1682,6 +1635,9 @@ pub(super) fn sheet_tab_state(ed: &Editor) -> Option<crate::session_state::OpenT
         scroll_col: 0,
         dirty: true,
         unsaved_text,
+        workbook_coordinates: false,
+        table_viewer: program.map(|p| p.key.clone()),
         sheet_cells,
+        sheet_formulas: Vec::new(),
     })
 }

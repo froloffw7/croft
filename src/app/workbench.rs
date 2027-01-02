@@ -108,16 +108,6 @@ impl ActivityIcon {
         }
     }
 
-    /// Whether the icon can be missing from a laid-out bar: CodeQL's until
-    /// the CodeQL extension is added, and the sponsor heart and the settings
-    /// gear on a bar too short for them. The rest are always there.
-    pub(super) fn optional(self) -> bool {
-        matches!(
-            self,
-            ActivityIcon::CodeQL | ActivityIcon::Sponsor | ActivityIcon::Settings
-        )
-    }
-
     /// The count badge the icon carries where the terminal shows pictures:
     /// the badge picture's Kitty image id and its ink. `None` for icons
     /// without one.
@@ -285,59 +275,7 @@ pub(super) const LAYOUT_ICON_CELLS_H: u16 = 1;
 /// icons, a one-column gap after the first two and a one-column right pad.
 pub(super) const LAYOUT_ICONS_W: u16 = (LAYOUT_ICON_CELLS_W + 1) * 3;
 
-/// Which edge the primary side bar (and the activity bar that flanks it) dock
-/// to. VS Code's "Primary Side Bar Position". Persisted via `crate::prefs`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum SideBarPosition {
-    #[default]
-    Left,
-    Right,
-}
-
-/// Horizontal span of the bottom panel (the terminal stack). Mirrors VS
-/// Code's "Panel Alignment": `Center` (default) spans the editor column;
-/// `Left`/`Right` hug that half of the editor column; `Justify` stretches the
-/// panel across the full content width, under the side bar. Persisted.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum PanelAlignment {
-    Left,
-    #[default]
-    Center,
-    Right,
-    Justify,
-}
-
-impl PanelAlignment {
-    /// Every alignment with its picker id and label, in the Customize
-    /// Layout popup's order (View: Set Panel Alignment…, #852).
-    pub(super) const OPTIONS: [(PanelAlignment, &'static str, &'static str); 4] = [
-        (PanelAlignment::Left, "left", "Left"),
-        (PanelAlignment::Center, "center", "Center"),
-        (PanelAlignment::Right, "right", "Right"),
-        (PanelAlignment::Justify, "justify", "Justify"),
-    ];
-}
-
-/// Where the quick input (command palette / Go to File) anchors vertically.
-/// VS Code's "Quick Input Position". Persisted.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum QuickInputPosition {
-    #[default]
-    Top,
-    Center,
-}
-
-impl QuickInputPosition {
-    /// Both positions with their picker id and label, in the Customize
-    /// Layout popup's order (View: Set Quick Input Position…, #852).
-    pub(super) const OPTIONS: [(QuickInputPosition, &'static str, &'static str); 2] = [
-        (QuickInputPosition::Top, "top", "Top"),
-        (QuickInputPosition::Center, "center", "Center"),
-    ];
-}
+pub(crate) use crate::layout_prefs::{PanelAlignment, QuickInputPosition, SideBarPosition};
 
 /// The editor rect for Centered Layout (#1585): `width` columns in the
 /// middle of `area`, or all of `area` when it is no wider than that.
@@ -449,26 +387,55 @@ pub(super) fn compute_chrome_layout(
     }
 }
 
-/// Pure horizontal placement of the bottom panel within its `band`. `Center`
-/// and `Justify` fill the band; `Left`/`Right` hug that half (clamped to a
-/// usable minimum). The leftover strip is painted with the editor background
-/// by the caller so it never ghosts.
-pub(super) fn panel_band_rect(band: Rect, alignment: PanelAlignment) -> Rect {
-    match alignment {
-        PanelAlignment::Center | PanelAlignment::Justify => band,
-        PanelAlignment::Left => Rect {
-            width: (band.width / 2).max(RIGHT_PANE_MIN).min(band.width),
-            ..band
-        },
-        PanelAlignment::Right => {
-            let w = (band.width / 2).max(RIGHT_PANE_MIN).min(band.width);
-            Rect {
-                x: band.x + band.width - w,
-                width: w,
-                ..band
-            }
-        }
+/// Pure horizontal placement of the bottom panel within `main` relative to the
+/// editor column `editor_col` (VS Code's Panel Alignment, #1429):
+/// - `Center`: spans the editor column only.
+/// - `Left`: spans from `main`'s left edge (under any left-side chrome) to
+///   `editor_col`'s right edge.
+/// - `Right`: spans from `editor_col`'s left edge to `main`'s right edge
+///   (under any right-side chrome).
+/// - `Justify`: spans the full width of `main`.
+///
+/// The panel is never narrower than `editor_col`.
+pub(super) fn panel_band_rect(
+    main: Rect,
+    editor_col: Rect,
+    panel_y: u16,
+    panel_h: u16,
+    alignment: PanelAlignment,
+) -> Rect {
+    let main_right = main.x.saturating_add(main.width);
+    let editor_right = editor_col.x.saturating_add(editor_col.width);
+    let (x, right) = match alignment {
+        PanelAlignment::Center => (editor_col.x, editor_right),
+        PanelAlignment::Left => (main.x, editor_right),
+        PanelAlignment::Right => (editor_col.x, main_right),
+        PanelAlignment::Justify => (main.x, main_right),
+    };
+    Rect {
+        x,
+        y: panel_y,
+        width: right.saturating_sub(x),
+        height: panel_h,
     }
+}
+
+/// Shorten a chrome column (`activity`, `primary_side`, `secondary_side`) so
+/// it stops at the bottom panel's top edge when the panel extends underneath
+/// it (#1429).
+pub(super) fn clip_chrome_above_panel(chrome: Option<Rect>, panel: Rect) -> Option<Rect> {
+    chrome.map(|r| {
+        let r_right = r.x.saturating_add(r.width);
+        let p_right = panel.x.saturating_add(panel.width);
+        if r.x < p_right && panel.x < r_right {
+            Rect {
+                height: panel.y.saturating_sub(r.y).min(r.height),
+                ..r
+            }
+        } else {
+            r
+        }
+    })
 }
 
 pub(super) fn activity_icon_glyph_x(bar: Rect) -> u16 {
@@ -690,6 +657,7 @@ pub(super) enum Bar {
     Remote,
     Search,
     SourceControl,
+    RunDebug,
     Testing,
     CommitGraph,
     Problems,
@@ -1401,11 +1369,11 @@ impl App {
         false
     }
 
-    /// Developer: Toggle Screencast Mode (VS Code's; Shift+F8 here): the
+    /// Developer: Toggle Screencast Mode (VS Code's; Ctrl+Shift+F8 here): the
     /// keys pressed show on screen for a recording until it is toggled off.
     pub(super) fn toggle_screencast_mode(&mut self) {
         self.status = String::from(if self.screencast.toggle() {
-            "Screencast Mode on: the keys you press show at the bottom (Shift+F8 to stop)"
+            "Screencast Mode on: the keys you press show at the bottom (Ctrl+Shift+F8 to stop)"
         } else {
             "Screencast Mode off"
         });
@@ -1416,17 +1384,25 @@ impl App {
     /// shell, which reads a sudo password with echo off. What the shell
     /// does echo is on screen already.
     pub(super) fn screencast_hides_typing(&self) -> bool {
-        self.input_prompt.as_ref().is_some_and(|p| p.masked)
-            || self
-                .connect_dialog
-                .as_ref()
-                .is_some_and(|d| d.input_is_secret())
-            || (self.focus == Pane::Terminal && !self.popup_open())
+        self.input_prompt.as_ref().is_some_and(|p| {
+            p.masked
+                || matches!(
+                    p.purpose,
+                    crate::widgets::input_prompt::InputPurpose::WebDialog { .. }
+                        | crate::widgets::input_prompt::InputPurpose::BrowserAddress { .. }
+                )
+        }) || self
+            .connect_dialog
+            .as_ref()
+            .is_some_and(|d| d.input_is_secret())
+            || ((self.focus == Pane::Terminal || self.web_preview_focused()) && !self.popup_open())
     }
 
     /// Screencast Mode's keys, over everything else, in the workspace above
     /// the status bar and the on-screen keyboard, and above the Zen hint
     /// while that shows; clear of the caret being typed at.
+    #[cold]
+    #[inline(never)]
     pub(super) fn render_screencast(&self, frame: &mut ratatui::Frame, main_area: Rect) {
         if !self.screencast.is_on() {
             return;
@@ -1534,6 +1510,9 @@ impl App {
 
     pub(super) fn render_activity_bar(&mut self, frame: &mut ratatui::Frame, area: Rect) {
         if area.width == 0 || area.height == 0 {
+            // No icon is drawn, so none keeps last frame's place for clicks
+            // or pictures.
+            self.sidebar_areas.activity_icons = ActivityBlocks::default();
             return;
         }
         // Keep the activity and PROBLEMS badges current before the post-draw
@@ -1571,7 +1550,13 @@ impl App {
         let mut blocks = ActivityBlocks::default();
         for icon in ActivityIcon::ALL {
             if let Some(slot) = icon.slot() {
-                blocks[icon] = activity_view_block(area, slot);
+                // A bar the bottom panel shortens (Left/Right alignment,
+                // #1429) leaves out the icons below its end, so none is drawn,
+                // pictured or clicked over the panel.
+                let block = activity_view_block(area, slot);
+                if block.bottom() <= area.bottom() {
+                    blocks[icon] = block;
+                }
             }
         }
         if !self.is_extension_enabled("codeql") {
@@ -1582,21 +1567,33 @@ impl App {
         blocks[ActivityIcon::Sponsor] = activity_sponsor_block(area, codeql_shown);
         // The baked icons cover their own rows in the chrome tone; Croft
         // Loch paints only the rows between them, so no icon cell is ever
-        // rewritten under its image.
+        // rewritten under its image. On Kitty with an `ambient_glow` theme
+        // (Croft Present), the icon PNGs are baked transparent so every
+        // row of the bar takes the chrome fill and receives the ambient glow.
         if self.overlays.activity.has_images()
             && let Some(s) = self.theme.surfaces()
         {
-            for y in area.top()..area.bottom() {
-                if !blocks.all().iter().any(|b| y >= b.top() && y < b.bottom()) {
-                    frame.render_widget(
-                        ratatui::widgets::Block::default().style(Style::default().bg(s.chrome())),
-                        Rect {
-                            x: area.x,
-                            y,
-                            width: area.width,
-                            height: 1,
-                        },
-                    );
+            if self.theme.ambient_glow().is_some()
+                && self.inline_protocol == crate::iterm2_inline::InlineImageProtocol::Kitty
+            {
+                frame.render_widget(
+                    ratatui::widgets::Block::default().style(Style::default().bg(s.chrome())),
+                    area,
+                );
+            } else {
+                for y in area.top()..area.bottom() {
+                    if !blocks.all().iter().any(|b| y >= b.top() && y < b.bottom()) {
+                        frame.render_widget(
+                            ratatui::widgets::Block::default()
+                                .style(Style::default().bg(s.chrome())),
+                            Rect {
+                                x: area.x,
+                                y,
+                                width: area.width,
+                                height: 1,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -1721,6 +1718,9 @@ impl App {
     }
 
     pub(super) fn set_sidebar_view(&mut self, view: SidebarView) {
+        if view != SidebarView::RunDebug {
+            self.run_debug.dismiss_repl_completions();
+        }
         // Choosing a sidebar view is a deliberate sidebar action, so it must
         // reveal under auto-hide (#260). No pin is needed: every arm below
         // focuses Pane::Tree, and auto-hide only collapses on a move to the
@@ -2188,16 +2188,20 @@ impl App {
                 let Some(splitter_y) = self.terminal_splitter_y else {
                     return;
                 };
-                // Right pane spans [splitter_y - editor_h, splitter_y +
-                // current_terminal_h). Compute the right-pane bottom from
-                // the captured height so a drag past it just clamps.
-                let bottom = splitter_y + self.terminal_height.unwrap_or(0);
-                let actual_bottom = if bottom == splitter_y {
-                    // Pre-drag we may have used a percent split; fall back
-                    // to the captured content height.
-                    splitter_y.saturating_add(self.last_content_height)
-                } else {
-                    bottom
+                // The panel grows up from its bottom edge as last drawn.
+                // Before the first drag no height is pinned (the default
+                // split), so `terminal_height` cannot give that edge, and
+                // the content height counted from the splitter overshot
+                // it: the first drag jumped the panel to its largest size.
+                let actual_bottom = match self.last_panel_area {
+                    Some(panel) => panel.y.saturating_add(panel.height),
+                    // Right pane spans [splitter_y - editor_h, splitter_y +
+                    // current_terminal_h). Compute the right-pane bottom from
+                    // the captured height so a drag past it just clamps.
+                    None => match self.terminal_height {
+                        Some(h) if h > 0 => splitter_y + h,
+                        _ => splitter_y.saturating_add(self.last_content_height),
+                    },
                 };
                 let new_h = actual_bottom.saturating_sub(row);
                 let max_h = self

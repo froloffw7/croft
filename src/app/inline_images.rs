@@ -60,6 +60,10 @@ pub(super) struct MinimapState {
     /// is waiting for the next bake (see [`MINIMAP_EDIT_REBAKE`]).
     pub(super) baked_at: Option<std::time::Instant>,
     pub(super) edit_pending: bool,
+    /// The first frame skipped the full-canvas ambient glow pass while
+    /// [`crate::startup_gate::first_frame_pending`] held; `tick_minimap`
+    /// requests one redraw as soon as the gate opens so the glow lands.
+    pub(super) glow_deferred: bool,
     /// The strip was last drawn as braille text, where the terminal cannot
     /// draw images (#1231); `content_h` then counts dot rows.
     pub(super) as_text: bool,
@@ -69,6 +73,156 @@ pub(super) struct MinimapState {
     /// Whether the editor was wide enough for the strip on the last frame,
     /// so turning the minimap on can say why it does not show.
     pub(super) room: bool,
+    /// When Kitty has already received the static base image (`KITTY_ID_MINIMAP`,
+    /// `z=0`) for this `(base.sig, x, y, w, h)`, scrolling only transmits the
+    /// tiny translucent viewport-slider overlay (`KITTY_ID_MINIMAP_VIEWPORT`, `z=1`).
+    pub(super) kitty_base_sent: Option<(MinimapSig, u16, u16, u16, u16)>,
+    /// Layout currently queued on [`Self::worker`] so repeated redraws while
+    /// encoding don't re-submit the exact same frame.
+    #[cfg(not(test))]
+    pub(super) pending_layout: Option<MinimapLayout>,
+    /// Monotonic generation bumped on hide/clear/new dispatch to ignore stale
+    /// off-thread minimap PNG encodes.
+    #[cfg(not(test))]
+    pub(super) worker_gen: u64,
+    /// Lazily spawned single-thread latest-wins background encoder so PNG
+    /// compression never stalls scrolling on the UI thread.
+    #[cfg(not(test))]
+    pub(super) worker: Option<MinimapWorker>,
+}
+
+/// Request sent to [`MinimapWorker`] to composite and encode a minimap image
+/// off the UI thread.
+#[cfg(not(test))]
+pub(super) struct MinimapJob {
+    pub(super) generation: u64,
+    pub(super) base_rgba: std::sync::Arc<Vec<u8>>,
+    pub(super) base_sig: MinimapSig,
+    pub(super) w: u32,
+    pub(super) h: u32,
+    pub(super) ch_px: u32,
+    pub(super) overlay: MinimapOverlay,
+    pub(super) protocol: crate::iterm2_inline::InlineImageProtocol,
+    pub(super) is_tmux: bool,
+    pub(super) desired: MinimapLayout,
+}
+
+/// Key identifying a cached Kitty `z=0` minimap base strip `(sig, x, y, w, h)`.
+#[cfg(not(test))]
+pub(super) type KittyBaseKey = (MinimapSig, u16, u16, u16, u16);
+
+/// Shared latest-wins slot plus shutdown flag for [`MinimapWorker`].
+#[cfg(not(test))]
+type MinimapSlot = std::sync::Arc<(
+    std::sync::Mutex<(Option<MinimapJob>, bool)>,
+    std::sync::Condvar,
+)>;
+
+/// Completed off-thread minimap encode ready to install on the UI thread.
+#[cfg(not(test))]
+pub(super) struct MinimapDone {
+    pub(super) generation: u64,
+    pub(super) payload: String,
+    pub(super) layout: MinimapLayout,
+    pub(super) kitty_base_key: Option<KittyBaseKey>,
+}
+
+/// Persistent single-thread latest-wins worker for off-thread minimap PNG
+/// compositing and protocol framing.
+#[cfg(not(test))]
+pub(super) struct MinimapWorker {
+    slot: MinimapSlot,
+    rx: std::sync::mpsc::Receiver<MinimapDone>,
+}
+
+#[cfg(not(test))]
+impl MinimapWorker {
+    /// Spawn the background minimap encoder thread.
+    pub(super) fn spawn() -> Self {
+        let slot = std::sync::Arc::new((
+            std::sync::Mutex::new((None::<MinimapJob>, false)),
+            std::sync::Condvar::new(),
+        ));
+        let worker_slot = std::sync::Arc::clone(&slot);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("croft-minimap".into())
+            .spawn(move || {
+                use crate::idle_wait::SendToUi as _;
+                let (lock, cvar) = &*worker_slot;
+                loop {
+                    let job = {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        while guard.0.is_none() && !guard.1 {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                        if guard.1 {
+                            break;
+                        }
+                        guard.0.take()
+                    };
+                    let Some(job) = job else {
+                        continue;
+                    };
+                    let encoded = encode_minimap_payload(
+                        &job.base_rgba,
+                        &job.base_sig,
+                        job.w,
+                        job.h,
+                        job.ch_px,
+                        job.overlay,
+                        job.protocol,
+                        job.is_tmux,
+                        &job.desired,
+                    );
+                    if let Some((payload, kitty_base_key)) = encoded {
+                        let _ = tx.send_to_ui(MinimapDone {
+                            generation: job.generation,
+                            payload,
+                            layout: job.desired,
+                            kitty_base_key,
+                        });
+                    }
+                }
+            });
+        Self { slot, rx }
+    }
+
+    /// Replace any queued job with `job` (latest-wins coalescing) and wake the
+    /// encoder thread.
+    pub(super) fn submit(&self, job: MinimapJob) {
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.0 = Some(job);
+            cvar.notify_one();
+        }
+    }
+
+    /// Non-blocking drain returning the most recent finished encode, if any.
+    pub(super) fn try_recv_latest(&self) -> Option<MinimapDone> {
+        let mut latest = None;
+        while let Ok(done) = self.rx.try_recv() {
+            latest = Some(done);
+        }
+        latest
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for MinimapWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.1 = true;
+            cvar.notify_one();
+        }
+    }
 }
 
 impl MinimapState {
@@ -83,9 +237,17 @@ impl MinimapState {
             content_h: 0,
             baked_at: None,
             edit_pending: false,
+            glow_deferred: false,
             as_text: false,
             text_cache: None,
             room: true,
+            kitty_base_sent: None,
+            #[cfg(not(test))]
+            pending_layout: None,
+            #[cfg(not(test))]
+            worker_gen: 0,
+            #[cfg(not(test))]
+            worker: None,
         }
     }
 }
@@ -169,6 +331,7 @@ pub(super) type MinimapSig = (
     (u8, u8, u8),
     (usize, usize),
     u64,
+    Option<(crate::theme::AmbientGlow, u16, u16, u16, u16)>,
 );
 
 /// Composite the per-frame overlays onto the cached raster: the translucent
@@ -253,13 +416,185 @@ pub(super) fn rgba_to_png(rgba: Vec<u8>, w: u32, h: u32) -> Option<Vec<u8>> {
         return None;
     }
     // Best compression with adaptive filters: the minimap is a small strip
-    // of flat colour runs, so this costs well under a millisecond and makes
-    // each bake about a quarter the size, which is what SSH carries (#682).
+    // of flat colour runs, so encoding off-thread in MinimapWorker keeps the
+    // UI thread free while making each bake ~4x smaller over SSH (#682).
     let mut out = Vec::new();
     PngEncoder::new_with_quality(&mut out, CompressionType::Best, FilterType::Adaptive)
         .write_image(&rgba, w, h, image::ExtendedColorType::Rgba8)
         .ok()?;
     Some(out)
+}
+
+/// Render only the translucent viewport box (and its 1px crisp border) into a
+/// minimal cell-aligned transparent RGBA strip covering cell rows
+/// `[row0, row0 + span_rows)` for Kitty's `z=1` overlay layer.
+///
+/// Returns `(rgba, row0, span_rows, box_h_px)`.
+pub(super) fn render_minimap_viewport_box_rgba(
+    w: u32,
+    h: u32,
+    ch_px: u32,
+    ov: &MinimapOverlay,
+) -> Option<(Vec<u8>, u16, u16, u32)> {
+    if ov.total == 0 || w == 0 || h == 0 || ch_px == 0 {
+        return None;
+    }
+    let row_y = |line: usize| (line as u64 * ov.content_h as u64 / ov.total as u64) as u32;
+    let y0 = row_y(ov.top);
+    let y1 = row_y((ov.top + ov.rows).min(ov.total)).clamp(y0 + 1, h);
+    let row0 = (y0 / ch_px) as u16;
+    let row1_excl = ((y1.saturating_sub(1)) / ch_px + 1) as u16;
+    let max_rows = (h / ch_px).max(1) as u16;
+    let row0 = row0.min(max_rows.saturating_sub(1));
+    let span_rows = row1_excl.saturating_sub(row0).clamp(1, max_rows - row0);
+    let box_h = (span_rows as u32) * ch_px;
+    let base_y = (row0 as u32) * ch_px;
+    let ly0 = y0.saturating_sub(base_y).min(box_h.saturating_sub(1));
+    let ly1 = y1.saturating_sub(base_y).clamp(ly0 + 1, box_h);
+
+    let mut buf = vec![0u8; (w as usize) * (box_h as usize) * 4];
+    let fill: [u8; 4] = if ov.light {
+        [0, 0, 0, 46]
+    } else {
+        [255, 255, 255, 46]
+    };
+    let edge: [u8; 4] = if ov.light {
+        [20, 20, 20, 200]
+    } else {
+        [235, 240, 250, 200]
+    };
+    let mut paint = |r0: u32, r1: u32, x0: u32, x1: u32, px: [u8; 4]| {
+        for y in r0..r1.min(box_h) {
+            let row_off = (y * w) as usize;
+            for x in x0..x1.min(w) {
+                let idx = (row_off + x as usize) * 4;
+                buf[idx..idx + 4].copy_from_slice(&px);
+            }
+        }
+    };
+    paint(ly0, ly1, 0, w, fill);
+    paint(ly0, ly0 + 1, 0, w, edge);
+    paint(ly1.saturating_sub(1), ly1, 0, w, edge);
+    paint(ly0, ly1, 0, 1, edge);
+    paint(ly0, ly1, w.saturating_sub(1), w, edge);
+    Some((buf, row0, span_rows, box_h))
+}
+
+/// Build the Kitty `z=1` viewport-slider escape positioned at `(cell_x, cell_y + row0)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_kitty_minimap_viewport_payload(
+    w: u32,
+    h: u32,
+    ch_px: u32,
+    cell_x: u16,
+    cell_y: u16,
+    cell_w: u16,
+    ov: &MinimapOverlay,
+    is_tmux: bool,
+) -> Option<String> {
+    let (rgba, row0, span_rows, box_h) = render_minimap_viewport_box_rgba(w, h, ch_px, ov)?;
+    let png = rgba_to_png(rgba, w, box_h)?;
+    let raw = crate::iterm2_inline::build_inline_image_kitty(
+        &png,
+        cell_w,
+        span_rows,
+        crate::iterm2_inline::KITTY_ID_MINIMAP_VIEWPORT,
+        crate::iterm2_inline::KITTY_ID_MINIMAP_VIEWPORT,
+        1,
+    );
+    let wrapped = crate::iterm2_inline::maybe_tmux_wrap(
+        crate::iterm2_inline::InlineImageProtocol::Kitty,
+        is_tmux,
+        raw,
+    );
+    if row0 == 0 {
+        Some(wrapped)
+    } else {
+        Some(format!(
+            "\x1b[{};{}H{wrapped}",
+            cell_y.saturating_add(row0) + 1,
+            cell_x + 1
+        ))
+    }
+}
+
+/// Composite and frame a full minimap payload off the UI thread.
+///
+/// On Kitty without a selection overlay, transmits the static code strip at
+/// `KITTY_ID_MINIMAP` (`z=0`) plus the small translucent viewport box at
+/// `KITTY_ID_MINIMAP_VIEWPORT` (`z=1`) so subsequent scroll frames only resend
+/// the ~240-byte viewport box.
+#[cfg(not(test))]
+#[allow(clippy::too_many_arguments)]
+fn encode_minimap_payload(
+    base_rgba: &[u8],
+    base_sig: &MinimapSig,
+    w: u32,
+    h: u32,
+    ch_px: u32,
+    overlay: MinimapOverlay,
+    protocol: crate::iterm2_inline::InlineImageProtocol,
+    is_tmux: bool,
+    desired: &MinimapLayout,
+) -> Option<(String, Option<KittyBaseKey>)> {
+    if protocol == crate::iterm2_inline::InlineImageProtocol::Kitty && overlay.selection.is_none() {
+        let base_png = rgba_to_png(base_rgba.to_vec(), w, h)?;
+        let raw_base = crate::iterm2_inline::build_inline_image_kitty(
+            &base_png,
+            desired.cell_w,
+            desired.cell_h,
+            crate::iterm2_inline::KITTY_ID_MINIMAP,
+            crate::iterm2_inline::KITTY_ID_MINIMAP,
+            0,
+        );
+        let mut combined = crate::iterm2_inline::maybe_tmux_wrap(protocol, is_tmux, raw_base);
+        if let Some(vp) = build_kitty_minimap_viewport_payload(
+            w,
+            h,
+            ch_px,
+            desired.cell_x,
+            desired.cell_y,
+            desired.cell_w,
+            &overlay,
+            is_tmux,
+        ) {
+            combined.push_str(&vp);
+        }
+        return Some((
+            combined,
+            Some((
+                base_sig.clone(),
+                desired.cell_x,
+                desired.cell_y,
+                desired.cell_w,
+                desired.cell_h,
+            )),
+        ));
+    }
+    let composited = composite_minimap_viewport(base_rgba, w, h, overlay);
+    let png = rgba_to_png(composited, w, h)?;
+    let raw = crate::iterm2_inline::build_inline_image(
+        protocol,
+        &png,
+        desired.cell_w,
+        desired.cell_h,
+        false,
+        crate::iterm2_inline::KITTY_ID_MINIMAP,
+    )?;
+    let mut payload = crate::iterm2_inline::maybe_tmux_wrap(protocol, is_tmux, raw);
+    if protocol == crate::iterm2_inline::InlineImageProtocol::Kitty {
+        // Clear any prior separate viewport overlay when falling back to a
+        // composited image (e.g. while a selection stripe is active).
+        let del = crate::iterm2_inline::maybe_tmux_wrap(
+            protocol,
+            is_tmux,
+            crate::iterm2_inline::delete_kitty_image(
+                crate::iterm2_inline::KITTY_ID_MINIMAP_VIEWPORT,
+            ),
+        );
+        payload.insert_str(0, &del);
+    }
+    Some((payload, None))
 }
 
 impl App {
@@ -281,18 +616,40 @@ impl App {
     /// SSH PTYs often report only rows/columns and leave pixel dimensions
     /// as zero, so fall back to a sane 10×20 cell estimate; OSC-1337 still
     /// scales the image to the requested cell rectangle.
-    /// The active theme's background as a fully-opaque image pixel. Used to
-    /// fill the OSC-1337 icon/hero canvases so the baked PNGs sit on the same
-    /// color as the surrounding (session-bg) panes, with no visible seam.
+    /// The active theme's background as an opaque image pixel. Used to letterbox
+    /// deep-z (`KITTY_Z_BELOW_TEXT_AND_BG`) images (editor previews, terminal
+    /// images, Markdown images, sidebar hero) whose cells stay `Color::Reset` on
+    /// Kitty so a non-black host terminal default background never bleeds into
+    /// letterbox bars.
     pub(super) fn theme_bg_pixel(&self) -> image::Rgba<u8> {
         let (r, g, b) = self.theme.editor_bg_rgb();
         image::Rgba([r, g, b, 0xff])
     }
 
+    /// The canvas fill for the welcome wordmark (`z=0`, painted above cell
+    /// backgrounds): transparent on Kitty under an `ambient_glow` theme so the
+    /// logo composites cleanly over the glowing canvas, opaque theme background
+    /// everywhere else.
+    pub(super) fn welcome_bg_pixel(&self) -> image::Rgba<u8> {
+        if self.theme.ambient_glow().is_some()
+            && self.inline_protocol == crate::iterm2_inline::InlineImageProtocol::Kitty
+        {
+            return image::Rgba([0, 0, 0, 0]);
+        }
+        self.theme_bg_pixel()
+    }
+
     /// The canvas fill for images that sit on chrome (the activity-bar icons
-    /// and every count badge): Croft Loch's chrome tone, the theme
-    /// background everywhere else.
+    /// and every count badge): transparent on Kitty under an `ambient_glow`
+    /// theme so icons composite over the glowing chrome cells, Croft Loch's
+    /// chrome tone on other `surfaces` themes, the theme background everywhere
+    /// else.
     pub(super) fn chrome_bg_pixel(&self) -> image::Rgba<u8> {
+        if self.theme.ambient_glow().is_some()
+            && self.inline_protocol == crate::iterm2_inline::InlineImageProtocol::Kitty
+        {
+            return image::Rgba([0, 0, 0, 0]);
+        }
         let (r, g, b) = self
             .theme
             .surfaces()
@@ -323,10 +680,8 @@ impl App {
     /// same clear frame must also delete every placement; the visible
     /// overlays re-emit themselves on the following post-draw flush. No-op on
     /// the iTerm2 path, where the clear already evicted the cached cells.
-    pub fn evict_inline_images_on_clear(&self) {
-        use std::io::Write;
+    pub fn evict_inline_images_on_clear_to(&self, out: &mut impl std::io::Write) {
         if self.inline_protocol == crate::iterm2_inline::InlineImageProtocol::Kitty {
-            let mut out = stdout();
             let _ = out.write_all(crate::iterm2_inline::delete_all_kitty_images().as_bytes());
             let _ = out.flush();
         }
@@ -743,7 +1098,17 @@ impl App {
         self.overlays.run_debug.clear_emitted();
     }
 
+    #[cfg(test)]
     pub fn flush_run_debug_icon_overlay(&mut self, drawn: &ratatui::buffer::Buffer) {
+        self.flush_run_debug_icon_overlay_to(drawn, &mut stdout());
+    }
+
+    /// Like [`Self::flush_run_debug_icon_overlay`], writing into `out`.
+    pub(super) fn flush_run_debug_icon_overlay_to(
+        &mut self,
+        drawn: &ratatui::buffer::Buffer,
+        out: &mut impl std::io::Write,
+    ) {
         if self.picture_waits(PictureSpot::RunDebugIcon) {
             return;
         }
@@ -792,13 +1157,7 @@ impl App {
         if !self.chrome_image_due("run_debug", &osc, at, drawn) {
             return;
         }
-        write_inline_image(
-            &mut stdout(),
-            cx,
-            cy,
-            osc.as_bytes(),
-            self.cursor_should_be_visible(),
-        );
+        write_inline_image(out, cx, cy, osc.as_bytes(), self.cursor_should_be_visible());
         self.overlays.run_debug.mark_emitted_at((cx, cy));
     }
 
@@ -819,7 +1178,18 @@ impl App {
     /// Clears when the panel strip is hidden or the count is zero, and waits
     /// while a pop-up is open; arms a one-shot clear when the anchor moves so
     /// no ghost stacks.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn flush_problems_badge_overlay(&mut self, drawn: &ratatui::buffer::Buffer) {
+        self.flush_problems_badge_overlay_to(drawn, &mut stdout());
+    }
+
+    /// Like [`Self::flush_problems_badge_overlay`], writing into `out`.
+    pub(super) fn flush_problems_badge_overlay_to(
+        &mut self,
+        drawn: &ratatui::buffer::Buffer,
+        out: &mut impl std::io::Write,
+    ) {
         if self.picture_waits(PictureSpot::ProblemsBadge) {
             return;
         }
@@ -850,13 +1220,7 @@ impl App {
         if !self.chrome_image_due("problems_badge", &osc, at, drawn) {
             return;
         }
-        write_inline_image(
-            &mut stdout(),
-            cx,
-            cy,
-            osc.as_bytes(),
-            self.cursor_should_be_visible(),
-        );
+        write_inline_image(out, cx, cy, osc.as_bytes(), self.cursor_should_be_visible());
         self.overlays.problems_badge.mark_emitted_at((cx, cy));
     }
 
@@ -866,7 +1230,17 @@ impl App {
     /// terminal can't render inline images. Called from the post-draw
     /// flush each frame so iTerm2 keeps the image painted even after
     /// surrounding cells redraw.
+    #[cfg(test)]
     pub fn flush_no_repo_hero_overlay(&mut self, drawn: &ratatui::buffer::Buffer) {
+        self.flush_no_repo_hero_overlay_to(drawn, &mut stdout());
+    }
+
+    /// Like [`Self::flush_no_repo_hero_overlay`], writing into `out`.
+    pub(super) fn flush_no_repo_hero_overlay_to(
+        &mut self,
+        drawn: &ratatui::buffer::Buffer,
+        out: &mut impl std::io::Write,
+    ) {
         if self.picture_waits(PictureSpot::SourceControlHero) {
             return;
         }
@@ -927,7 +1301,7 @@ impl App {
             return;
         }
         write_inline_image(
-            &mut stdout(),
+            out,
             hero.x,
             hero.y,
             osc.as_bytes(),
@@ -943,7 +1317,17 @@ impl App {
     /// `consume_ssh_empty_state_image_clear()` so iTerm2 evicts the
     /// cached image cells — otherwise the illustration ghosts onto
     /// whatever view (Explorer / Search / …) replaces it.
+    #[cfg(test)]
     pub fn flush_ssh_empty_state_overlay(&mut self, drawn: &ratatui::buffer::Buffer) {
+        self.flush_ssh_empty_state_overlay_to(drawn, &mut stdout());
+    }
+
+    /// Like [`Self::flush_ssh_empty_state_overlay`], writing into `out`.
+    pub(super) fn flush_ssh_empty_state_overlay_to(
+        &mut self,
+        drawn: &ratatui::buffer::Buffer,
+        out: &mut impl std::io::Write,
+    ) {
         let should_show = !self.picture_waits(PictureSpot::SshIllustration)
             && self.show_tree
             && self.sidebar_view == SidebarView::Remote
@@ -967,13 +1351,7 @@ impl App {
         if self.update_card_covers(at) || !self.chrome_image_due("ssh", &osc, at, drawn) {
             return;
         }
-        write_inline_image(
-            &mut stdout(),
-            cx,
-            cy,
-            osc.as_bytes(),
-            self.cursor_should_be_visible(),
-        );
+        write_inline_image(out, cx, cy, osc.as_bytes(), self.cursor_should_be_visible());
         self.overlays.ssh.mark_displayed();
     }
 
@@ -1030,6 +1408,8 @@ impl App {
     /// ghost). Re-mark the icons dirty so they re-emit, and — in images mode,
     /// the only state the stale layer can exist in — arm a one-shot
     /// `terminal.clear()` so iTerm2 drops the cached bitmaps first.
+    #[cold]
+    #[inline(never)]
     pub fn on_resize(&mut self) {
         self.overlays.activity.mark_dirty();
         if self.overlays.activity.has_images() {
@@ -1087,8 +1467,14 @@ impl App {
     /// the last writer wins each cell, re-emitting the box here puts it on top
     /// while the illustration itself stays fully painted everywhere else.
     /// No-op unless a tooltip is showing and actually lands on an illustration.
+    #[cfg(test)]
     pub fn flush_tooltip_over_image(&mut self) {
-        use std::io::Write;
+        self.flush_tooltip_over_image_to(&mut stdout());
+    }
+
+    /// Like [`Self::flush_tooltip_over_image`], writing into `out` so the
+    /// synchronized frame buffer carries it in a single syscall.
+    pub(super) fn flush_tooltip_over_image_to(&mut self, out: &mut impl std::io::Write) {
         // Only the cell-buffer protocols (iTerm2 OSC-1337, Sixel) need this: a
         // later text write wins those cells. The Kitty path instead places the
         // illustration at a deep-negative z so text already draws on top, and
@@ -1116,7 +1502,6 @@ impl App {
         // the illustration it covers, exactly like a floating tooltip.
         let mut buf = ratatui::buffer::Buffer::empty(area);
         ratatui::widgets::Widget::render(popup, area, &mut buf);
-        let mut out = stdout();
         let cursor_on = self.cursor_should_be_visible();
         let _ = write!(out, "\x1b[?25l\x1b[s");
         for y in area.top()..area.bottom() {
@@ -1149,15 +1534,14 @@ impl App {
             return Vec::new();
         };
         let icons = self.sidebar_areas.activity_icons;
-        // The activity bar is all-or-nothing: emit its icons only when every
-        // icon that is always there is laid out (a partial bar would look
-        // broken). When it's hidden (Customize Layout / Zen) the blocks are
-        // zero-width and skipped, but the layout toolbar icons below still
-        // emit independently.
-        let activity_ready = ActivityIcon::ALL
-            .into_iter()
-            .filter(|icon| !icon.optional())
-            .all(|icon| icons[icon].width > 0);
+        // The activity bar emits its icons once it is laid out. When it's
+        // hidden (Customize Layout / Zen) the blocks are all zero-width and
+        // skipped, but the layout toolbar icons below still emit
+        // independently. A bar the bottom panel shortens (Left/Right panel
+        // alignment, #1429) lays out only the icons that fit above the
+        // panel: those still show, and the rest are skipped with their
+        // badges, so no picture lands on the panel.
+        let activity_ready = icons.all().iter().any(|block| block.width > 0);
         // The shortcuts modal and file finder are centered over the editor
         // column, not the far-left activity bar, so the icons stay visible
         // beside them. Suppress an icon only when its block actually
@@ -1193,6 +1577,9 @@ impl App {
             // Dropping one from the list when its count hits zero shifts the
             // emit positions, which arms the overlay's move-detection clear.
             for icon in ActivityIcon::ALL {
+                if icons[icon].width == 0 {
+                    continue;
+                }
                 if let Some(badge) = self.activity_badges[icon as usize].placed(icons[icon]) {
                     blocks.push(badge);
                 }
@@ -1258,14 +1645,14 @@ impl App {
     /// menu's actions rather than a separate flag that could drift out of sync
     /// with the many places the menu is dismissed.
     pub(super) fn settings_menu_active(&self) -> bool {
-        self.context_menu.as_ref().is_some_and(|menu| {
-            menu.items.iter().any(|entry| {
-                matches!(
-                    entry.action(),
-                    Some(MenuAction::OpenThemePicker | MenuAction::SetTheme(_))
-                )
+        self.list_picker
+            .as_ref()
+            .is_some_and(|p| p.purpose == crate::widgets::list_picker::ListPurpose::ColorTheme)
+            || self.context_menu.as_ref().is_some_and(|menu| {
+                menu.items
+                    .iter()
+                    .any(|entry| matches!(entry.action(), Some(MenuAction::OpenThemePicker)))
             })
-        })
     }
 
     /// Only iTerm2 evicts cached images, so only there do the activity
@@ -1400,6 +1787,19 @@ impl App {
         let cell_h = editor_area
             .height
             .saturating_sub(tab_strip + 2 * border + header);
+        let tab_id = self.group_on_side(side).map(|group| group.tab_id);
+        let live = self
+            .web_previews
+            .iter_mut()
+            .find(|p| Some(p.tab_id) == tab_id);
+        let is_live = live.is_some();
+        let full = Rect::new(cell_x, cell_y, cell_w, cell_h);
+        let Rect {
+            x: cell_x,
+            y: cell_y,
+            width: cell_w,
+            height: cell_h,
+        } = live.map_or(full, |preview| preview.place(full));
         let desired = EditorImageLayout {
             cell_x,
             cell_y,
@@ -1437,7 +1837,15 @@ impl App {
         if self.overlays.editor[side].layout_matches(&desired) {
             return;
         }
-        self.overlays.editor[side].request_clear_if_displayed();
+        // A new web frame replaces the same placement. Clearing every image
+        // in the workspace on every animation frame makes the UI blink.
+        if !is_live
+            || !self.overlays.editor[side].layout().is_some_and(|old| {
+                (old.cell_x, old.cell_y, old.cell_w, old.cell_h) == (cell_x, cell_y, cell_w, cell_h)
+            })
+        {
+            self.overlays.editor[side].request_clear_if_displayed();
+        }
         let canvas_w = cell_w as u32 * cw_px;
         let canvas_h = cell_h as u32 * ch_px;
         let bg = self.theme_bg_pixel();
@@ -1445,30 +1853,38 @@ impl App {
         // and the layout key above used, so all three always describe one
         // group; the borrow ends at the last use inside the bake, before we
         // store into the slot.
-        let baked = {
+        let raw = {
             let Some(image) = self.group_on_side(side).and_then(|g| g.image.as_ref()) else {
                 return;
             };
-            crate::iterm2_inline::fit_image_auto(&image.bytes, canvas_w, canvas_h, bg)
+            // TGK already sized the PNG in cells. A second decode, resize
+            // and encode would block typing and skew pointer coordinates.
+            let fitted;
+            let png = if is_live {
+                (!image.bytes.is_empty()).then_some(image.bytes.as_slice())
+            } else {
+                fitted = crate::iterm2_inline::fit_image_auto(&image.bytes, canvas_w, canvas_h, bg);
+                fitted.as_deref().ok()
+            };
+            png.and_then(|png| {
+                crate::iterm2_inline::build_inline_image_z(
+                    self.inline_protocol,
+                    png,
+                    cell_w,
+                    cell_h,
+                    false,
+                    crate::iterm2_inline::KITTY_ID_EDITOR_BASE + side as u32,
+                    // Below text and below non-default background cells, so a
+                    // right-click menu or any other opaque popup paints fully on
+                    // top. The preview still shows: on Kitty the editor widget
+                    // keeps its canvas at the DEFAULT bg (`image_canvas_bg`),
+                    // which this z stays above — an explicit canvas fill would
+                    // paint over the picture. Same placement the sidebar
+                    // illustrations use.
+                    crate::iterm2_inline::KITTY_Z_BELOW_TEXT_AND_BG,
+                )
+            })
         };
-        let raw = baked.ok().and_then(|baked| {
-            crate::iterm2_inline::build_inline_image_z(
-                self.inline_protocol,
-                &baked,
-                cell_w,
-                cell_h,
-                false,
-                crate::iterm2_inline::KITTY_ID_EDITOR_BASE + side as u32,
-                // Below text and below non-default background cells, so a
-                // right-click menu or any other opaque popup paints fully on
-                // top. The preview still shows: on Kitty the editor widget
-                // keeps its canvas at the DEFAULT bg (`image_canvas_bg`),
-                // which this z stays above — an explicit canvas fill would
-                // paint over the picture. Same placement the sidebar
-                // illustrations use.
-                crate::iterm2_inline::KITTY_Z_BELOW_TEXT_AND_BG,
-            )
-        });
         match raw {
             Some(raw) => {
                 let osc = self.wrap_for_terminal(raw);
@@ -1815,6 +2231,15 @@ impl App {
     /// raster and just recomposites the viewport box. The per-frame hot path
     /// early-returns at `layout_matches` before any allocation.
     pub(super) fn update_minimap_overlay(&mut self, strip: Rect) {
+        self.update_minimap_overlay_deferring(strip, crate::startup_gate::first_frame_pending());
+    }
+
+    /// Inner implementation of [`Self::update_minimap_overlay`]. When
+    /// `defer_glow` holds (during a launch's first frame), skips the
+    /// full-canvas ambient glow pixel pass and records `glow_deferred` so
+    /// [`Self::tick_minimap`] requests one redraw as soon as the first frame
+    /// finishes.
+    pub(super) fn update_minimap_overlay_deferring(&mut self, strip: Rect, defer_glow: bool) {
         if !self.minimap.visible || !self.inline_images_enabled() {
             self.disable_minimap_image();
             return;
@@ -1861,6 +2286,15 @@ impl App {
             self.editor.path.hash(&mut h);
             (h.finish(), span)
         };
+        let deferred_glow = defer_glow && self.theme.ambient_glow().is_some();
+        self.minimap.glow_deferred = deferred_glow;
+        let glow_layout = if deferred_glow {
+            None
+        } else {
+            self.theme
+                .ambient_glow()
+                .map(|g| (g, self.last_frame_area.width, self.last_frame_area.height))
+        };
         let desired = MinimapLayout {
             cell_x: strip.x,
             cell_y: strip.y,
@@ -1873,6 +2307,7 @@ impl App {
             highlight_generation: self.editor.highlight_generation(),
             side: self.minimap.side,
             bg,
+            glow: glow_layout,
             selection,
             doc,
         };
@@ -1905,6 +2340,7 @@ impl App {
                     prev.rows,
                     prev.side,
                     prev.bg,
+                    prev.glow,
                     prev.selection,
                     prev.doc,
                 ) == (
@@ -1912,6 +2348,7 @@ impl App {
                     desired.rows,
                     desired.side,
                     desired.bg,
+                    desired.glow,
                     desired.selection,
                     desired.doc,
                 )
@@ -1941,6 +2378,19 @@ impl App {
         // Luminance picks the default text color and the viewport tint so the
         // box reads on either theme.
         let light = 0.299 * bg.0 as f32 + 0.587 * bg.1 as f32 + 0.114 * bg.2 as f32 > 140.0;
+        let glow_sig = if deferred_glow {
+            None
+        } else {
+            self.theme.ambient_glow().map(|g| {
+                (
+                    g,
+                    strip.x,
+                    strip.y,
+                    self.last_frame_area.width,
+                    self.last_frame_area.height,
+                )
+            })
+        };
         let sig = (
             self.editor.path.clone(),
             edit_seq,
@@ -1949,6 +2399,7 @@ impl App {
             bg,
             span,
             self.editor.highlight_generation(),
+            glow_sig,
         );
         if self.minimap.base.as_ref().map(|b| &b.sig) != Some(&sig) {
             let fg = if light {
@@ -1956,47 +2407,121 @@ impl App {
             } else {
                 (0xc5, 0xcd, 0xd9)
             };
-            let rgba = self
+            let mut rgba = self
                 .editor
                 .minimap_rgba(canvas_w, canvas_h, content_h, bg, fg);
+            if let Some((glow, sx, sy, fw, fh)) = glow_sig
+                && fw > 0
+                && fh > 0
+            {
+                let max_x = f32::from(fw.saturating_sub(1)).max(1.0);
+                let max_y = f32::from(fh.saturating_sub(1)).max(1.0);
+                for py in 0..canvas_h {
+                    let row = f32::from(sy) + py as f32 / ch_px as f32;
+                    let v = (row / max_y).clamp(0.0, 1.0);
+                    for px in 0..canvas_w {
+                        let idx = ((py * canvas_w + px) * 4) as usize;
+                        if (rgba[idx], rgba[idx + 1], rgba[idx + 2]) == bg {
+                            let col = f32::from(sx) + px as f32 / cw_px as f32;
+                            let u = (col / max_x).clamp(0.0, 1.0);
+                            let (r, g, b) = glow.apply_to_surface(bg, u, v, 1.0);
+                            rgba[idx] = r;
+                            rgba[idx + 1] = g;
+                            rgba[idx + 2] = b;
+                        }
+                    }
+                }
+            }
             self.minimap.base = Some(MinimapBase {
-                rgba,
+                rgba: std::sync::Arc::new(rgba),
                 w: canvas_w,
                 h: canvas_h,
                 sig,
             });
+            self.minimap.kitty_base_sent = None;
         }
         let Some(base) = self.minimap.base.as_ref() else {
             return;
         };
-        let composited = composite_minimap_viewport(
-            &base.rgba,
-            base.w,
-            base.h,
-            MinimapOverlay {
-                top,
-                rows,
-                total,
-                light,
-                selection,
-                sel_rgb: self.theme.selection_rgb(),
-                content_h,
-            },
-        );
-        let (bw, bh) = (base.w, base.h);
-        let Some(png) = rgba_to_png(composited, bw, bh) else {
-            return;
+        let overlay = MinimapOverlay {
+            top,
+            rows,
+            total,
+            light,
+            selection,
+            sel_rgb: self.theme.selection_rgb(),
+            content_h,
         };
-        if let Some(raw) = crate::iterm2_inline::build_inline_image(
-            self.inline_protocol,
-            &png,
-            cell_w,
-            cell_h,
-            false,
-            crate::iterm2_inline::KITTY_ID_MINIMAP,
-        ) {
-            let osc = self.wrap_for_terminal(raw);
-            self.overlays.minimap.set(osc, desired);
+        #[cfg(not(test))]
+        {
+            let base_key = (base.sig.clone(), strip.x, strip.y, cell_w, cell_h);
+            // Kitty 2-layer fast path: static code strip is already displayed at
+            // z=0, so scrolling only transmits the tiny z=1 viewport box (~240 B)
+            // with zero base PNG re-encode.
+            if self.inline_protocol == crate::iterm2_inline::InlineImageProtocol::Kitty
+                && !placement_moved
+                && selection.is_none()
+                && self.minimap.kitty_base_sent.as_ref() == Some(&base_key)
+                && let Some(vp) = build_kitty_minimap_viewport_payload(
+                    base.w,
+                    base.h,
+                    ch_px,
+                    strip.x,
+                    strip.y,
+                    cell_w,
+                    &overlay,
+                    crate::iterm2_inline::detect_tmux(),
+                )
+            {
+                self.minimap.pending_layout = None;
+                self.minimap.worker_gen = self.minimap.worker_gen.wrapping_add(1);
+                self.overlays.minimap.set(vp, desired);
+                return;
+            }
+            // Offload full-strip PNG compositing/encoding (iTerm2, Sixel, or
+            // Kitty base upload) to the persistent latest-wins worker so scroll
+            // frames never stall the UI thread.
+            if self.minimap.pending_layout.as_ref() == Some(&desired) {
+                return;
+            }
+            self.minimap.worker_gen = self.minimap.worker_gen.wrapping_add(1);
+            let generation = self.minimap.worker_gen;
+            let job = MinimapJob {
+                generation,
+                base_rgba: std::sync::Arc::clone(&base.rgba),
+                base_sig: base.sig.clone(),
+                w: base.w,
+                h: base.h,
+                ch_px,
+                overlay,
+                protocol: self.inline_protocol,
+                is_tmux: crate::iterm2_inline::detect_tmux(),
+                desired: desired.clone(),
+            };
+            self.minimap.pending_layout = Some(desired);
+            self.minimap
+                .worker
+                .get_or_insert_with(MinimapWorker::spawn)
+                .submit(job);
+        }
+        #[cfg(test)]
+        {
+            let composited = composite_minimap_viewport(&base.rgba, base.w, base.h, overlay);
+            let (bw, bh) = (base.w, base.h);
+            let Some(png) = rgba_to_png(composited, bw, bh) else {
+                return;
+            };
+            if let Some(raw) = crate::iterm2_inline::build_inline_image(
+                self.inline_protocol,
+                &png,
+                cell_w,
+                cell_h,
+                false,
+                crate::iterm2_inline::KITTY_ID_MINIMAP,
+            ) {
+                let osc = self.wrap_for_terminal(raw);
+                self.overlays.minimap.set(osc, desired);
+            }
         }
     }
 
@@ -2005,6 +2530,36 @@ impl App {
     /// bakes (the wait is over), and if the minimap was hidden meanwhile
     /// nothing is left pending to redraw for, forever.
     pub fn tick_minimap(&mut self) -> bool {
+        self.tick_minimap_with_pending(crate::startup_gate::first_frame_pending())
+    }
+
+    /// Inner implementation of [`Self::tick_minimap`], parameterised on
+    /// `first_frame_pending` so tests can exercise deferred ambient-glow
+    /// rebakes without mutating the process-global startup gate.
+    pub(super) fn tick_minimap_with_pending(&mut self, first_frame_pending: bool) -> bool {
+        #[cfg(not(test))]
+        let worker_landed = if let Some(done) = self
+            .minimap
+            .worker
+            .as_ref()
+            .and_then(MinimapWorker::try_recv_latest)
+            && done.generation == self.minimap.worker_gen
+            && self.minimap.visible
+        {
+            self.minimap.pending_layout = None;
+            self.minimap.kitty_base_sent = done.kitty_base_key;
+            self.overlays.minimap.set(done.payload, done.layout);
+            true
+        } else {
+            false
+        };
+        #[cfg(test)]
+        let worker_landed = false;
+        if self.minimap.glow_deferred && !first_frame_pending {
+            self.minimap.glow_deferred = false;
+            self.minimap.edit_pending = false;
+            return true;
+        }
         let due = self.minimap.edit_pending
             && self
                 .minimap
@@ -2013,13 +2568,20 @@ impl App {
         if due {
             self.minimap.edit_pending = false;
         }
-        due
+        worker_landed || due
     }
 
     pub(super) fn disable_minimap_image(&mut self) {
         self.overlays.minimap.disable();
         self.minimap.img_rect = Rect::default();
         self.minimap.as_text = false;
+        self.minimap.glow_deferred = false;
+        self.minimap.kitty_base_sent = None;
+        #[cfg(not(test))]
+        {
+            self.minimap.pending_layout = None;
+            self.minimap.worker_gen = self.minimap.worker_gen.wrapping_add(1);
+        }
     }
 
     /// Draw the minimap into `strip`: the raster where the terminal draws
@@ -2041,6 +2603,7 @@ impl App {
     pub(super) fn render_text_minimap(&mut self, buf: &mut ratatui::buffer::Buffer, strip: Rect) {
         self.minimap.img_rect = strip;
         self.minimap.as_text = true;
+        self.minimap.glow_deferred = false;
         if strip.width == 0 || strip.height == 0 {
             return;
         }
@@ -2057,16 +2620,28 @@ impl App {
         } else {
             (0xc5, 0xcd, 0xd9)
         };
-        let sig = (
-            self.editor.path.clone(),
-            self.editor.edit_seq,
-            w,
-            h,
-            bg,
-            (first, end),
-            self.editor.highlight_generation(),
-        );
-        if self.minimap.text_cache.as_ref().map(|(k, _)| k) != Some(&sig) {
+        let hi_gen = self.editor.highlight_generation();
+        let cache_hit = self.minimap.text_cache.as_ref().is_some_and(|(k, _)| {
+            k.0.as_deref() == self.editor.path.as_deref()
+                && k.1 == self.editor.edit_seq
+                && k.2 == w
+                && k.3 == h
+                && k.4 == bg
+                && k.5 == (first, end)
+                && k.6 == hi_gen
+                && k.7.is_none()
+        });
+        if !cache_hit {
+            let sig = (
+                self.editor.path.clone(),
+                self.editor.edit_seq,
+                w,
+                h,
+                bg,
+                (first, end),
+                hi_gen,
+                None,
+            );
             let rgba = self.editor.minimap_rgba(w, h, content_h, bg, fg);
             let cells = braille_minimap(&rgba, w, h, bg, strip.width, strip.height);
             self.minimap.text_cache = Some((sig, cells));
@@ -2149,7 +2724,16 @@ impl App {
     /// raster image occupies `image_rect` (aligned to the editor's text rows).
     pub(super) fn carve_minimap(&mut self, editor_area: Rect) -> Option<(Rect, Rect, Rect)> {
         self.minimap.room = editor_area.width >= MINIMAP_WIDTH_CELLS + MINIMAP_MIN_EDITOR_WIDTH;
-        if !self.minimap.visible || !self.minimap.room {
+        // A live page has no source minimap. Reserving the strip on focus
+        // changes its width halfway through the click that focused it.
+        if !self.minimap.visible
+            || !self.minimap.room
+            || self
+                .editor
+                .image
+                .as_ref()
+                .is_some_and(|image| image.live_header.is_some())
+        {
             return None;
         }
         let w = MINIMAP_WIDTH_CELLS;
@@ -2206,11 +2790,20 @@ impl App {
         buf.set_style(strip_row, Style::default().bg(self.theme.tab_strip_bg()));
         let body = self.editor.last_body;
         if body.height >= 2 && body.y > column.y && body.y < column.bottom() {
+            let seam_fg = if self.theme.ambient_glow().is_some()
+                && self.theme.gradient()
+                && self.focus == Pane::Editor
+                && !self.popup_open()
+            {
+                crate::gradient::rgb_color(crate::gradient::GRAD_TR)
+            } else {
+                t.hairline()
+            };
             for x in column.left()..column.right() {
                 let cell = &mut buf[(x, body.y)];
                 if cell.symbol() == " " {
                     cell.set_symbol("\u{2594}");
-                    cell.set_fg(t.hairline());
+                    cell.set_fg(seam_fg);
                 }
             }
         }
@@ -2405,14 +2998,31 @@ pub(super) fn cells_fingerprint(
 impl App {
     /// This frame's [`ImageUnderlays`], read from the buffer just drawn.
     pub(super) fn image_underlays(&self, buf: &ratatui::buffer::Buffer) -> ImageUnderlays {
+        if !self.inline_images_enabled() {
+            return ImageUnderlays {
+                activity: Vec::new(),
+                editor: [0, 0],
+                terminal: 0,
+                markdown: 0,
+                minimap: 0,
+            };
+        }
         // A one-cell ring around each icon's block (the widest is 4x2).
-        let activity: Vec<u64> = self
-            .overlays
-            .activity
-            .last_positions()
-            .iter()
-            .map(|&(x, y)| cells_fingerprint(buf, x.saturating_sub(1), y.saturating_sub(1), 6, 4))
-            .collect();
+        // Only iTerm2 uses neighbourhood keepalive; Kitty and Sixel never read
+        // `activity`, so skipping the allocation and SipHash loops saves work
+        // on every frame.
+        let activity: Vec<u64> = if self.activity_keepalive_allowed() {
+            self.overlays
+                .activity
+                .last_positions()
+                .iter()
+                .map(|&(x, y)| {
+                    cells_fingerprint(buf, x.saturating_sub(1), y.saturating_sub(1), 6, 4)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Kitty keeps pictures on their own layer: text written into the
         // cells never deletes a placement (only a delete command or a screen
         // clear does, and both forget what was sent). So on Kitty the cells
@@ -2449,15 +3059,19 @@ impl App {
     }
 
     /// Send the small chrome pictures due this frame (the Run and Debug
-    /// icon, the PROBLEMS badge, the source-control and SSH illustrations),
-    /// then forget the ones not on screen. `drawn` is the frame ratatui just
-    /// drew, read in place for the cells around each picture: nothing copies
-    /// it (#2062).
-    pub(super) fn flush_chrome_images(&mut self, drawn: &ratatui::buffer::Buffer) {
-        self.flush_run_debug_icon_overlay(drawn);
-        self.flush_problems_badge_overlay(drawn);
-        self.flush_no_repo_hero_overlay(drawn);
-        self.flush_ssh_empty_state_overlay(drawn);
+    /// icon, the PROBLEMS badge, the source-control and SSH illustrations)
+    /// into `out`, then forget the ones not on screen. `drawn` is the frame
+    /// ratatui just drew, read in place for the cells around each picture:
+    /// nothing copies it (#2062).
+    pub(super) fn flush_chrome_images_to(
+        &mut self,
+        drawn: &ratatui::buffer::Buffer,
+        out: &mut impl std::io::Write,
+    ) {
+        self.flush_run_debug_icon_overlay_to(drawn, out);
+        self.flush_problems_badge_overlay_to(drawn, out);
+        self.flush_no_repo_hero_overlay_to(drawn, out);
+        self.flush_ssh_empty_state_overlay_to(drawn, out);
         self.end_chrome_flush();
     }
 
@@ -2512,5 +3126,61 @@ impl App {
         self.overlays.terminal_image.forget_sent();
         self.overlays.markdown_image.forget_sent();
         self.overlays.minimap.forget_sent();
+        if self.minimap.kitty_base_sent.take().is_some() {
+            // A viewport-only scroll may have replaced the cached minimap
+            // payload with just the z=1 slider; invalidate layout so the next
+            // render re-uploads both the z=0 base strip and the slider.
+            self.overlays.minimap.invalidate_layout();
+        }
+        #[cfg(not(test))]
+        {
+            self.minimap.pending_layout = None;
+            self.minimap.worker_gen = self.minimap.worker_gen.wrapping_add(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod kitty_minimap_viewport_tests {
+    use super::*;
+
+    #[test]
+    fn viewport_box_is_cell_aligned_and_compact() {
+        let ov = MinimapOverlay {
+            top: 200,
+            rows: 40,
+            total: 1000,
+            light: false,
+            selection: None,
+            sel_rgb: (80, 140, 220),
+            content_h: 400,
+        };
+        let (rgba, row0, span_rows, box_h) =
+            render_minimap_viewport_box_rgba(80, 400, 16, &ov).expect("viewport box");
+        assert_eq!(row0, 5); // y0 = 80px / 16px = cell row 5
+        assert!(span_rows >= 1);
+        assert_eq!(box_h, u32::from(span_rows) * 16);
+        assert_eq!(rgba.len(), 80 * (box_h as usize) * 4);
+        // Must contain non-zero alpha pixels for the translucent box border/fill.
+        assert!(rgba.chunks_exact(4).any(|px| px[3] > 0));
+
+        let payload = build_kitty_minimap_viewport_payload(80, 400, 16, 120, 2, 10, &ov, false)
+            .expect("kitty viewport payload");
+        assert!(payload.contains("z=1"), "expected z=1 layer in {payload:?}");
+        assert!(
+            payload.contains(&format!(
+                "i={}",
+                crate::iterm2_inline::KITTY_ID_MINIMAP_VIEWPORT
+            )),
+            "expected viewport kitty id in {payload:?}"
+        );
+        // Should include cursor positioning to cell_y + row0 + 1 (1-based) = 8, col 121.
+        assert!(payload.starts_with("\x1b[8;121H"));
+        // Compact flat RGBA box PNG should stay well under 2 KiB on the wire.
+        assert!(
+            payload.len() < 2048,
+            "viewport payload unexpectedly large: {} bytes",
+            payload.len()
+        );
     }
 }

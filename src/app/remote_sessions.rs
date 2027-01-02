@@ -1259,6 +1259,7 @@ impl App {
         match action {
             PortToastAction::ForwardAndOpen => self.request_remote_forward(port, true),
             PortToastAction::ForwardOnly => self.request_remote_forward(port, false),
+            PortToastAction::Preview => self.preview_announced_port(port),
             PortToastAction::Open => match open_url(&format!("http://127.0.0.1:{port}/")) {
                 Ok(()) => self.status = format!("Opened http://localhost:{port}/"),
                 Err(e) => self.status = format!("Open failed: {e}"),
@@ -1495,8 +1496,13 @@ impl App {
         let area = frame.area();
         use ratatui::widgets::Widget as _;
         dialog.render(area, frame.buffer_mut());
-        if visible && let Some((cx, cy)) = dialog.cursor_screen_pos() {
-            frame.set_cursor_position((cx, cy));
+        let caret = if visible {
+            dialog.cursor_screen_pos()
+        } else {
+            None
+        };
+        if let Some((cx, cy)) = caret {
+            self.set_frame_cursor(frame, (cx, cy));
         }
     }
 }
@@ -1569,6 +1575,8 @@ pub(super) const SSH_OFFER_TTL: std::time::Duration = std::time::Duration::from_
 /// and restore the alt-screen. The local source is removed only on a
 /// successful upload — if scp fails, the local copy stays put so the
 /// user can retry without losing data.
+#[cold]
+#[inline(never)]
 pub(super) fn run_pending_scp_uploads(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
     use std::io::Write;
     let uploads = app.take_pending_scp_uploads();

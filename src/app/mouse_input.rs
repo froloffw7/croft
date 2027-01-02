@@ -46,17 +46,388 @@ impl HoverState {
 }
 
 impl App {
+    /// Whether `(col, row)` grabs the seam between the sidebar and the editor.
+    ///
+    /// Two columns count: the seam itself (`x`, the editor's left edge) and
+    /// the one to its left (the tree's right border), since a 1-cell target is
+    /// too easy to miss. Exempt are the cells that share the column but have a
+    /// gesture of their own: the OUTLINE and COMMITS scrollbars (neither
+    /// panel draws a right border; each rect is gated on its view, as a stale
+    /// one must not deaden the seam after a view switch), a collapsed terminal
+    /// pane's one-column strip (#468; its click unfolds it) and a command
+    /// decoration dot on a lone terminal pane's left border.
+    pub(super) fn sidebar_splitter_hit(&self, col: u16, row: u16) -> bool {
+        let Some(x) = self.sidebar_splitter_x else {
+            return false;
+        };
+        let outline_bar = self.sidebar_view == SidebarView::Explorer
+            && rect_contains(self.outline.last_scrollbar, col, row);
+        let graph_bar = self.sidebar_view == SidebarView::SourceControl
+            && rect_contains(self.commit_graph.last_scrollbar, col, row);
+        let on_strip = self
+            .panel_hits
+            .collapsed_strips
+            .iter()
+            .any(|r| rect_contains(*r, col, row));
+        let in_sidebar_y = self
+            .last_sidebar_area
+            .is_none_or(|s| row >= s.y && row < s.y.saturating_add(s.height));
+        (col == x || col == x.saturating_sub(1))
+            && in_sidebar_y
+            && !on_strip
+            && !outline_bar
+            && !graph_bar
+            && self.decoration_dot_at(col, row).is_none()
+    }
+
+    /// Whether `(col, row)` grabs the seam between the editor and the terminal
+    /// panel: its top border (`y`) or the editor's bottom border (`y - 1`),
+    /// but only in the column right of the sidebar seam. Without the column
+    /// gate a click on a tree row whose y lines up with the seam is hijacked
+    /// into a drag and never reaches the row.
+    pub(super) fn terminal_splitter_hit(&self, col: u16, row: u16) -> bool {
+        let Some(y) = self.terminal_splitter_y else {
+            return false;
+        };
+        let in_splitter_x_range = match self.last_panel_area {
+            Some(p) => col >= p.x && col < p.x.saturating_add(p.width),
+            None => self.sidebar_splitter_x.is_none_or(|x| col >= x),
+        };
+        in_splitter_x_range && (row == y || row == y.saturating_sub(1))
+    }
+
+    /// Whether `(col, row)` is over a single-line input the user types into:
+    /// the value row of the prompt popups or a Search view field.
+    pub(super) fn input_field_at(&self, col: u16, row: u16) -> bool {
+        let field_row = |popup: Rect| Rect {
+            x: popup.x + 2,
+            y: popup.y + 1,
+            width: popup.width.saturating_sub(4),
+            height: 1,
+        };
+        if let Some(p) = &self.prompt {
+            return rect_contains(
+                field_row(prompt_rect(self.last_frame_area, p.error.as_deref())),
+                col,
+                row,
+            );
+        }
+        if let Some(p) = &self.input_prompt {
+            return !p.confirm && rect_contains(field_row(p.last_rect), col, row);
+        }
+        if self.popup_open() || self.context_menu.is_some() {
+            return false;
+        }
+        if let Some(find) = &self.editor_find
+            && find.input_at(col, row)
+        {
+            return true;
+        }
+        if self.sidebar_view == SidebarView::SourceControl {
+            // The commit message box, as far as a click reaches it.
+            return rect_contains(self.source_control.last_input_area, col, row);
+        }
+        self.sidebar_view == SidebarView::Search && self.search.field_at(col, row).is_some()
+    }
+
+    /// [`Self::terminal_splitter_hit`] minus the panel header's own controls:
+    /// the PROBLEMS / OUTPUT / TERMINAL / PORTS / CAPTURES tabs and the
+    /// maximize and focus buttons sit on the seam's rows and act on a click,
+    /// so over them the pointer is not a resize arrow.
+    pub(super) fn panel_splitter_hit(&self, col: u16, row: u16) -> bool {
+        self.terminal_splitter_hit(col, row)
+            && ![
+                self.panel_hits.maximize_button,
+                self.panel_hits.focus_button,
+                self.panel_hits.problems_tab,
+                self.panel_hits.output_tab,
+                self.panel_hits.terminal_tab,
+                self.panel_hits.ports_tab,
+                self.panel_hits.captures_tab,
+            ]
+            .iter()
+            .any(|r| rect_contains(*r, col, row))
+    }
+
+    /// The terminal pane whose text area (inside its border) holds
+    /// `(col, row)`.
+    pub(super) fn terminal_inner_at_pos(&self, col: u16, row: u16) -> Option<usize> {
+        // A pane that is not drawn keeps the rect of its last frame: with the
+        // panel hidden (`Ctrl+J`) or on another tab, that rect would still
+        // claim the cells the editor now occupies.
+        if !self.show_terminal || self.bottom_panel_tab != BottomPanelTab::Terminal {
+            return None;
+        }
+        self.terminals
+            .iter()
+            .position(|t| rect_contains(t.last_inner, col, row))
+    }
+
+    /// The pointer shape for the cell `(col, row)`: the I-beam over text the
+    /// user edits (the editor's text, a terminal pane, the Remote view), the
+    /// arrow over everything else, and over any menu or modal on top.
+    pub(super) fn pointer_shape_at(
+        &self,
+        col: u16,
+        row: u16,
+    ) -> crate::pointer_shape::PointerShape {
+        use crate::pointer_shape::PointerShape;
+        // A text field takes the I-beam: the popups' value rows and the
+        // Search view's inputs.
+        if self.input_field_at(col, row) {
+            return PointerShape::Text;
+        }
+        if self.popup_open() || self.context_menu.is_some() {
+            return PointerShape::Arrow;
+        }
+        // The reasoning popup is no editor text: an arrow all over it.
+        if let Some(popup) = &self.thinking_popup
+            && rect_contains(popup.last_area, col, row)
+        {
+            return PointerShape::Arrow;
+        }
+        // With the editor covered (the terminal fills the column) its last
+        // drawn boxes, text and seams are not on screen: only the terminal
+        // and the sidebar count.
+        let covered = self.show_terminal && self.terminal_maximized;
+        // A seam being dragged keeps its arrow wherever the pointer strays.
+        let dragging = match &self.gesture {
+            Some(Gesture::Splitter(d)) => Some(d),
+            _ => None,
+        };
+        let seam = match dragging {
+            Some(SplitterDrag::Sidebar) => Some(PointerShape::ResizeCols),
+            Some(SplitterDrag::Terminal) => Some(PointerShape::ResizeRows),
+            Some(SplitterDrag::EditorSeam(seam)) => Some(seam_shape(seam.dir)),
+            None if self.sidebar_splitter_hit(col, row) => Some(PointerShape::ResizeCols),
+            None if self.panel_splitter_hit(col, row) => Some(PointerShape::ResizeRows),
+            None if covered => None,
+            None => self.seam_at(col, row).map(|seam| seam_shape(seam.dir)),
+        };
+        if let Some(shape) = seam {
+            return shape;
+        }
+        // A navigator's comment box: the hand over its body and Ignore
+        // button, the I-beam over the footer's reply field (as in the editor).
+        let box_hit = if covered {
+            None
+        } else if self.editor_is_text() {
+            self.editor.comment_box_hit(col, row)
+        } else {
+            None
+        }
+        .or_else(|| {
+            if covered {
+                return None;
+            }
+            self.editor_layout
+                .inactive_groups()
+                .filter(|g| !g.has_non_text_view() && g.markdown_preview.is_none())
+                .find_map(|g| g.comment_box_hit(col, row))
+        });
+        if let Some((_, hit)) = box_hit {
+            return match hit {
+                crate::widgets::editor::CommentHit::Reply => PointerShape::Text,
+                _ => PointerShape::Pointer,
+            };
+        }
+        let over_text = self.terminal_inner_at_pos(col, row).is_some()
+            || (self.sidebar_view == SidebarView::Remote
+                && rect_contains(self.remote.last_area, col, row))
+            || (!covered && self.editor_is_text() && self.editor.over_text(col, row))
+            || (!covered
+                && self.editor_layout.inactive_groups().any(|g| {
+                    !g.has_non_text_view() && g.markdown_preview.is_none() && g.over_text(col, row)
+                }));
+        if over_text {
+            PointerShape::Text
+        } else {
+            PointerShape::Arrow
+        }
+    }
+
+    /// Ask the terminal for the pointer shape that belongs under `(col, row)`,
+    /// when it has changed and the terminal said it can draw one (OSC 22).
+    pub(super) fn sync_pointer_shape(&mut self, col: u16, row: u16) {
+        self.pointer_pos = Some((col, row));
+        if !self.pointer_shapes {
+            return;
+        }
+        let want = self.pointer_shape_at(col, row);
+        if want == self.pointer_shape {
+            return;
+        }
+        self.pointer_shape = want;
+        // Not under test: the suite must not write escapes to the runner's tty.
+        if !cfg!(test) {
+            use std::io::Write;
+            let mut out = std::io::stdout();
+            let _ = out.write_all(&want.set_sequence(self.pointer_shape_names));
+            let _ = out.flush();
+        }
+    }
+
+    /// Decide the pointer shape again where the pointer last was. A key
+    /// that moves the layout under a still mouse (`Ctrl+J` hiding the panel,
+    /// so the editor's scrollbar slides under the I-beam) sends no mouse
+    /// event, and the shape would stay stale until the next move.
+    pub(super) fn resync_pointer_shape(&mut self) {
+        if let Some((col, row)) = self.pointer_pos {
+            self.sync_pointer_shape(col, row);
+        }
+    }
+
     /// [`Self::ui_tooltip_at`], plus the hints whose text is what sits under
     /// the pointer rather than a control's name: a Search result row shows
-    /// its file's full path (#2008).
+    /// its file's full path (#2008), and a PROBLEMS row shows its full message
+    /// and location so long truncated diagnostics stay readable (#1104).
+    /// Debugger rows also show the full variable, watch or console result.
     pub(super) fn ui_tooltip_text_at(
         &self,
         col: u16,
         row: u16,
     ) -> Option<std::borrow::Cow<'static, str>> {
-        self.search_result_hint_at(col, row)
+        self.row_hint_at(col, row)
             .map(Into::into)
             .or_else(|| self.ui_tooltip_at(col, row).map(Into::into))
+            .or_else(|| self.scm_row_hint_at(col, row).map(Into::into))
+    }
+
+    fn row_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        self.tree_name_hint_at(col, row)
+            .or_else(|| self.search_result_hint_at(col, row))
+            .or_else(|| self.debug_row_hint_at(col, row))
+            .or_else(|| self.problem_row_hint_at(col, row))
+            .or_else(|| self.testing_row_hint_at(col, row))
+            .or_else(|| self.extension_trouble_at(col, row))
+    }
+
+    /// What went wrong with the extension under `(col, row)`, in full: its row
+    /// cuts it short. Its buttons keep their own hints.
+    pub(super) fn extension_trouble_at(&self, col: u16, row: u16) -> Option<String> {
+        if !(self.show_tree
+            && self.sidebar_view == SidebarView::Extensions
+            && rect_contains(self.extensions.last_area, col, row)
+            && self.extensions_tooltip_at(col, row).is_none())
+        {
+            return None;
+        }
+        let item = self.extensions.item_at(self.extensions.row_at(row)?)?;
+        self.extensions.state_of(item)?.trouble.clone()
+    }
+
+    /// Show the failure and its source location for a failing test row.
+    fn testing_row_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        if !self.show_tree
+            || self.sidebar_view != SidebarView::Testing
+            || !rect_contains(self.testing.last_area, col, row)
+        {
+            return None;
+        }
+        let crate::widgets::testing::RowHit::ShowCase(name) = self.testing.hit_at(col, row)? else {
+            return None;
+        };
+        let detail = self.testing.failure(&name)?;
+        let location = detail.site.as_ref().map_or(name, |(path, line)| {
+            format!("{}:{line}", self.status_path(path))
+        });
+        Some(format!("{}\n{location}", detail.reason))
+    }
+
+    /// The full name of the Explorer row under `(col, row)` when the tree cut
+    /// it short with `…`.
+    pub(super) fn tree_name_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        if !(self.show_tree
+            && self.sidebar_view == SidebarView::Explorer
+            && rect_contains(self.tree.last_inner, col, row)
+            && !rect_contains(self.tree.last_scrollbar, col, row))
+        {
+            return None;
+        }
+        self.tree.clipped_name_at_y(row)
+    }
+
+    /// The full path of the Source Control change row, or the whole subject
+    /// of the COMMITS row, under `(col, row)` when the panel cut it short
+    /// with `…`.
+    pub(super) fn scm_row_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        if !(self.show_tree && self.sidebar_view == SidebarView::SourceControl) {
+            return None;
+        }
+        if rect_contains(self.source_control.last_list_area, col, row)
+            && !rect_contains(self.source_control.last_scrollbar, col, row)
+        {
+            return self.source_control.clipped_path_at_y(row);
+        }
+        if rect_contains(self.commit_graph.last_area, col, row)
+            && !rect_contains(self.commit_graph.last_scrollbar, col, row)
+        {
+            return self.commit_graph.clipped_subject_at_y(row);
+        }
+        None
+    }
+
+    /// Full message, source/code, and location for the PROBLEMS diagnostic row
+    /// under `(col, row)` (#1104).
+    pub(super) fn problem_row_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        if !(self.bottom_panel_tab == BottomPanelTab::Problems
+            && rect_contains(self.problems.last_area, col, row)
+            && !rect_contains(self.problems.last_scrollbar, col, row))
+        {
+            return None;
+        }
+        let (path, item) = self.problems.live_diagnostic_at(row)?;
+        let file = self.status_path(&path);
+        let source = match &item.code {
+            Some(code) => code.label(&item.source),
+            None => item.source.clone(),
+        };
+        let meta = if source.is_empty() {
+            format!("{file}:{}:{}", item.line + 1, item.col + 1)
+        } else {
+            format!("{file}:{}:{} ({source})", item.line + 1, item.col + 1)
+        };
+        Some(format!("{}\n{meta}", item.message))
+    }
+
+    /// The full value of a Watch, REPL result, or Variable row under
+    /// `(col, row)` in the active Run and Debug panel (#1405), so values
+    /// clipped by the narrow sidebar can still be read in full on hover.
+    pub(super) fn debug_row_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        use crate::widgets::run_debug::DebugRowKind;
+        if !(self.show_tree
+            && self.sidebar_view == SidebarView::RunDebug
+            && self.run_debug.debug_active
+            && rect_contains(self.run_debug.last_area, col, row)
+            && !rect_contains(self.run_debug.last_scrollbar, col, row))
+        {
+            return None;
+        }
+        if self.run_debug.debug_control_painted_at(col, row).is_some() {
+            return None;
+        }
+        if self
+            .run_debug
+            .watch_remove_at(col, row, &self.watch_exprs)
+            .is_some()
+        {
+            return Some(String::from("Remove Expression"));
+        }
+        let idx = self.run_debug.debug_row_at(row)?;
+        match &self.run_debug.debug_rows.get(idx)?.kind {
+            DebugRowKind::Watch {
+                expression,
+                value,
+                available: true,
+                pending: false,
+                ..
+            } => Some(format!("{expression} = {value}")),
+            DebugRowKind::ReplResult {
+                expression, value, ..
+            } => Some(format!("❯ {expression} = {value}")),
+            DebugRowKind::Variable { name, value, .. } => Some(format!("{name} = {value}")),
+            _ => None,
+        }
     }
 
     /// The full path of the Search result row under `(col, row)` (#2008):
@@ -78,6 +449,18 @@ impl App {
     /// surface's own hit-test, so adding a new tooltipped control is a
     /// one-line change here plus a label in the widget.
     pub(super) fn ui_tooltip_at(&self, col: u16, row: u16) -> Option<&'static str> {
+        if let Some(label) = self
+            .editor_find
+            .as_ref()
+            .and_then(|f| f.tooltip_at(col, row))
+            .or_else(|| {
+                self.terminal_find
+                    .as_ref()
+                    .and_then(|f| f.tooltip_at(col, row))
+            })
+        {
+            return Some(label);
+        }
         // Layout-control icons at the top-right of the editor strip / welcome.
         let icons = self.layout_icon_areas;
         if rect_contains(icons.toggle_side_bar, col, row) {
@@ -175,7 +558,10 @@ impl App {
             return Some("Clear the filter");
         }
         if self.extensions.click_uninstall(col, row) {
-            return Some("Uninstall this extension (returns to Available)");
+            return Some("Uninstall this extension");
+        }
+        if self.extensions.click_update(col, row) {
+            return Some("Update this extension");
         }
         if !self.extensions.click_action(col, row) {
             return None;
@@ -191,32 +577,65 @@ impl App {
         })
     }
 
-    /// Read the hint again when the Search list changed under a resting
-    /// pointer (#2008): rows move as hits stream in or the list scrolls by
-    /// wheel, key or scrollbar, and empty when the search is cleared, so a
-    /// hint naming the file that was there would mislabel the row there now.
-    /// A changed hint waits out its own dwell, as one the pointer moved to.
-    /// An empty row a hit fills under the pointer gets its hint too, but a
-    /// control's hint that a click dismissed stays dismissed. Returns whether
-    /// a showing hint was taken down.
+    /// Read the hint again when Search, Problems or Run and Debug changed under a
+    /// resting pointer (#2008, #1104): rows move as hits/diagnostics arrive or
+    /// the list scrolls by wheel, key or scrollbar, so a hint naming the old
+    /// row would mislabel the row there now. A changed hint waits out its own
+    /// dwell, as one the pointer moved to. Returns whether a showing hint was
+    /// taken down.
     pub(super) fn reread_ui_tooltip(&mut self) -> bool {
-        let shown = (
+        let search_shown = (
             self.search.scroll,
             self.search.hits.len(),
             self.show_tree && self.sidebar_view == SidebarView::Search,
         );
-        if std::mem::replace(&mut self.search_hint_view, shown) == shown {
+        let search_changed =
+            std::mem::replace(&mut self.search_hint_view, search_shown) != search_shown;
+        let problems_shown = (
+            self.problems.hint_state(),
+            self.bottom_panel_tab == BottomPanelTab::Problems,
+        );
+        let problems_changed =
+            std::mem::replace(&mut self.problems_hint_view, problems_shown) != problems_shown;
+        let debug_shown = (
+            self.run_debug.hint_revision,
+            self.run_debug.last_debug_scroll,
+            self.run_debug.last_debug_rows_shown,
+            self.run_debug.last_debug_row_y0,
+            self.show_tree
+                && self.sidebar_view == SidebarView::RunDebug
+                && self.run_debug.debug_active,
+        );
+        let debug_changed =
+            std::mem::replace(&mut self.debug_hint_view, debug_shown) != debug_shown;
+        if !search_changed && !problems_changed && !debug_changed {
             return false;
         }
         let Some((col, row)) = self.pointer_cell else {
             return false;
         };
-        let result = self.search_result_hint_at(col, row);
-        let on_result = result.is_some();
-        let label = result
+        // If the pointer moved onto an open tooltip (e.g. to scroll a long
+        // diagnostic), validate against the tooltip's anchor row so an intact
+        // diagnostic stays open while a replaced/removed one dismisses (#1104).
+        if let Some(popup) = self.ui_tooltip.as_ref()
+            && rect_contains(popup.last_area, col, row)
+        {
+            let (ac, ar) = popup.anchor;
+            let anchor_label: Option<std::borrow::Cow<'static, str>> =
+                self.row_hint_at(ac, ar).map(Into::into);
+            if anchor_label == self.ui_tooltip_label {
+                return false;
+            }
+            self.ui_hover.clear();
+            self.ui_tooltip_label = None;
+            return self.ui_tooltip.take().is_some();
+        }
+        let row_hint = self.row_hint_at(col, row);
+        let on_row = row_hint.is_some();
+        let label = row_hint
             .map(Into::into)
             .or_else(|| self.ui_tooltip_at(col, row).map(Into::into));
-        if label == self.ui_tooltip_label || (self.ui_tooltip_label.is_none() && !on_result) {
+        if label == self.ui_tooltip_label || (self.ui_tooltip_label.is_none() && !on_row) {
             return false;
         }
         self.ui_hover.clear();
@@ -262,6 +681,30 @@ impl App {
             .is_some_and(|p| rect_contains(p.last_area, col, row))
         {
             self.hover.dwell.clear();
+            return;
+        }
+        // Same for a scrollable UI tooltip (such as a long Problems diagnostic,
+        // #1104): moving onto the popup keeps it open so the wheel can scroll
+        // past its height cap.
+        if self
+            .ui_tooltip
+            .as_ref()
+            .is_some_and(|p| rect_contains(p.last_area, col, row))
+        {
+            self.ui_hover.clear();
+            return;
+        }
+        // The Show Thinking window covers the editor: what lies under it is
+        // not hovered, so no tooltip rises through it.
+        if self
+            .thinking_popup
+            .as_ref()
+            .is_some_and(|p| rect_contains(p.last_area, col, row))
+        {
+            self.hover.dwell.clear();
+            self.ui_hover.clear();
+            self.hover.popup = None;
+            self.hover.diagnostic = None;
             return;
         }
         // Activity-bar hover: brighten the icon under the pointer. Re-emit the
@@ -575,21 +1018,19 @@ impl App {
             // Diagnostic on top, type info below (VS Code PR #166560). Either
             // side may be empty; an all-empty compose hides the popup.
             let anchor = self.hover.anchor.unwrap_or((0, 0));
-            // The server's part is about a symbol in this file's language,
-            // which a `surfaces` card lays out as path, signature and docs.
-            let lang = self.editor.language();
-            let symbol = result.text.is_some();
-            self.hover.popup =
-                compose_hover(self.hover.diagnostic.as_deref(), result.text.as_deref()).map(
-                    |text| {
-                        let popup = crate::widgets::hover_popup::HoverPopup::new(text, anchor);
-                        if symbol {
-                            popup.about_symbol(lang)
-                        } else {
-                            popup
-                        }
-                    },
-                );
+            let body = result.text.as_ref();
+            self.hover.popup = compose_hover(
+                self.hover.diagnostic.as_deref(),
+                body.map(|doc| doc.value.as_str()),
+            )
+            .map(|text| {
+                let mut popup = crate::widgets::hover_popup::HoverPopup::new(text, anchor);
+                popup.theme = self.theme;
+                match body {
+                    Some(doc) => popup.about_symbol(self.editor.language(), doc),
+                    None => popup,
+                }
+            });
             if self.hover.popup.is_none() && self.hover.at_caret.as_ref() == Some(&self.status) {
                 self.status = String::from(NO_HOVER_AT_CARET);
             }
@@ -620,8 +1061,11 @@ impl App {
         self.hover.dwell.clear();
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn handle_mouse(&mut self, m: MouseEvent) {
         let _turn = crate::proc::UiTurn::enter();
+        self.sync_pointer_shape(m.column, m.row);
         self.editor.sync_occurrence_word_sel();
         if self.screencast.is_on()
             && let MouseEventKind::Down(button) = m.kind
@@ -634,7 +1078,9 @@ impl App {
                 std::time::Instant::now(),
             );
         }
+        let vim_command_editor = self.vim_command_editor();
         self.recording_file_switches(|app| app.handle_mouse_inner(m));
+        self.cancel_vim_command_left_behind(vim_command_editor);
         self.drop_unkeyed_palette_macro_keys();
         self.trim_auto_indents();
     }
@@ -643,9 +1089,18 @@ impl App {
     /// (#956), in every tab of every editor group: a key or click that
     /// switched tabs or groups has left the line in the one it came from.
     pub(super) fn trim_auto_indents(&mut self) {
-        self.editor.trim_auto_indents(true);
+        // Typing into a diff leaves the insertion point in its text
+        // tab, even if that tab is behind the diff or in another group.
+        let editing = self
+            .editor
+            .diff
+            .as_ref()
+            .filter(|d| d.is_editing_right())
+            .and_then(|d| d.right_buffer)
+            .map(|(id, _)| id);
+        self.editor.trim_auto_indents(true, editing);
         for group in self.editor_layout.inactive_groups_mut() {
-            group.trim_auto_indents(false);
+            group.trim_auto_indents(false, editing);
         }
     }
 
@@ -1074,6 +1529,9 @@ impl App {
             Bar::SourceControl => {
                 self.source_control.scroll_to_bar_y(row);
             }
+            Bar::RunDebug => {
+                self.run_debug.scroll_to_bar_y(row);
+            }
             Bar::Testing => {
                 self.testing.scroll_to_bar_y(row);
             }
@@ -1089,7 +1547,85 @@ impl App {
         }
     }
 
+    /// Move keyboard focus to whichever pane sits under `(col, row)` after a
+    /// left press outside an open palette or picker dismisses it (#966).
+    /// Deliberately changes pane focus only without forwarding the press into
+    /// buttons, tabs, or the editor caret, so dismissing a picker never closes
+    /// a tab or moves the cursor (#2674).
+    fn focus_pane_at_click(&mut self, col: u16, row: u16) {
+        if self.show_terminal {
+            match self.bottom_panel_tab {
+                BottomPanelTab::Terminal => {
+                    if let Some(idx) = self.terminal_at_pos(col, row) {
+                        self.activate_terminal_pane(idx);
+                        self.focus_pane(Pane::Terminal);
+                        return;
+                    }
+                }
+                BottomPanelTab::Problems => {
+                    if rect_contains(self.problems.last_area, col, row) {
+                        self.focus_pane(Pane::Terminal);
+                        return;
+                    }
+                }
+                BottomPanelTab::Output => {
+                    if rect_contains(self.output.last_area, col, row) {
+                        self.focus_pane(Pane::Terminal);
+                        return;
+                    }
+                }
+                BottomPanelTab::Ports => {
+                    if rect_contains(self.ports.last_area, col, row) {
+                        self.focus_pane(Pane::Terminal);
+                        return;
+                    }
+                }
+                BottomPanelTab::Captures => {
+                    if rect_contains(self.captures.last_area, col, row) {
+                        self.focus_pane(Pane::Terminal);
+                        return;
+                    }
+                }
+            }
+        }
+        if self.terminal_maximized {
+            return;
+        }
+        if self.editor_layout.is_split()
+            && let Some(target) = self.editor_layout.inactive_dfs_index_at(col, row)
+        {
+            let current = std::mem::take(&mut self.editor);
+            self.editor = self.editor_layout.refocus_to_dfs(current, target);
+            self.focus_pane(Pane::Editor);
+            self.sync_run_debug_if_file_changed();
+            return;
+        }
+        if rect_contains(self.editor.last_full_area, col, row) {
+            self.focus_pane(Pane::Editor);
+            return;
+        }
+        if self.show_tree
+            && self
+                .last_sidebar_area
+                .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.focus_pane(Pane::Tree);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     pub(super) fn handle_mouse_inner(&mut self, m: MouseEvent) {
+        // A page may open a modal during mousedown. Finish the original
+        // press before the modal takes the release or a new gesture starts.
+        if matches!(
+            m.kind,
+            MouseEventKind::Up(MouseButton::Left) | MouseEventKind::Down(MouseButton::Left)
+        ) && self.end_web_preview_press(m)
+            && matches!(m.kind, MouseEventKind::Up(_))
+        {
+            return;
+        }
         // A press starts a new gesture (#2859). One still live here lost its
         // release (the button let go outside the window, or a terminal that
         // dropped it), so it ends now the way one a pop-up cut short does:
@@ -1108,6 +1644,7 @@ impl App {
         // A click means the user moved on from a pending shortcut prompt.
         if matches!(m.kind, MouseEventKind::Down(_)) && self.shortcut_capture.take().is_some() {
             self.status = String::from("Shortcut unchanged");
+            return;
         }
         // On-screen keyboard taps outrank every other gate - including the
         // modal overlays - because the OSK is how Termux users type into
@@ -1137,10 +1674,10 @@ impl App {
             && !self.popup_open()
             && self.context_menu.is_none()
         {
-            if self
+            if let Some(hit) = self
                 .editor_find
                 .as_mut()
-                .is_some_and(|f| f.click_at(m.column, m.row))
+                .and_then(|f| f.click_at(m.column, m.row))
             {
                 // The bar takes the keys only while the editor has focus, so
                 // a click on it from the terminal or the side bar moves focus
@@ -1148,15 +1685,27 @@ impl App {
                 if self.focus != Pane::Editor {
                     self.focus_pane(Pane::Editor);
                 }
+                match hit {
+                    crate::widgets::editor_find::EditorFindClick::Handled => {}
+                    crate::widgets::editor_find::EditorFindClick::ToggleOpt(toggle) => {
+                        self.toggle_editor_find_opt(toggle);
+                    }
+                    crate::widgets::editor_find::EditorFindClick::ToggleInSelection => {
+                        self.toggle_editor_find_in_selection();
+                    }
+                }
                 return;
             }
             // The terminal find bar closes whenever the terminal loses
             // focus, so a click on it always comes with focus already there.
-            if self
+            if let Some(hit) = self
                 .terminal_find
                 .as_mut()
-                .is_some_and(|f| f.click_at(m.column, m.row))
+                .and_then(|f| f.click_at(m.column, m.row))
             {
+                if let crate::widgets::editor_find::EditorFindClick::ToggleOpt(toggle) = hit {
+                    self.toggle_terminal_find_opt(toggle);
+                }
                 return;
             }
         }
@@ -1244,31 +1793,60 @@ impl App {
             self.handle_shortcuts_modal_mouse(m);
             return;
         }
-        if self.file_finder.is_some() {
+        let outside_left = |rect: Rect| {
+            matches!(m.kind, MouseEventKind::Down(MouseButton::Left))
+                && !rect_contains(rect, m.column, m.row)
+        };
+        if let Some(rect) = self.file_finder.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_file_finder_mouse(m);
+            if outside && self.file_finder.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.process_picker.is_some() {
+        if let Some(rect) = self.process_picker.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_process_picker_mouse(m);
+            if outside && self.process_picker.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.command_palette.is_some() {
+        if let Some(rect) = self.command_palette.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_command_palette_mouse(m);
+            if outside && self.command_palette.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.workspace_symbols.is_some() {
+        if let Some(rect) = self.workspace_symbols.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_workspace_symbols_mouse(m);
+            if outside && self.workspace_symbols.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.go_to_symbol.is_some() {
+        if let Some(rect) = self.go_to_symbol.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_go_to_symbol_mouse(m);
+            if outside && self.go_to_symbol.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.zoxide_jump.is_some() {
+        if let Some(rect) = self.zoxide_jump.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_zoxide_jump_mouse(m);
+            if outside && self.zoxide_jump.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.command_history_popup.is_some() {
+        if let Some(rect) = self.command_history_popup.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             // Keyboard-first popup: a click anywhere dismisses it (Esc's
             // mouse equivalent); the wheel moves the selection.
             match m.kind {
@@ -1285,18 +1863,33 @@ impl App {
                 MouseEventKind::Down(_) => self.command_history_popup = None,
                 _ => {}
             }
+            if outside && self.command_history_popup.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.branch_picker.is_some() {
+        if let Some(rect) = self.branch_picker.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_branch_picker_mouse(m);
+            if outside && self.branch_picker.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.input_prompt.is_some() {
+        if let Some(rect) = self.input_prompt.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_input_prompt_mouse(m);
+            if outside && self.input_prompt.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.list_picker.is_some() {
+        if let Some(rect) = self.list_picker.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_list_picker_mouse(m);
+            if outside && self.list_picker.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
         // Source Control's menus (#871) take left clicks here, where they
@@ -1319,11 +1912,12 @@ impl App {
         // Clickable status-bar segments: encoding / EOL / language open a
         // "change" picker; the diagnostics counts jump to the PROBLEMS panel.
         if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+            if rect_contains(self.status_hits.python_interpreter, m.column, m.row) {
+                self.open_python_interpreter_picker();
+                return;
+            }
             if rect_contains(self.status_hits.language, m.column, m.row) {
-                self.open_status_language_menu(
-                    self.status_hits.language.x,
-                    self.status_hits.language.y,
-                );
+                self.open_language_mode_picker();
                 return;
             }
             if rect_contains(self.status_hits.eol, m.column, m.row) {
@@ -1347,6 +1941,10 @@ impl App {
             }
             if rect_contains(self.status_hits.codeql, m.column, m.row) {
                 self.cancel_codeql_run();
+                return;
+            }
+            if rect_contains(self.status_hits.http, m.column, m.row) {
+                self.cancel_http_request();
                 return;
             }
             if rect_contains(self.status_hits.offer, m.column, m.row) {
@@ -1502,6 +2100,13 @@ impl App {
             self.editor = self.editor_layout.refocus_to_dfs(current, target);
             self.focus_pane(Pane::Editor);
             self.sync_run_debug_if_file_changed();
+        }
+        if self.gesture.is_none()
+            && !self.web_previews.is_empty()
+            && !self.popup_open()
+            && self.web_preview_mouse(m)
+        {
+            return;
         }
 
         // Hit-test the side panel against the ACTIVE widget's last_area
@@ -1855,6 +2460,35 @@ impl App {
         let in_editor_scrollbar = rect_contains(self.editor.last_scrollbar, m.column, m.row);
         let in_editor_hscrollbar = rect_contains(self.editor.last_hscrollbar, m.column, m.row);
 
+        if let Some(popup) = self.thinking_popup.as_mut()
+            && rect_contains(popup.last_area, m.column, m.row)
+        {
+            match m.kind {
+                MouseEventKind::ScrollDown => {
+                    popup.scroll_by(3);
+                    return;
+                }
+                MouseEventKind::ScrollUp => {
+                    popup.scroll_by(-3);
+                    return;
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if popup
+                        .more_note_rect()
+                        .is_some_and(|r| rect_contains(r, m.column, m.row))
+                    {
+                        popup.follow_tail();
+                    } else if popup
+                        .earlier_note_rect()
+                        .is_some_and(|r| rect_contains(r, m.column, m.row))
+                    {
+                        popup.jump_to_top();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         // The wheel over a hover scrolls its text rather than dismissing it
         // (#1254): a long docstring's Returns/Raises sit below the box.
         if let Some(popup) = self.hover.popup.as_mut()
@@ -1872,12 +2506,31 @@ impl App {
                 _ => {}
             }
         }
+        if let Some(popup) = self.ui_tooltip.as_mut()
+            && rect_contains(popup.last_area, m.column, m.row)
+        {
+            match m.kind {
+                MouseEventKind::ScrollDown => {
+                    popup.scroll_by(3);
+                    return;
+                }
+                MouseEventKind::ScrollUp => {
+                    popup.scroll_by(-3);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if matches!(m.kind, MouseEventKind::Moved) {
             self.pointer_cell = Some((m.column, m.row));
+            let on_search = self.show_tree && self.sidebar_view == SidebarView::Search;
+            self.search
+                .pointer_moved(on_search.then_some((m.column, m.row)));
             // Name the preview link under the pointer (#931), as a
             // browser's status bar does.
             if in_editor
                 && let Some(md) = self.editor.markdown_preview.as_ref()
+                && md.links.focused.is_none()
                 && let Some(i) = md.link_at(m.column, m.row)
             {
                 self.status = format!("{} (click to follow)", md.links.links[i].dest);
@@ -2092,56 +2745,9 @@ impl App {
                 // single-row seam between editor and terminal) starts a
                 // resize drag instead of falling through to the underlying
                 // pane's click handler.
-                if let Some(x) = self.sidebar_splitter_x {
-                    // Two-column hit-zone: the seam itself (`x`, the editor's
-                    // left edge) and one column to the left (the tree's right
-                    // border). Either grab starts a sidebar drag — a 1-cell
-                    // target is too easy to miss.
-                    //
-                    // The OUTLINE panel draws no right border, so its scrollbar
-                    // sits on the sidebar's rightmost column (`x - 1`), inside
-                    // this zone. Exempt that column when it's the outline bar so
-                    // the press reaches the scrollbar handler below instead of
-                    // being swallowed as a resize.
-                    //
-                    // Likewise a lone terminal pane's left border shares this
-                    // column, and its command decoration dots live there: a
-                    // press on a dot cell must reach the decoration handler,
-                    // not start a resize (the rest of the column still drags).
-                    // The COMMITS graph draws no right border either, so its
-                    // scrollbar shares the same column (Codeberg #41).
-                    // Both scrollbar rects refresh only while their widget
-                    // renders (outline under Explorer, the graph under
-                    // Source Control), so each exemption is gated on its
-                    // view — a stale rect from the last visit must not keep
-                    // deadening the seam after a view switch.
-                    let outline_bar = self.sidebar_view == SidebarView::Explorer
-                        && rect_contains(self.outline.last_scrollbar, m.column, m.row);
-                    let graph_bar = self.sidebar_view == SidebarView::SourceControl
-                        && rect_contains(self.commit_graph.last_scrollbar, m.column, m.row);
-                    // A collapsed terminal pane's one-column strip shares this
-                    // zone too (#468): the leftmost pane starts on the seam
-                    // itself, and with the side bar on the right the last
-                    // pane ends one column short of it. The strip's only
-                    // gesture is the click that unfolds it, so the seam must
-                    // not take that click as a resize, or a folded pane on
-                    // that edge can never be brought back. The rects are
-                    // cleared whenever the panel is not painted, so a stale
-                    // strip cannot deaden the seam later.
-                    let on_strip = self
-                        .panel_hits
-                        .collapsed_strips
-                        .iter()
-                        .any(|r| rect_contains(*r, m.column, m.row));
-                    if (m.column == x || m.column == x.saturating_sub(1))
-                        && !on_strip
-                        && !outline_bar
-                        && !graph_bar
-                        && self.decoration_dot_at(m.column, m.row).is_none()
-                    {
-                        self.gesture = Some(Gesture::Splitter(SplitterDrag::Sidebar));
-                        return;
-                    }
+                if self.sidebar_splitter_hit(m.column, m.row) {
+                    self.gesture = Some(Gesture::Splitter(SplitterDrag::Sidebar));
+                    return;
                 }
                 // Any seam between editor groups in the grid (any depth). Same
                 // two-cell hit-zone as the other seams.
@@ -2307,7 +2913,6 @@ impl App {
                 if self.bottom_panel_tab == BottomPanelTab::Problems
                     && rect_contains(self.problems.last_area, m.column, m.row)
                 {
-                    use crate::widgets::problems::ProblemHit;
                     // The list's scrollbar jumps on a press and follows a
                     // drag (#2848).
                     if rect_contains(self.problems.last_scrollbar, m.column, m.row) {
@@ -2321,26 +2926,10 @@ impl App {
                     if self.problems.click(m.column, m.row) {
                         return;
                     }
-                    match self.problems.hit_at(m.row) {
-                        Some(ProblemHit::Header(path)) => self.problems.toggle_collapse(&path),
-                        Some(ProblemHit::Diagnostic {
-                            path,
-                            line,
-                            col,
-                            col_utf16,
-                        }) => {
-                            // An LSP diagnostic's column is UTF-16; a build
-                            // tool's is already a character column.
-                            let opened = if col_utf16 {
-                                self.open_at_utf16(&path, line, col)
-                            } else {
-                                self.open_at(&path, line as usize, col as usize)
-                            };
-                            if let Err(e) = opened {
-                                self.status = format!("Open failed: {e}");
-                            }
-                        }
-                        None => self.focus_pane(Pane::Terminal),
+                    if let Some(hit) = self.problems.select_at(m.row) {
+                        self.open_problem_hit(hit);
+                    } else {
+                        self.focus_pane(Pane::Terminal);
                     }
                     return;
                 }
@@ -2475,25 +3064,9 @@ impl App {
                     }
                     return;
                 }
-                if let Some(y) = self.terminal_splitter_y {
-                    // Two-row hit-zone: the terminal's top border (`y`) and
-                    // the editor / welcome's bottom border (`y - 1`).
-                    // Symmetric with the sidebar drag — either edge of the
-                    // visible seam grabs the splitter.
-                    //
-                    // Gate by column too: the editor / terminal splitter
-                    // only spans the RIGHT column (everything at or past
-                    // `sidebar_splitter_x`). Without this gate, a click
-                    // on a tree row in the LEFT column whose y lines up
-                    // with the splitter is silently hijacked into a
-                    // splitter-drag and never reaches `node_at_y` -
-                    // exactly the dead-zone the user hit on the last
-                    // two files in the Explorer.
-                    let in_splitter_x_range = self.sidebar_splitter_x.is_none_or(|x| m.column >= x);
-                    if in_splitter_x_range && (m.row == y || m.row == y.saturating_sub(1)) {
-                        self.gesture = Some(Gesture::Splitter(SplitterDrag::Terminal));
-                        return;
-                    }
+                if self.terminal_splitter_hit(m.column, m.row) {
+                    self.gesture = Some(Gesture::Splitter(SplitterDrag::Terminal));
+                    return;
                 }
                 // Activity-bar hit-test takes precedence over the side panel.
                 if let Some(icon) = self.activity_icon_at(m.column, m.row) {
@@ -2560,6 +3133,11 @@ impl App {
                     if self.search.paste_button_at(m.column, m.row) {
                         let text = self.clipboard_text();
                         self.paste_clipboard_into_search(text.as_deref());
+                        return;
+                    }
+                    // Header "Undo Replace All" restores the most recent Replace All batch (#983).
+                    if self.search.undo_replace_all_at(m.column, m.row) {
+                        self.undo_last_replace_all();
                         return;
                     }
                     // Header "Refresh" re-runs the current query.
@@ -2685,8 +3263,7 @@ impl App {
                         return;
                     }
                     if self.source_control.click_header_refresh(m.column, m.row) {
-                        self.refresh_source_control();
-                        self.status = String::from("Refreshed Source Control");
+                        self.refresh_source_control_from_key();
                         return;
                     }
                     if self.source_control.click_commit_caret(m.column, m.row) {
@@ -2729,21 +3306,61 @@ impl App {
                         return;
                     }
                     if let Some(idx) = self.source_control.click_stage_action(m.column, m.row) {
-                        self.stage_source_control_entry(idx);
+                        if self.source_control.acts_on_selection(idx) {
+                            self.stage_selected_source_control_entries();
+                        } else {
+                            self.stage_source_control_entry(idx);
+                        }
                         return;
                     }
                     if let Some(idx) = self.source_control.click_unstage_action(m.column, m.row) {
-                        self.unstage_source_control_entry(idx);
+                        if self.source_control.acts_on_selection(idx) {
+                            self.unstage_selected_source_control_entries();
+                        } else {
+                            self.unstage_source_control_entry(idx);
+                        }
                         return;
                     }
                     if let Some(idx) = self.source_control.entry_at_y(m.row) {
                         self.source_control.keys = KeyStop::List;
+                        // The Explorer's selection clicks (#3280): terminals
+                        // put no Cmd bit on a mouse event, so Alt or Ctrl
+                        // picks single rows.
+                        if m.modifiers.contains(KeyModifiers::SHIFT) {
+                            let n = self.source_control.extend_selection_to(idx);
+                            self.say_changes_selected(n);
+                            return;
+                        }
+                        if m.modifiers
+                            .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+                        {
+                            let n = self.source_control.toggle_selected(idx);
+                            self.say_changes_selected(n);
+                            return;
+                        }
+                        self.source_control.select_only(idx);
                         self.open_source_control_entry(idx);
                     }
                     return;
                 }
                 if in_tree && self.sidebar_view == SidebarView::RunDebug {
                     self.focus_pane(Pane::Tree);
+                    if self.run_debug.debug_active
+                        && self.run_debug.repl_completion_click(m.column, m.row)
+                    {
+                        return;
+                    }
+                    if self.run_debug.debug_active
+                        && rect_contains(self.run_debug.last_scrollbar, m.column, m.row)
+                    {
+                        self.run_debug.scroll_to_bar_y(m.row);
+                        self.gesture = Some(Gesture::Scrollbar(Bar::RunDebug));
+                        return;
+                    }
+                    if let Some(id) = self.run_debug.exception_filter_at(m.row) {
+                        self.toggle_exception_filter(&id);
+                        return;
+                    }
                     if let Some((index, remove)) = self.run_debug.breakpoint_at(m.column, m.row) {
                         self.breakpoint_list_click(index, remove);
                         return;
@@ -2791,9 +3408,12 @@ impl App {
                     if let Some(idx) = self.extensions.row_at(m.row) {
                         let on_trash = self.extensions.click_uninstall(m.column, m.row);
                         let on_switch = self.extensions.click_action(m.column, m.row);
+                        let on_update = self.extensions.click_update(m.column, m.row);
                         self.extensions.select(idx);
                         if on_trash {
                             self.uninstall_selected_extension();
+                        } else if on_update {
+                            self.update_selected_extension();
                         } else if on_switch {
                             self.toggle_selected_extension();
                         }
@@ -3031,28 +3651,7 @@ impl App {
                             }));
                         }
                         if let Some(path) = self.tree.activate() {
-                            let result = if is_double {
-                                self.editor.open_pinned(&path)
-                            } else {
-                                self.editor.open_preview(&path)
-                            };
-                            match result {
-                                Ok(()) => {
-                                    self.sync_open_file_poll_mtime();
-                                    self.status = self.editor.status.clone();
-                                    // Opening a FILE hands the keyboard to the
-                                    // editor (VS Code parity), single click or
-                                    // double: otherwise the new tab's own
-                                    // navigation keys are dead and a PDF sits
-                                    // frozen on page 1 while the arrows walk
-                                    // the file list. `activate()` returns None
-                                    // for a folder, so a folder click never
-                                    // reaches here and browsing keeps focus.
-                                    self.focus_pane(Pane::Editor);
-                                    self.poke_cursor();
-                                }
-                                Err(e) => self.status = format!("Error: {e}"),
-                            }
+                            self.open_explorer_file(&path, is_double);
                         }
                         if is_double {
                             self.tree_click.clear();
@@ -3124,12 +3723,7 @@ impl App {
                     // opens the in-grid editor (editable kinds only).
                     if let Some(view) = self.editor.sheet.as_mut() {
                         if let Some((r, c)) = sheet_cell_at(view, m.column, m.row) {
-                            let editable = matches!(
-                                view.kind,
-                                crate::sheet::SheetKind::Csv
-                                    | crate::sheet::SheetKind::Tsv
-                                    | crate::sheet::SheetKind::Xlsx
-                            );
+                            let editable = view.editable();
                             let current = view.current_sheet;
                             // An in-progress edit COMMITS when the
                             // click lands elsewhere (the spreadsheet
@@ -3140,15 +3734,15 @@ impl App {
                                 (d.cur_row, d.cur_col)
                             };
                             let was_here = pr == r && pc == c;
-                            if !was_here && view.commit_edit().is_some() {
-                                self.editor.mark_dirty();
+                            if !was_here {
+                                self.editor.commit_cell();
                             }
                             let view = self.editor.sheet.as_mut().expect("checked");
                             let data = &mut view.sheets[current];
                             data.cur_row = r;
                             data.cur_col = c;
                             if was_here && editable && view.editing.is_none() {
-                                let value = view.sheets[current].cell(r, c).to_string();
+                                let value = view.sheets[current].cell_value(r, c).to_string();
                                 let cursor = value.len();
                                 view.editing = Some(crate::sheet::CellEdit { value, cursor });
                             }
@@ -3164,20 +3758,15 @@ impl App {
                         self.poke_cursor();
                         return;
                     }
-                    // Archive browser (#179): click selects; a second
-                    // click on the selected row opens the member.
-                    if let Some(view) = self.editor.archive.as_mut() {
-                        if view.rows_visible > 0
-                            && m.row >= view.rows_top
-                            && m.row < view.rows_top + view.rows_visible
-                        {
-                            let idx = view.scroll + (m.row - view.rows_top) as usize;
-                            if idx < view.entries.len() {
-                                if view.selected == idx {
-                                    self.open_selected_archive_member();
-                                } else {
-                                    view.selected = idx;
-                                }
+                    // An extension's tree (#3095), as in the Explorer: a click
+                    // opens or closes a branch, and a second one on a file
+                    // opens it.
+                    if let Some(tree) = self.editor.tree.as_mut() {
+                        if let Some(row) = tree.row_at(m.row) {
+                            let again = tree.is_selected(row);
+                            tree.select(row);
+                            if again || !tree.selected_node().is_some_and(|n| n.file) {
+                                self.open_selected_node();
                             }
                         }
                         self.poke_cursor();
@@ -3291,13 +3880,19 @@ impl App {
                         match hit {
                             CommentHit::Ignore => self.ignore_comment_box(id),
                             CommentHit::Reply | CommentHit::Body => {
-                                let keep = self.editor.comment_focus.take().filter(|f| f.id == id);
-                                let mut focus =
-                                    keep.unwrap_or(crate::widgets::editor::CommentFocus {
-                                        id,
-                                        reply: String::new(),
-                                        cursor: 0,
-                                    });
+                                // Only this box's own focus is reused; another
+                                // box's draft is kept and this one's comes back.
+                                let mut focus = if self
+                                    .editor
+                                    .comment_focus
+                                    .as_ref()
+                                    .is_some_and(|f| f.id == id)
+                                {
+                                    self.editor.comment_focus.take().expect("checked")
+                                } else {
+                                    self.editor.release_comment_focus();
+                                    self.editor.focus_for_comment(id)
+                                };
                                 if hit == CommentHit::Reply {
                                     let text_x = self.editor.last_inner.x
                                         + self.editor.last_gutter_width
@@ -3315,19 +3910,18 @@ impl App {
                         return;
                     }
                     // Any other editor press releases a focused reply field.
-                    if self.editor.comment_focus.is_some() {
-                        self.editor.comment_focus = None;
-                    }
+                    self.editor.release_comment_focus();
                     // Gutter play glyph: run the test fn defined on the
                     // clicked line (VS Code's run bead); Alt+click debugs it
                     // instead. Sits in the sign margin one cell left of the
                     // fold chevron, checked before the editor-body Alt+click
                     // caret so the modifier never adds a caret here.
-                    if let Some(name) = self.editor.test_glyph_at(m.column, m.row) {
+                    if let Some((name, line)) = self.editor.test_glyph_with_line_at(m.column, m.row)
+                    {
                         if m.modifiers.contains(KeyModifiers::ALT) {
                             self.debug_named_test(name);
                         } else {
-                            self.run_named_test(name);
+                            self.run_named_test_at(name, Some(line));
                         }
                         return;
                     }
@@ -3623,7 +4217,7 @@ impl App {
                             }
                         }
                         SidebarView::Search => self.search.scroll_down(3),
-                        SidebarView::RunDebug => {}
+                        SidebarView::RunDebug => self.run_debug.scroll_by(3),
                         SidebarView::Extensions => self.extensions.scroll_down(3),
                         SidebarView::Testing => self.testing.scroll_down(3),
                         SidebarView::CodeQL => self.codeql.scroll_down(3),
@@ -3699,7 +4293,7 @@ impl App {
                             }
                         }
                         SidebarView::Search => self.search.scroll_up(3),
-                        SidebarView::RunDebug => {}
+                        SidebarView::RunDebug => self.run_debug.scroll_by(-3),
                         SidebarView::Extensions => self.extensions.scroll_up(3),
                         SidebarView::Testing => self.testing.scroll_up(3),
                         SidebarView::CodeQL => self.codeql.scroll_up(3),

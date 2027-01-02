@@ -26,7 +26,7 @@ Per platform:
 | `F1` | Open the shortcuts modal; `/` or `Ctrl+F` inside it filters the list |
 | `F6` | Cycle focus across panes (tree → editor → terminal → tree) |
 | `Shift+F10` / the `Menu` key | Show Context Menu (`View: Show Context Menu`): open the right-click menu of what has the keys, just below it, as in VS Code. The text at the caret in the editor, the selected Explorer row, the picked COMMITS row, the active terminal pane, the selected capture, or the first problem shown. The menu then takes its own keys: arrows, `Enter`, `Esc`. The `Menu` key reaches croft only in a terminal that reports it on the kitty keyboard protocol; `Shift+F10` works everywhere. Command id: `show_context_menu` |
-| `Shift+F8` | Screencast Mode (`Developer: Toggle Screencast Mode`): show each key, the command it ran, and clicks. Password and shell input are never shown |
+| `Ctrl+Shift+F8` | Screencast Mode (`Developer: Toggle Screencast Mode`): show each key, the command it ran, and clicks. Password and shell input are never shown |
 | `Ctrl+b` / `Cmd+b` | Toggle the primary side bar (left pane) |
 | `Opt+Ctrl+b` / `Opt+Cmd+b` | Toggle the secondary side bar (the active file's Outline) |
 | `Ctrl+j` | Toggle the terminal pane |
@@ -36,9 +36,11 @@ Per platform:
 | Drag an editor tab along the tab bar | Reorder the tab |
 | Command Palette: `View: Move Editor into Next Group` / `View: Move Editor into Previous Group` | Move the active tab into the next / previous group, opening one if needed. Command ids: `move_editor_to_next_group` / `move_editor_to_previous_group` |
 | `Cmd+Opt+←` / `Cmd+Opt+→` | Focus the left / right editor group (or click a column) |
-| `Ctrl+p` / `Cmd+p` | Quick Open: fuzzy-search workspace files and open one. Append `:236` for a line, `:236:7` for a column, `:236-239` to select those lines |
+| `Ctrl+p` / `Cmd+p` | Quick Open: fuzzy-search workspace files or type `/`, `~/`, `./`, `../` to open any file on disk with directory completion (`Tab` completes). Append `:236` for a line, `:236:7` for a column, `:236-239` to select those lines |
 | `Ctrl+p` / `Cmd+p`, then `#` | Go to Symbol in Workspace; Enter opens the definition |
 | `Ctrl+p` / `Cmd+p`, then `>`, `@` or `:` | The first character picks the mode: `>` runs commands, `@` goes to a symbol in the open file, `:12` goes to line 12 |
+| `Cmd+K` `Cmd+O` / `Cmd+K` `Cmd+Shift+O` | Use `File: Open File…` or `File: Open Folder…` to open a path or switch the workspace root. `Tab` completes a name or enters a directory. The command IDs are `open_file` and `open_folder`. |
+| `Ctrl+r` | `File: Open Recent…`: switch to a recently opened workspace folder or file (persisted in `~/.config/croft/recent.json`). Yields to Explorer rename, terminal history search, Search, and Vim redo. Command id: `open_recent` |
 | `Ctrl+Shift+p` / `Cmd+Shift+p` | Command Palette: fuzzy-search every command and run it; each shows its keybinding |
 | `Ctrl+Shift+e` / `Cmd+Shift+e` | Jump to the Explorer sidebar |
 | `Ctrl+Shift+f` / `Cmd+Shift+f` | Jump to the Search sidebar |
@@ -49,13 +51,17 @@ Per platform:
 | `Cmd+K` `L` / `Ctrl+K` `L` | Remote: Drop to Local: disconnect and return to the local croft, asking about unsaved changes first. In a focused terminal off macOS, use the palette |
 | `Ctrl+Shift+x` / `Cmd+Shift+x` | Jump to Extensions |
 | `Ctrl+Shift+m` / `Cmd+Shift+m` | Show the PROBLEMS tab of the bottom panel |
+| `F8` / `Shift+F8` | Go to the next / previous matching problem across files. **Developer: Toggle Performance HUD** is available in the palette. |
+| `Alt+F8` / `Alt+Shift+F8` | Go to the next / previous matching problem in this file |
+| `Up` / `Down`, `PageUp` / `PageDown`, `Enter` in PROBLEMS | Select a diagnostic or related location. Enter opens it and keeps focus in the list. Type to filter. Esc clears the filter, then returns to the editor. |
+| Problems commands (palette) | **Problems: Check Whole Project** runs the [project checkers](SETTINGS.md#whole-project-checks). **Problems: Toggle Scope (Open Files / Whole Project)** changes which files appear in the panel and its badge. |
 | `Ctrl+Shift+u` / `Cmd+Shift+u` | Show the OUTPUT tab; "Output: Select Channel…" picks its channel. If the desktop's input method takes `Ctrl+Shift+u`, use "View: Show Output" |
 | `Cmd+Shift+t` | Focus the terminal pane, showing the panel and its TERMINAL tab (palette: "Terminal: Focus Terminal") |
 | `Ctrl+Alt+s` / `Cmd+Opt+s` | Save All: save every tab with unsaved edits, in every split. Tabs that cannot be saved safely are left and counted in the status line |
 | `Ctrl+Shift+h` / `Cmd+Shift+h` | Replace in Files: open the Search sidebar with its Replace row focused. In the terminal pane `Ctrl+Shift+h` stays command history; `Cmd+Shift+h` works there too |
 | Click a pinned row in the Explorer's sticky band | Select that ancestor directory and scroll it to the top (right-click opens its context menu) |
 | Click activity-bar icons | Switch between Explorer, Search, Source Control, Run and Debug, Remote, Extensions, and Testing |
-| Click the settings gear | Open settings: Color Theme picker (Croft Black, Croft Loch, Croft Dark Blue, Croft Light, ten editor-inspired dark themes, High Contrast, High Contrast Light) or Customize Layout |
+| Click the settings gear | Open settings: Color Theme picker (Croft Black, Croft Loch, Croft Present, Croft Dark Blue, Croft Light, ten editor-inspired dark themes, High Contrast, High Contrast Light) or Customize Layout |
 | Click the sponsor heart (just above the gear) | Open croft's GitHub Sponsors page in the browser (palette: "Help: Sponsor croft") |
 | Click the layout icons (top-right of the editor / welcome) | Toggle the primary side bar, toggle the panel, or open the **Customize Layout** popup |
 | Drag a seam | Resize the sidebar, the split between editor columns, or the editor/terminal split |
@@ -69,6 +75,7 @@ Per platform:
 
 * `Ctrl+Alt+s` / `Cmd+Opt+s`: a tab changed on disk, with an encoding that would lose characters, an unresolved merge, or a hex or sheet edit is left for its own `Cmd+S`.
 
+* The query in Quick Open, the Command Palette and both symbol pickers edits like any text field: `Cmd+A` (`Ctrl+A`) selects it, `Shift` with `←` `→` `Home` `End` selects part of it, and `Ctrl+U` or `Cmd+Backspace` clears back to the start.
 * Quick-pick popups (Quick Open, Command Palette, Go to Symbol, the branch and directory pickers): click a row to open it, wheel to move the selection.
 
 * `File: Save As…`: the prompt takes a workspace-relative path, prefilled with the file's own.
@@ -83,9 +90,9 @@ Per platform:
 
 * Hot exit: a failed backup write is reported in the status line and retried every 5 s. Restored tabs write nothing to their files, and the launch names any file changed on disk since.
 
-* `Shift+F8`: each key shows in a box at the bottom for a moment. Typing gathers into one run, a held key counts (`↓ ×12`), and a `Cmd+K` chord reads as one (`Ctrl+K Z`).
+* `Ctrl+Shift+F8`: each key shows in a box at the bottom for a moment. Typing gathers into one run, a held key counts (`↓ ×12`), and a `Cmd+K` chord reads as one (`Ctrl+K Z`).
 
-* `Shift+F8`: a paste shows as `Paste`, never its text. Around password or shell input only the surrounding keys show. The box moves to the top while it would cover the caret.
+* `Ctrl+Shift+F8`: a paste shows as `Paste`, never its text. Around password or shell input only the surrounding keys show. The box moves to the top while it would cover the caret.
 
 * `Cmd+\`: each column keeps its own tabs, scroll and cursor.
 
@@ -101,7 +108,7 @@ Per platform:
 
 * Remote: Drop to Local returns to the directory you connected from. `Cmd`/`Ctrl`+`Shift`+`L` selects all occurrences on a remote session as it does locally.
 
-* Colour themes: Croft Black, Croft Loch (Croft Black drawn as layered surfaces without pane boxes), Croft Dark Blue, Croft Light (a light theme that recolors the whole session, host terminal included), High Contrast and High Contrast Light (for low vision).
+* Colour themes: Croft Black, Croft Loch (Croft Black drawn as layered surfaces without pane boxes), Croft Present (Croft Loch's layered surfaces with a subtle teal-to-amber ambient radial backdrop glow across all panes), Croft Dark Blue, Croft Light (a light theme that recolors the whole session, host terminal included), High Contrast and High Contrast Light (for low vision).
 
 * Dark themes: One Dark Pro, Dracula, Monokai, Nord, Gruvbox Dark, Tokyo Night, Catppuccin Mocha, Solarized Dark, GitHub Dark, Darcula.
 
@@ -137,11 +144,13 @@ Per platform:
 | `Cmd+K` `Shift+M` | Move the minimap to the editor's other edge |
 | `Cmd+K` `S` | Select the active file as the compare anchor |
 | `Cmd+K` `C` | Diff the active file against the compare anchor |
+| `Cmd+K` `Cmd+D` | File: Compare Active File with Saved: diff the file on disk against the active buffer |
+| `Cmd+K` `Cmd+C` | File: Compare Active File with Clipboard: diff the clipboard text against the active buffer |
 | `Cmd+K` `W` | Close all editor tabs in every split, keeping pinned and unsaved tabs. `Cmd+K` `Shift+W` reopens them |
 | `Cmd+K` `U` | Close the focused group's saved tabs, keeping unsaved and pinned ones |
 | `Cmd+K` `E` | Reveal the active file in the Explorer tree |
-| `Cmd+K` `O` | Copy into New Window: open the active file in a new terminal window showing just the file (Ghostty / iTerm2 / Terminal; macOS only) |
-| `Cmd+K` `Shift+O` | Move into New Window: same, and close the file's tab here (macOS only; save unsaved changes first) |
+| `Cmd+K` `O` | Copy into New Window: open the active file in a new terminal window showing just the file (Ghostty / iTerm2 / Terminal on macOS), or in another [window of croft's own](APP.md) |
+| `Cmd+K` `Shift+O` | Move into New Window: same, and close the file's tab here (save unsaved changes first) |
 | `Cmd+K` `Z` | Toggle Zen Mode: hide the activity bar, side bars, panel and status bar, and centre the editor; press again to restore |
 | `Esc` `Esc` | Leave Zen Mode (two Escapes in the editor within half a second) |
 | `Cmd+K` `V` | Toggle Live Run for the active Python file: re-runs as you pause typing and shows each line's values, output and exceptions (palette: "Python: Toggle Live Run") |
@@ -151,14 +160,17 @@ Per platform:
 | `Cmd+K` `Shift+Enter` | Debug the test at the caret (palette: "Testing: Debug Test at Cursor"); Alt+click a gutter ▷ does the same. A launch.json debugpy configuration with `purpose` `"debug-test"` supplies pytest's settings |
 | (palette) | Unbound by default: "Testing: Run All Tests" (`testing_run_all`), "Testing: Run Tests in Current File" (`testing_run_file`), "Testing: Rerun Failed Tests" (`testing_rerun_failed`), "Testing: Rerun Last Run" (`testing_rerun_last`) |
 | `Cmd+K` `P` | Pin / unpin the active editor tab (palette: "View: Pin Editor" / "View: Unpin Editor") |
+| `Cmd+K` `Cmd+Shift+P` | Python: Select Interpreter for this workspace. The Python status item opens the same picker. |
 | `Cmd+K` `Shift+P` | Keep the active preview tab open as a real tab (palette: "View: Keep Editor") |
 | `Cmd+K` `H` | Show incoming calls: a picker of the callers of the symbol at the caret; pick one and invoke again to walk up |
 | `Cmd+K` `Shift+H` | Show outgoing calls: everything the function at the caret calls; each entry jumps to its definition |
 | `Cmd+K` `Shift+U` | Show supertypes: the classes, traits or interfaces the type at the caret extends or implements |
 | `Cmd+K` `Shift+D` | Show subtypes: the types that extend or implement the one at the caret |
-| `Cmd+K` `Cmd+S` | Keyboard Shortcuts editor: search every command, choose one and press the new chord; croft writes it to `keybindings.json`. Also in Settings |
+| `Cmd+K` `Cmd+S` | Keyboard Shortcuts editor. Choose a command, press a shortcut, then press Enter to save or Esc to cancel. Also in Settings |
+| `Cmd+K` `Cmd+U` / `Ctrl+K` `Ctrl+U` | **Undo Last Refactoring** from any tab. An intervening edit blocks the whole operation and names the affected file |
 | `Cmd+K` `Shift+F` | Open the Search sidebar's query and results as a Search Editor tab; `Enter` or `F12` on a result line opens the match |
 | `Cmd+K` `Shift+R` | Search Editor: Rerun: search again with the tab's `# Query:` header |
+| `Cmd+K` `Cmd+Z` / `Ctrl+K` `Ctrl+Z` | Undo the last Search Replace All. Restores unchanged files from local history, skipping later edits and unsaved tabs |
 | `Cmd+K` `Shift+G` | Toggle inline AI suggestions (off by default). `Tab` accepts the ghost text, `Ctrl+Right` its next word, `Ctrl+Down` its next line, `Esc` dismisses. Uses the `croft pair` model or `ANTHROPIC_API_KEY` |
 | Command Palette "Rust: …" | rust-analyzer commands: **Expand Macro Recursively at Caret**, **Locate Parent Module**, **Open Cargo.toml**, **Rebuild Proc Macros and Build Scripts**, **Reload Workspace** |
 | `Cmd+K` `Shift+E` | Run the code lens on the caret line (a menu when there are several). "Editor: Toggle CodeLens" hides code lenses |
@@ -237,7 +249,11 @@ Per platform:
 
 * `Cmd+K` `Shift+U` / `Shift+D` need a language server with type hierarchy (clangd, gopls, jdtls and others).
 
-* Keyboard Shortcuts editor: shows each command's shortcut (yours or the default). A change keeps your comments in `keybindings.json` and works at once.
+* `Cmd+K` `Shift+Y` or `Ctrl+K` `Shift+Y` runs a CodeQL variant analysis with a published pack (docs/SETTINGS.md, "The CodeQL CLI"). It needs the CodeQL extension.
+
+* The Keyboard Shortcuts editor shows each command's shortcut and which command would lose it. Enter confirms the change and Esc cancels it. Changes take effect immediately and keep your comments in `keybindings.json`.
+* To record a sequence, press Cmd+K (Ctrl+K on Linux), then the second key. For example, `mod+k mod+x` in `keybindings.json` uses the platform modifier for each key.
+* Delete on a `(yours)` row removes the displayed binding and restores any default. Backspace also resets the row when the search box is empty.
 
 * Search Editor uses VS Code's `.code-search` layout; several can stay open at once. Rerun uses the header's flags, includes and excludes too, and runs in the background.
 
@@ -296,25 +312,26 @@ Every choice except the side-bar / panel visibility persists across launches in 
 | Command | Chord | Action |
 |---------|-------|--------|
 | Debug: Select and Start Debugging | palette only | Pick a `launch.json` configuration (or "Debug active file") and start it; `F5` and restart then launch that pick. A compound launches every configuration it names |
+| Debug: Run Without Debugging | `Alt`+`F5` (also the Run button for a selected launch configuration) | Run the selected `launch.json` configuration or compound with `noDebug: true` (same program, args, env, `envFile`, `cwd`, `preLaunchTask` and `postDebugTask`, without breakpoints), or run the active file when none is selected |
 | Debug: Add Configuration… | palette only (also the last row of the picker above) | Build a configuration from prompts: debugger (Python, Rust / C / C++, Go, JavaScript / TypeScript), launch or attach, then each field. Added to `.croft/launch.json` and selected for `F5` |
 | Debug: Restart | `Shift`+`Cmd`+`F5` | Restart the active debug session |
 | Debug: Add Conditional Breakpoint | `Shift`+`F9` | Add or edit a conditional breakpoint at the cursor |
 | Debug: Add Logpoint | `Shift`+`Alt`+`F9` | Add or edit a logpoint at the cursor: prints the message (`{expr}` interpolates) instead of pausing |
-| Debug: Toggle Break on Raised Exceptions | `Alt`+`F9` | Break on raised (not just uncaught) exceptions |
+| Debug: Toggle Break on Raised Exceptions | `Alt`+`F9` | Toggle before F5 or while debugging. Croft remembers the choice for this workspace. Select individual filters under BREAKPOINTS |
 | Debug: Attach to Python Process | `Ctrl`+`F5` | Pick a running CPython 3.14+ process and attach a `pdb` REPL in a croft terminal, using `sudo` when the OS requires it |
 | Preferences: Color Theme | `Cmd`+`K` `Cmd`+`T` | Pick the active color theme (also via the settings gear) |
 | Session: Participants | `Cmd`+`K` `A` | List who is attached to this multiplayer session (docs/MULTIPLAYER.md); pick one to grant/revoke write control or disconnect. The status bar shows an "N attached" badge |
 | Markdown: Run Code Block at Cursor | `Cmd`+`Enter` | Run the runnable fence under the caret in a Markdown source, after a confirm popup. Use the palette when the terminal sends `Ctrl`+`Enter` as `Enter` |
-| Select All | `Cmd`+`A` | Select the whole active editor buffer. Use the palette on Linux, where `Ctrl`+`A` is line start |
+| Select All | `Cmd`+`A` | Select the whole active editor buffer. On Linux use `Ctrl`+`A` |
 | View: Focus Left Editor Group / View: Focus Right Editor Group | `Cmd`+`Opt`+`←` / `Cmd`+`Opt`+`→` | Focus the left / right editor group while split. Use the palette on Linux, where `Ctrl`+`Alt`+arrows switch desktop workspaces |
 | Terminal: Focus Next Terminal / Terminal: Focus Previous Terminal | `Cmd`+`]` / `Cmd`+`[` | Focus the terminal pane and cycle to the next / previous terminal. Use the palette on Linux, where `Ctrl`+`[` is `Esc` |
 | Go to Implementations | `Cmd`+`F12` | Go to the implementors of the trait / interface at the caret. Use the palette on Linux, where `Ctrl`+`F12` is Go to Type Definition |
 | C/C++: Switch Header/Source | `Alt`+`O` | Open the counterpart of a C, C++ or Objective-C source or header |
-| Explorer: Jump to Directory (zoxide) | `Cmd`+`Z` in the Explorer | Open the zoxide jump popup from any pane. Use the palette on Linux, where `Ctrl`+`Z` is kept out of the Explorer |
+| Explorer: Jump to Directory (zoxide) | `Cmd`+`Z` in the Explorer | Open the zoxide jump popup from any pane. In the Explorer on Linux use `Ctrl`+`Z` |
 | Session: Detach | `Cmd`+`K` `Shift`+`Q` | Detach this client; the session keeps running. Run the same `croft attach` / `croft remote` command to reattach |
-| File: New Untitled Text File | `Cmd`+`N` (from the editor or the side bar) | A scratch tab (`Untitled-1`, `Untitled-2`, …) with no file behind it; saving asks where to write it |
+| File: New Untitled Text File | `Cmd`+`N` (from the editor or the side bar; in iTerm2 and Ghostty after `croft setup-iterm2` / `croft setup-ghostty`) | A scratch tab (`Untitled-1`, `Untitled-2`, …) with no file behind it; saving asks where to write it |
 | File: New File… / File: New Folder… | palette only (`Cmd`+`F` / `Cmd`+`Shift`+`N` while the Explorer is focused) | The Explorer's create prompt from any pane: beside the active file, or in the Explorer selection when the Explorer has focus or no file is open |
-| Select All | `Cmd`+`A` | Select the whole active editor buffer. Use the palette on Linux, where `Ctrl`+`A` is line start |
+| Select All | `Cmd`+`A` | Select the whole active editor buffer. On Linux use `Ctrl`+`A` |
 | View: Show Ports / View: Show Captures | palette only | Show and focus the PORTS / CAPTURES tab of the bottom panel |
 | Output: Select Channel… | palette only | Pick an OUTPUT channel and show it |
 | View: Close Other Editors in Group | `Cmd`+`K` `Shift`+`X` | The tab menu's **Close Others**: close every other tab of the focused group except pinned tabs; other splits are untouched |
@@ -322,7 +339,7 @@ Every choice except the side-bar / panel visibility persists across launches in 
 | View: Split Editor Up / View: Split Editor Down / View: Split Editor Left | `Cmd`+`K` `Cmd`+`\` / `Cmd`+`K` `Opt`+`↓` / `Cmd`+`K` `Opt`+`←` | The tab menu's **Split Up**, **Split Down** and **Split Left** (under **Split & Move**) on the active tab |
 | View: Split Editor in Group | `Cmd`+`K` `Shift`+`Cmd`+`\` | The tab menu's **Split in Group** on the active tab |
 | View: Move Editor into Group Above / Group Below / Left Group / Right Group | `Cmd`+`K` `Shift`+`↑` / `Shift`+`↓` / `Shift`+`←` / `Shift`+`→` | The tab menu's **Move Above**, **Move Below**, **Move Left** and **Move Right**: the active tab into the group on that side, or a new group there |
-| View: Copy Editor into New Window / View: Move Editor into New Window | `Cmd`+`K` `O` / `Cmd`+`K` `Shift`+`O` | The tab menu's **Copy into New Window** / **Move into New Window** on the active tab (macOS only) |
+| View: Copy Editor into New Window / View: Move Editor into New Window | `Cmd`+`K` `O` / `Cmd`+`K` `Shift`+`O` | The tab menu's **Copy into New Window** / **Move into New Window** on the active tab (macOS, or [croft's own window](APP.md)) |
 | File: Reveal Active File in Explorer View | `Cmd`+`K` `E` | The tab menu's **Reveal in Explorer View** on the active tab |
 | View: Toggle Minimap Side | `Cmd`+`K` `Shift`+`M` | The minimap menu's **Side** rows: the strip to the editor's other edge |
 | View: Pin Editor / View: Unpin Editor | `Cmd`+`K` `P` | The tab menu's **Pin** / **Unpin** on the active tab; the palette lists only the one that applies |
@@ -389,13 +406,15 @@ In a file no language server takes, completion also offers the words already in 
 
 The body uses VS Code tab-stop syntax: `$1`, `$2`, … are stops visited in order with `Tab`, `$0` is the final caret, and `${1:name}` seeds a stop with selected placeholder text. A body line's leading `\t` is one indent level, inserted as the file's own indent unit.
 
-Variables: `$TM_FILENAME`, `$TM_FILENAME_BASE`, `$TM_DIRECTORY`, `$TM_FILEPATH`, `$RELATIVE_FILEPATH`, `$WORKSPACE_NAME`, `$WORKSPACE_FOLDER`, `$TM_SELECTED_TEXT`, `$TM_CURRENT_LINE`, `$TM_LINE_INDEX`, `$TM_LINE_NUMBER`, `$CLIPBOARD`, `$LINE_COMMENT`, `$BLOCK_COMMENT_START`, `$BLOCK_COMMENT_END`, `$RANDOM`, `$RANDOM_HEX` and `$UUID`.
+Variables: `$TM_FILENAME`, `$TM_FILENAME_BASE`, `$TM_DIRECTORY`, `$TM_FILEPATH`, `$RELATIVE_FILEPATH`, `$WORKSPACE_NAME`, `$WORKSPACE_FOLDER`, `$TM_SELECTED_TEXT`, `$TM_CURRENT_LINE`, `$TM_CURRENT_WORD`, `$TM_LINE_INDEX`, `$TM_LINE_NUMBER`, `$CLIPBOARD`, `$LINE_COMMENT`, `$BLOCK_COMMENT_START`, `$BLOCK_COMMENT_END`, `$RANDOM`, `$RANDOM_HEX` and `$UUID`.
 
 Local date and time: `$CURRENT_YEAR`, `$CURRENT_YEAR_SHORT`, `$CURRENT_MONTH`, `$CURRENT_MONTH_NAME`, `$CURRENT_MONTH_NAME_SHORT`, `$CURRENT_DATE`, `$CURRENT_DAY_NAME`, `$CURRENT_DAY_NAME_SHORT`, `$CURRENT_HOUR`, `$CURRENT_MINUTE`, `$CURRENT_SECOND`, `$CURRENT_SECONDS_UNIX`, `$CURRENT_TIMEZONE_OFFSET`.
 
-`$TM_SELECTED_TEXT` is empty; `${TM_SELECTED_TEXT:default}` inserts the default, as any empty variable does. A variable croft does not know becomes a placeholder holding its name.
+When nothing is selected, `$TM_SELECTED_TEXT` is empty and `${TM_SELECTED_TEXT:default}` inserts the default. Unknown variables become placeholders holding their names.
 
-Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker for choices (`${1|a,b|}` inserts `a`), and live mirroring of a repeated stop.
+Repeated stops mirror typing, deletion and paste. In `<${1:div}>$2</$1>`, changing `div` updates both tags. Each bare `$1` inherits the first placeholder's default text. Press `Tab` to advance the group or `Esc` to end the session. Mirrored fields insert punctuation literally and stop deletion at the field boundaries.
+
+Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice such as `${1|a,b|}` inserts the first option without opening a picker. `croft import-vscode` warns about both limitations.
 
 * The settings paths are the same on macOS and Linux. A new `config.json` starts empty, and the settings hub stays open after `Enter`.
 
@@ -407,30 +426,35 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 
 * Snippet bodies: continuation lines are re-indented to the caret. Language-server completions that arrive as snippets expand the same way.
 
-* Repeated stops are not mirrored: in `${1:x} = ${1:x}`, typing at the first leaves the second as `x`. Transforms are left unexpanded.
-
 ## Explorer (file tree)
 
 | Keys | Action |
 |------|--------|
-| `↑` / `↓` | Move selection |
-| `Enter` | Open a file and focus the editor; on a folder, expand or collapse it |
+| `↑` / `↓` | Move selection. After a file preview, follow the selected file until you leave the Explorer |
+| `Enter` | Pin the file and focus the editor, or expand or collapse a folder |
 | `→` | Preview a file without leaving the tree; on a folder, expand it |
-| Click a file | Open it in the preview tab and focus the editor; double-click pins the tab. Clicking a folder expands it and keeps focus in the tree |
+| Click a file | Preview it with the keyboard still in the tree for F2, Delete and navigation. Double-click pins the tab and focuses the editor. Clicking a folder toggles it |
 | `←` | Collapse a folder |
 | `Shift`+`↑` / `↓` / `PageUp` / `PageDown` / `Home` / `End` | Extend multi-selection from the anchor row |
 | `Shift`+click | Extend multi-selection across a range |
 | `Alt`/`Option`+click or `Ctrl`+click | Toggle a single row in or out of the selection |
 | `Ctrl`+`A` / `Cmd`+`A` | Select every visible row |
 | `Esc` | Clear the multi-selection |
+| `Ctrl`+`Enter` on a file | Open and pin it in an adjacent editor, creating a split if needed |
+| `Shift`+`Alt`+`F` on a folder | Find in Folder. Search uses `./folder` for simple paths and an exact directory URL for multiple roots or special characters |
+| `Shift`+`Alt`+`C` / `Ctrl`+`Alt`+`C` / `Cmd`+`Opt`+`C` | Copy selected absolute paths to the system clipboard, one per line |
+| `Ctrl`+`K` `Ctrl`+`Shift`+`C` (Linux) / `Cmd`+`K` `Cmd`+`Shift`+`C` (macOS) / `Ctrl`+`Alt`+`Shift`+`C` / `Cmd`+`Opt`+`Shift`+`C` | Copy selected paths relative to each file’s workspace root |
+| `F2` | Rename the selected entry. Typing or pasting replaces the file stem or the whole folder name. Use `Ctrl`+`A` / `Cmd`+`A` to include the extension, or hold `Shift` with arrows, `Home` or `End` to adjust the selection |
 | `Ctrl`+`C` / `Cmd`+`C` | Copy selected paths to the explorer clipboard |
 | `Ctrl`+`X` / `Cmd`+`X` | Cut selected paths |
 | `Ctrl`+`V` / `Cmd`+`V` | Paste into the focused folder (move on Cut, copy on Copy) |
-| `Ctrl`+`Z` / `Cmd`+`Z` | Zoxide jump: pick a directory from a fuzzy popup; croft re-roots the workspace and `cd`s the terminal. If zoxide or its shell hook is missing, the popup offers setup |
+| `Ctrl`+`Z` / `Cmd`+`Z` | Undo the last Explorer file operation (rename, move, copy, create, or delete), or open the zoxide jump popup when there is nothing to undo |
+| `Ctrl`+`Shift`+`Z` / `Cmd`+`Shift`+`Z` | Redo the last undone Explorer file operation |
 | Drag a row onto a folder | Move the selection into it (`Alt`-drag to copy instead) |
 | `Delete` / `Backspace` / `Cmd`+`Backspace` | Move every selected path to the OS Trash after a confirmation popup (`Enter` to trash, `Esc` to keep) |
-| `Cmd`+`Opt`+`R` (local macOS only) | Reveal the selected entry in Finder |
-| Right-click | Context menu: Cut, Copy, Paste, Rename, Delete, Reveal in Finder (local macOS), and New File / New Folder on empty space |
+| `Cmd`+`Opt`+`R` (macOS) / `Ctrl`+`Alt`+`R` (Linux) | Reveal in Finder or open the containing folder locally |
+| Right-click | Cut, Copy, Paste, Rename, Delete, Copy Path, Copy Relative Path, Open to the Side, Find in Folder, reveal locally, or open a new integrated terminal in the selected folder or file’s parent. Empty space offers New File and New Folder |
+| New File, New Folder or Rename | Enter a relative path such as `src/api/routes.py` to create missing folders. Rename also accepts `../` within the same workspace folder |
 | Click the Explorer root-folder icons | New File, New Folder, Refresh Explorer, Collapse Folders; shown while the Explorer is focused. New File / New Folder are also `Cmd+F` / `Cmd+Shift+N` |
 | Click the `⋯` button on the EXPLORER title line | Open the "Views and More Actions" menu: toggle the Explorer's sub-views (Open Editors, Folders, Outline, Timeline, and Dependencies when the root has a recognized manifest). Choices persist across launches |
 | Click a row in OPEN EDITORS | Activate that editor's tab (unsaved tabs show a dot) |
@@ -441,7 +465,11 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 
 * Zoxide jump: the popup ranks directories by frecency and shares one database with the shell's `j` command.
 
-* If zoxide is missing, the popup offers to install it and add the shell hook, showing the exact command and rc file; nothing happens until you press `y`.
+* When zoxide is missing, press `y` in the jump popup to install it and add its `j` hook to the displayed shell file. Press `n` or `Esc` to leave both unchanged. The hook is marked `croft zoxide (managed)` in `~/.zshrc` or `~/.bashrc`.
+
+* On supported Linux and macOS hosts, croft checks the [zoxide 0.11.0 release](https://github.com/ajeetdsouza/zoxide/releases/tag/v0.11.0) archive against the SHA-256 digest built into croft and installs the executable at `~/.croft/bin/zoxide`. On Termux it runs `pkg install -y zoxide`. An existing installation on `PATH` takes priority.
+
+* The popup remembers an install failure across launches for the current release and platform. Press `y` to retry. An existing file at the managed destination is left intact.
 
 * If zoxide is installed but your rc has no `zoxide init` line and its list is empty, the popup offers the hook alone, the same way.
 
@@ -454,12 +482,14 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 | Keys | Action |
 |------|--------|
 | Type | Live `.gitignore`-aware workspace search as you type, with no cap on matches. Unsaved buffers are searched too. The caption counts every occurrence ("4 results in 2 files") |
+| `Ctrl`+`Enter` in the query | Insert a line break (`↵`). A literal line break, an explicit regex line break such as `\n` or dotall `(?s)` searches across lines in UTF-8 files up to 50 MiB. Use `\r?\n` to include CRLF. Rows show the matched line range |
 | Click `Aa` / `ab` / `.*` (inset at the right of the search field) | Toggle case-sensitive / whole-word / regex; active toggles show an accent chip |
 | `Alt`+`C` / `Alt`+`W` / `Alt`+`R` | Same toggles from any Search input (palette: "Search: Toggle Match Case" / "Toggle Match Whole Word" / "Toggle Use Regular Expression"). On macOS the terminal must send Option as Alt |
 | `Alt`+`P` | Toggle Preserve Case for Replace: a match's capitalisation carries over to its replacement (palette: "Search: Toggle Preserve Case") |
 | Click the header refresh icon | Re-run the current query |
 | Click the header clear icon | Clear the search query and results |
 | Click the left chevron (`▸`/`▾`), or `Ctrl`/`Cmd`+`Shift`+`H` from anywhere | Expand / collapse the Replace row (the chord only opens it). While a replacement is typed, each result row previews the match crossed out beside its replacement |
+| Click `↶` in the Search header | Undo the most recent Replace All. Each rewritten file also has a labelled checkpoint in its Timeline |
 | Type in Replace, then `Enter` or click the replace-all icon | Confirm "Replace N occurrence(s) across M file(s)?": `Enter`/`Y` rewrites on disk, `Esc` cancels. Files with unsaved changes are skipped and named. Regex mode honours `$1`, `$&` and `$$` |
 | Click the `...` icon, or `Alt`+`D` in a Search input | Expand / collapse the "files to include" and "files to exclude" glob inputs (palette: "Search: Toggle Search Details") |
 | Type globs into include / exclude | Restrict the search to / from matching files (comma-separated; `*.rs` matches at any depth, a folder name covers everything inside it). An invalid glob shows in red above its box |
@@ -493,10 +523,11 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 | `Tab`, or `Down` on the message's last line | Move to the change list: `Up` / `Down` select, `Enter` opens the diff, `Space` or `S` stages, `U` unstages, `Backspace`, `Delete` or `D` discards (confirms first), `Tab` returns |
 | Command Palette "Git: Commit" / "Git: Push" / "Git: Pull" / "Git: Sync" / "Git: Checkout to…" / "Git: Stash" | The Commit button's and the menus' actions, each bindable in `keybindings.json` |
 | Command Palette "Git: Open Changes" / "Git: Stage Changes" / "Git: Unstage Changes" / "Git: Discard Changes" | Open the diff of, stage, unstage or discard (confirms first) the open file, or a diff tab's file. In the change list they act on the selected row and their keys are the list's own `Enter`, `S`, `U` and `D`. A file with changes in both sections unstages its staged part and stages, opens or discards its unstaged part |
-| Click a change row | Open that file's diff against HEAD in a read-only editor tab, reused on the next click. With unsaved edits, hunk actions ask for a save first |
-| `S` in a diff tab | Stage the change hunk under the cursor (click a row or `F7` to pick it), or only the selected lines when a selection spans rows |
-| `U` in a diff tab | Unstage the change hunk under the cursor, or only the selected lines when a selection spans rows |
-| `R` in a diff tab | Revert the change hunk under the cursor after a `Y`/`N` confirm |
+| Click a change row | Open that file's diff against HEAD in a side-by-side diff tab, reused on the next click. Click the right (working-tree) column to edit in place (live diff recomputation, `Cmd/Ctrl+S` saves, `Cmd/Ctrl+Z` undoes, `Esc` leaves editing); the left column stays read-only. With unsaved edits, hunk actions ask for a save first. A row under Staged Changes shows the staged version (`(staged)`) on the right instead, which is read-only: later edits of the file are not in it, and Unstage Hunk works from it |
+| `Alt`+`S` (or `S` outside right-side editing) in a diff tab | Stage the change hunk under the cursor (click a row or `F7` to pick it), or only the selected lines when a selection spans rows |
+| `Alt`+`U` (or `U` outside right-side editing) in a diff tab | Unstage the change hunk under the cursor, or only the selected lines when a selection spans rows |
+| `Alt`+`R` (or `R` outside right-side editing) in a diff tab | Revert the change hunk under the cursor after a `Y`/`N` confirm |
+| `Enter` (`Cmd/Ctrl`+`Enter` while editing right side) in a diff tab | Open the file under the cursor at that line in a full editor tab |
 | `F7` / `Shift`+`F7` in a diff tab | Jump to the next / previous change hunk |
 | `F7` / `Shift`+`F7` in an editor tab | Jump to the next / previous change bar in the gutter, wrapping. In a file with conflicts, F7 hops conflicts instead |
 | Command Palette "Git: Stage Hunk" / "Git: Unstage Hunk" / "Git: Revert Hunk" in an editor tab | Act on the change bar under the caret, against HEAD, without opening a diff. Save first: the hunk is taken from the file on disk |
@@ -505,9 +536,13 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 | Command Palette: `Git: Copy Commit Hash for Line` | Copy the full hash of the caret line's commit |
 | Rest the mouse on the inline blame | Show a card with the commit's author and email, date, short hash and whole message |
 | Command Palette: `Editor: Toggle Provenance` | Show/hide who typed each line: a gutter bar coloured per seat (you, navigator, agent, peer, generated) and the seat's name on the inline blame. Off by default, session-only |
+| Command Palette: `Diff: Toggle Ignore Whitespace` | Cycle through off, leading and all whitespace. The displayed lines realign. Hunk actions keep the original text. Turn the filter off to select one half of a realigned replacement. |
 | Command Palette: `Diff: Toggle Group by Seat` | In a working-tree diff, mark who wrote each added line: a seat-coloured bar in the right gutter and a per-seat tally in the header. Off by default, per-view |
 | `Cmd`+`A` / `Ctrl`+`A`, then `Cmd`+`S` / `Ctrl`+`S` | Select every change, then stage the selection |
-| Click `+` on a selected unstaged row | Stage that file |
+| `Shift`+`↑` / `↓` or `Shift`+click in the change list | Select a range of changes from the selected row |
+| `Alt`/`Option`+click or `Ctrl`+click a change row | Add that change to the selection, or take it out |
+| `S` / `U`, or the row's `+` / `−`, with several changes selected | Stage / unstage just those files in one step; the others stay as they are |
+| Click `+` on a selected unstaged row | Stage that file, or the whole selection when it is one of several |
 | Click `↶` on a selected unstaged row | Discard that file (confirms first; deletes untracked files) |
 | Click `−` on a selected staged row | Unstage that file |
 | Click the branch name | Checkout / Create Branch picker: type to filter, `Enter` to switch, or a new name and `Enter` to create it. A remote branch checks out as a local tracking branch |
@@ -545,11 +580,11 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 
 * The message box scrolls horizontally when a line outgrows it. `Shift`+`Enter` starts the blank line before the body and trailers.
 
-* Commit: hunks and lines staged by hand go in and the rest stays in the working tree. The commit runs in the background while hooks run; Save All & Commit goes ahead only once every tab is saved.
+* Commit: hunks and lines staged by hand go in and the rest stays in the working tree. The commit runs in the background while hooks run; Save All & Commit goes ahead only once every tab is saved; with something staged, the edits it saves stay in Changes, and the prompt says so.
 
 * Change list: `Up` on the first row also returns to the message box. Opening Source Control always starts in the message box.
 
-* A change row's diff shows unsaved edits.
+* A change row's diff shows unsaved edits, except under Staged Changes.
 
 * Staging selected lines: unselected additions stay out of the index and unselected deletions stay in it.
 
@@ -563,7 +598,9 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 
 * View Changes vs `<default>` leaves out the default branch's own later commits.
 
-* Push Tags and Delete Remote Tag use the remote Publish Branch would; Delete Remote Tag picks from that remote's tags. Click a submenu row to fly it out.
+* Set `push_follow_tags` to `true` in user settings to include reachable annotated tags on Push, Sync and Commit & Push. Use Push Tags to send lightweight tags too.
+
+* Push Tags and Delete Remote Tag ask which remote to use when there are several. The initial selection follows Publish Branch when it has a default. Delete Remote Tag then lists that remote's tags for confirmation. Click a submenu row to fly it out.
 
 * COMMITS menu: Revert uses `--no-edit` (git's own message).
 
@@ -589,7 +626,10 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 | `Alt`+`↑` / `Alt`+`↓` | Move the current line (or selected block) up / down, carrying the cursor and selection |
 | `Shift`+`Alt`+`↑` / `↓` | Copy the current line (or selected block) up / down (palette: Copy Line Up / Down). Command ids: `copy_line_up` / `copy_line_down` |
 | `Cmd`/`Ctrl`+`Opt`+`↑` / `↓` | Add a cursor above / below the current one (multi-cursor) |
-| `Cmd+K` `Shift+K` | Toggle Multi-Cursor Persistence: keep every caret through arrows, Home/End, word-wise moves and Enter instead of collapsing on the first move |
+| `Cmd+K` `Shift+K` / `Ctrl+K` `Shift+K` | Toggle Multi-Cursor Persistence. By default, arrows, Home/End, page and word moves, and Enter act on every caret. Set `multi_cursor_persist` to `false` for collapse on movement. |
+| `Ctrl`/`Cmd`+`V` or terminal paste with several carets | Paste one line per caret in document order when the counts match. Otherwise insert the full text at each caret. Snippet mirrors always receive the full text. |
+| `Tab` / `Shift`+`Tab` with several carets | Align each caret to its next tab stop or outdent the selected lines. Multiline selections indent by line. |
+| `Ctrl`/`Opt`+`Backspace` / `Delete` with several carets | Delete a word to the left or right at each caret. Overlapping ranges are deleted once. |
 | `Cmd`/`Ctrl`+`Shift`+`Opt`+`↑`/`↓`/`←`/`→` / `PageUp` / `PageDown` | Column (box) selection, like `Shift`+`Opt`+drag: grow the box one row, one column or one screen, with one selection per row |
 | View: Toggle Column Selection Mode (palette) | While on, plain `Shift`+arrows and `Shift`+`PageUp` / `PageDown` grow a column selection; the status bar shows "Column Selection" beside Ln/Col |
 | `Insert` | Switch between Insert and Overwrite typing for all tabs: in Overwrite a character replaces the one under the caret. The status bar shows ⎁ and the caret becomes a block |
@@ -605,7 +645,11 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 | `Cmd`/`Ctrl`+`Shift`+`V` | Markdown: Toggle Preview: switch the active Markdown tab between source and rendered view; arrows / PgUp / PgDn / Home / End / wheel scroll it |
 | `Cmd`+`Shift`+`\` | Go to Bracket: jump to the matching bracket; from inside a pair, to the enclosing close. Brackets in strings and comments are skipped |
 | `Cmd`+`Opt`+`\` | Select to Bracket: select the region between the matching brackets, including the brackets themselves |
-| `Ctrl`+`T` | Transpose Characters: swap the characters before and after the cursor and step right. Several cursors swap in one undo step |
+| `Ctrl`+`T` on macOS, `Alt`+`T` on Linux | Transpose the characters before and after the cursor and step right; a joined emoji counts as one. Several cursors swap in one undo step |
+| `Ctrl`+`T` on Linux | Go to Symbol in Workspace |
+| `Ctrl`+`E` on Linux | Quick Open |
+| `Ctrl`+`H` on Linux | Replace in File. Terminals that send Backspace still delete text |
+| `Ctrl`+`Y` on Linux | Redo. Use `Super`+`Y` then `Y` to yank a line |
 | `Cmd`+`Opt`+`Shift`+`S` | Convert Indentation to Spaces: replace each tab in leading indentation with one tab width of spaces (4, or 2 in YAML) |
 | `Cmd`+`Opt`+`Shift`+`T` | Convert Indentation to Tabs: replace each leading run of one tab width of spaces with a tab, leaving any remainder |
 | `Cmd`+`Opt`+`Shift`+`N` | Trim Final Newlines: drop trailing blank lines at the end of the file (always keeping at least one line) |
@@ -626,7 +670,7 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 | `Cmd`+`Opt`+`.` / `Cmd`+`Opt`+`,` | Bookmarks: jump to the next / previous bookmark, wrapping around the file |
 | `Cmd`+`Opt`+`Shift`+`B` | Bookmarks: clear every bookmark in the file |
 | `Cmd+K` `Cmd+M` | Bookmarks: list the bookmarks of the open files; `Enter` jumps to one |
-| `Cmd+K` `Shift+B` | Bookmarks: list every bookmark, files that are closed included |
+| `Cmd+K` `Shift+B` | Bookmarks: list every bookmark, files that are closed included. Bookmarks and breakpoints follow a file renamed or moved in the Explorer |
 | Click a breadcrumb | Breadcrumbs: a folder or file crumb lists that folder, a symbol crumb lists the symbols beside it; Enter opens or jumps. Type to filter, Backspace widens, Esc clears then closes |
 | `Cmd+Shift+.` / `Ctrl+Shift+.` | View: Focus and Select Breadcrumbs: the last crumb's list; Left / Right move to the neighbouring crumb's list |
 | Click a sticky-scroll header | Jump to that pinned scope header's line (class, function) |
@@ -640,13 +684,15 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 | `Cmd`+`Opt`+`Shift`+`C` / `Ctrl`+`Opt`+`Shift`+`C` | Copy Relative Path: copy the active file's path relative to the workspace root |
 | `Ctrl`+`X` / `Cmd`+`X` | Cut the selection |
 | `Ctrl`+`V` / `Cmd`+`V` | Paste at the cursor (replaces any selection) |
-| `Ctrl`+`Z` / `Cmd`+`Z` | Undo (typing bursts coalesce; backspace, paste, cut, replace are each one step) |
+| `Ctrl`+`Z` / `Cmd`+`Z` | Undo. For a multi-file rename or code action, choose all affected files or just this file. Redo offers the same choice |
 | `Shift`+`Ctrl`+`Z` / `Shift`+`Cmd`+`Z` | Redo the most recently undone step; a new edit after an undo discards the redo branch (palette: "Redo") |
-| `Cmd`+`A` | Select the entire buffer (on Linux `Ctrl`+`A` is line start: the Command Palette's "Select All") |
+| `Cmd`+`A` / `Ctrl`+`A` | Select the entire buffer. Also in the palette and editor context menu alongside Cut, Copy and Paste |
 | `Ctrl`+`f` / `Cmd`+`f` | Inline Find bar, pre-filled from the selection or word under the cursor: `Enter`/`F3` forward, `Shift+Enter`/`Shift+F3` back, `Esc` closes |
-| `Ctrl`+`Alt`+`f` / `Cmd`+`Opt`+`f` | Replace in File: `Tab` switches field, `Enter` in the replace row replaces the current match, `Cmd`+`Opt`+`Enter` (`Ctrl`+`Alt`+`Enter` on Linux) replaces all as one undo step; regex mode supports `$1` |
+| `Ctrl`+`Alt`+`f` / `Cmd`+`Opt`+`f` | Replace in File: `Tab` switches field, `Enter` in the replace row replaces the current match, `Cmd`+`Opt`+`Enter` (`Ctrl`+`Alt`+`Enter` on Linux) replaces all as one undo step; regex mode supports `$1`, and anchors: `$` with `!` adds it to each line |
+| `Alt`+`C`, `Alt`+`W`, `Alt`+`R` in Find | Toggle Match Case, Whole Word or Regex. Editor Find, terminal Find and Search keep separate settings. Click `Aa`, `ab` or `.*` for the same actions |
+| `Alt`+`P` in Replace | Toggle Preserve Case (`AB`) for replacements |
 | `Alt`+`L` in the Find bar | Find in Selection: limit matches and replaces to the selection (the caret's line with none); a lit `≡` shows it. Palette: "Find: Toggle Find in Selection" |
-| `Ctrl`+`A` / `Ctrl`+`E` | Move to start / end of line |
+| `Ctrl`+`A` / `Ctrl`+`E` on macOS | Move to start / end of line |
 | `Ctrl`+`K` / `Ctrl`+`U` | Kill to line end / start (yanks to clipboard). On Linux (outside vim mode) and Termux `Ctrl`+`K` is the `Cmd+K` leader; use "Kill to End of Line" or bind `kill_to_end_of_line` |
 | `Cmd`+`Enter` (or `Cmd`+`o`) / `Cmd`+`Shift`+`Enter` | Insert Line Below / Above: open a new line under / over the current one, inheriting indent (in a Markdown fence `Cmd`+`Enter` runs the block instead) |
 | `Enter` in a Markdown list or quote, or a doc comment | Continue it: bullets repeat, numbered items count up, task boxes return unticked, `>` quotes and doc comments carry over. `Enter` on an empty item ends the list |
@@ -654,7 +700,7 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 | `Cmd`+`g` `g` | Go to the top of the file. For line N: `Cmd`+`g` N `g`, `Cmd`+`g` N `Enter`, or `Cmd`+`N` `Cmd`+`g` `g`. `Esc` cancels the chord |
 | `Cmd`+`Shift`+`G` | Go to the bottom of the file (with a leading count, that line) |
 | `Cmd`+`Shift`+`K` / `Ctrl`+`Shift`+`K` | Delete Line: remove every line touched by a cursor or its selection; yanks to clipboard |
-| `Cmd`+`y` `y` | Yank the current line (`Cmd`+`N` `Cmd`+`y` `y` for N lines) |
+| `Cmd`+`y` `y` (Linux `Super`+`y` `y`) | Yank the current line (`Cmd`+`N` `Cmd`+`y` `y` for N lines) |
 | `Cmd`+`D` / `Ctrl`+`D` | Add Selection to Next Find Match: select the word under the cursor, then add one occurrence per press (whole words; a selection you made also matches inside other words) |
 | `Cmd`+`Shift`+`L` / `Ctrl`+`Shift`+`L` | Select All Occurrences of Find Match: a cursor on every occurrence of the selection (or the word under the cursor) |
 | `Shift`+`Alt`+`I` | Add Cursors to Line Ends: one cursor at the end of every line the selection touches |
@@ -665,7 +711,9 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 | `Esc` | Clear the selection, or collapse multi-cursors back to one |
 | `Ctrl`+`Space` | Trigger Suggest: open the completion list at the caret; typing filters, `Enter` / `Tab` accepts, `Esc` closes. Command id: `trigger_suggest`. `"disable_quick_suggestions": true` stops it opening by itself |
 | `Cmd`+`.` / `Ctrl`+`.` | Quick Fix: pick one of the language server's code actions at the cursor (auto-import, fix-all, organize imports, refactors); also on the editor right-click menu |
-| `Cmd`+`Enter` / `Ctrl`+`Enter` (in a `.http`/`.rest` file; iTerm2 maps `Cmd+Enter` to fullscreen and never delivers it, so use `Ctrl+Enter` there) | Send the request under the caret; the response opens as a tab. Palette: **HTTP: Send Request Under Caret**, **HTTP: Copy Request as curl**, **HTTP: Switch Environment** |
+| `Shift`+`Alt`+`O` | Organize Imports in the active file |
+| `Shift`+`Alt`+`S` | Source Action… opens the language server's file-wide actions, including Fix All and Remove Unused Imports when available |
+| `Cmd`+`Enter` / `Ctrl`+`Enter` (in a `.http`/`.rest` file; iTerm2 maps `Cmd+Enter` to fullscreen and never delivers it, so use `Ctrl+Enter` there) | Send the request under the caret; the response opens as a tab. Palette: **HTTP: Send Request Under Caret**, **HTTP: Cancel Request** (`Esc` or click the status-bar `Sending` chip while in flight), **HTTP: Copy Request as curl**, **HTTP: Switch Environment**. Default timeout is 30 s; change it with `http_request_timeout_secs` (`0` = no timeout) or a per-request `# @timeout <secs>` comment |
 | `Cmd`+`.` / `Ctrl`+`.` inside a merge conflict | Resolve Merge Conflict picker: Accept Current / Accept Incoming / Accept Both (palette: "Merge Conflict: Accept Current / Incoming / Both"). Each conflict's header row has the same buttons |
 | `F7` / `Shift`+`F7` in a buffer with conflicts | Jump to the next / previous conflict, wrapping. Clicking a MERGE CONFLICTS entry in Source Control opens the three-way merge editor |
 | Command Palette "Merge Conflict: Accept All Current / Incoming" | Resolve every block in the file one way |
@@ -685,11 +733,13 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 | `Cmd+K` `Cmd+Q` | Go to Last Edit Location: jump to the most recent edit across the open editors |
 | `Alt`+`F12` | Peek Definition: an excerpt popup at the caret; `Enter` jumps to the definition, `Esc` closes (palette: "Peek Definition") |
 | `Alt`+`Shift`+`F12` | Peek References: the same popup for each reference to the symbol at the caret; `Up` / `Down` step, `Enter` jumps, `Esc` closes |
-| `Ctrl`+`F10` | Debug: Run to Cursor. With the debugger paused, resume and stop once at the caret line, without leaving a breakpoint behind |
+| `Ctrl`+`F10` | Debug: Run to Cursor. With the debugger paused, resume and stop once at the caret line, without leaving a breakpoint behind (also on the editor right-click menu while paused) |
+| `Ctrl`+`Shift`+`F10` | Debug: Jump to Cursor. Move the paused execution point to the caret line without running the code in between (Set Next Statement), when the adapter supports `gotoTargets` (also on the editor right-click menu while paused) |
 | `Shift`+`F12` | Go to References (project-wide; one use jumps, several open a picker). Command id: `go_to_references` |
 | `Ctrl`+`Shift`+`F12` | Go to Declaration (where the server implements it; hidden for TypeScript). Command id: `go_to_declaration` |
 | `Ctrl`+`F12` | Go to Type Definition. Command id: `go_to_type_definition` |
 | `Cmd`+`F12` | Go to Implementations of a trait / interface. Command id: `go_to_implementations`. On Linux use `Super`+`F12` or the palette |
+| `Up` / `Down` or `Alt+Up` / `Alt+Down` during parameter hints | Cycle overloads when a call has multiple signatures. With completion also open, bare arrows move the completion selection and Alt+arrows switch the overload. `Esc` dismisses the popup. |
 | Hover or click/tap (300 ms rest) | Hover popup: any diagnostic at the point first, then type / signature info. On touch screens (Termux), tap an identifier and rest |
 | `Cmd+K` `Cmd+I` | Show or Focus Hover for the symbol or problem at the caret; the next key closes it. Command id: `show_hover`. If the terminal sends `Ctrl`+`I` as `Tab`, use the palette |
 | Hover a tab (300 ms dwell) | Tooltip with the tab's full path (tells two same-named files apart) |
@@ -706,9 +756,13 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 
 * `Enter` in a doc comment: in Rust, JS/TS, C/C++, Java and C#, `Enter` after `/**` opens the block with ` * ` and closes it with ` */`; Rust `///` / `//!` lines continue. Plain `//` comments and fenced code blocks are left alone.
 
-* `.http` / `.rest` files: requests are separated by `###`. `{{variables}}` come from the file's `@name = value` lines, a `.http.env.json` (or `http-client.env.json` and `http-client.private.env.json`) beside the file, or `{{$env.NAME}}`; a variable with no value refuses to send.
+* `.http` / `.rest` files: requests are separated by `###`. `{{variables}}` come from the file's `@name = value` lines, a `.http.env.json` (or `http-client.env.json` and `http-client.private.env.json`) beside the file, or `{{$env.NAME}}`; a variable with no value refuses to send. Requests time out after 30 s by default (`http_request_timeout_secs` in settings, `0` for no timeout, or `# @timeout <secs>` above a request). See [HTTP requests](SETTINGS.md#http-requests) for limits and cancellation.
 
 * HTTP env files may be flat or split into named environments, `{"$shared": {…}, "dev": {…}}`; `$shared` always applies. The request lands in command history with its variables unresolved.
+
+* HTTP requests, downloads, model endpoints and webhooks use the system certificate authorities and bundled Mozilla roots. To supply a private CA bundle, set `SSL_CERT_FILE` or `SSL_CERT_DIR` before starting croft. The configured files or directory replace the system roots for this process. The bundled roots remain available.
+
+* Set `HTTPS_PROXY` or `HTTP_PROXY` for each scheme, `ALL_PROXY` as a fallback and `NO_PROXY` for exceptions. Lowercase names work too. Loopback requests stay direct. An untrusted issuer error identifies the certificate problem without printing a substituted URL.
 
 * Merge editor: non-overlapping edits are resolved for you. Both boxes checked is the combination; "Merge: Accept Combination (Incoming First)" flips the order, "Merge: Ignore (Keep Base)" keeps the ancestor text, and "Reopen as Text" shows the markers.
 
@@ -718,7 +772,7 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 
 * Close Others, Close to the Right and Close All keep unsaved tabs open and say how many they kept. The tab's `✕`, its context menu's Close and View: Close Editor ask as `Ctrl`+`W` does.
 
-* `Shift`+`Down` / `Shift`+`Up` select through the ends of the file. With word wrap on, `Ctrl+A` / `Ctrl+E` always go to the line's start / end.
+* `Shift`+`Down` / `Shift`+`Up` select through the ends of the file. On macOS, `Ctrl+A` and `Ctrl+E` move to the logical ends of a wrapped line.
 
 * `Ctrl`+`Backspace` / `Ctrl`+`Delete` delete as far as `Ctrl`+`←` / `→` would move.
 
@@ -726,7 +780,7 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 
 * Linked editing drops when the caret leaves the tag or the edit stops looking like a tag name (space, `>`, newline).
 
-* Column selection: typing edits the same columns of every line. The box starts at the caret and keeps growing while the carets are the ones it made.
+* Column selection follows display cells across tabs, wide characters and emoji. A box edge inside a tab or glyph snaps to the nearer boundary, with ties going right. Short lines get a caret at the end without padding. The box starts at the caret and keeps growing while the carets are the ones it made.
 
 * Overwrite: at the end of a line a character appends; a selection is replaced as usual. The ⎁ sits after the workspace name at the status bar's left end.
 
@@ -735,6 +789,7 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 * Switch Header/Source looks beside the file, across an `include/` ↔ `src/` split, then for the same-named file elsewhere that shares the most folders.
 
 * Markdown preview renders headings, emphasis, lists, quotes, tables, links and fenced code with syntax colours. It opens at the part of the document the source showed and returns there.
+* In the preview, `Tab` and `Shift+Tab` highlight the next or previous link and show the target in the status bar. `Enter` follows the link. `Esc` clears the highlight.
 
 * With source and preview side by side, the other pane follows as you scroll and type (`Cmd+K` `V` sets that up). A preview stays a preview when the file changes on disk.
 
@@ -772,6 +827,13 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 
 * Complete Merge moves the file from MERGE CONFLICTS into the staged changes.
 
+* With GPG signing enabled, a private Croft terminal can show a passphrase
+  prompt for commits and tags. Set `export GPG_TTY=$(tty)` in the shell
+  before starting Croft. Ctrl+C cancels the prompt and the commit, and
+  keeps your message. Background Git commands and shared sessions do not
+  receive the terminal address. Use a GUI pinentry or cache the passphrase
+  with `gpg-agent` in those sessions.
+
 * Commit is refused during a merge because Commit, Commit All, Commit & Push and Commit & Sync can stage on your behalf, which would record the `<<<<<<<` markers.
 
 * Kill to End of Line on Linux: bind `ctrl+k` to `kill_to_end_of_line` in `keybindings.json`.
@@ -780,7 +842,7 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 
 * Watch: a changed value highlights and a rejected expression reads `<not available>`. The list lasts for the croft run; values reset when a debug session ends.
 
-* Rename Symbol pre-fills the server's exact symbol range, and an invalid position fails with the server's own message. A reply that arrives after you typed into a file it edits is refused, with a status saying so.
+* Rename Symbol selects the server's exact symbol range for replacement, and an invalid position fails with the server's own message. A reply that arrives after you typed into a file it edits is refused, with a status saying so.
 
 * Go to Definition into another file keeps the starting tab open, promoting it from preview; Go Back and Go Forward do the same.
 
@@ -804,37 +866,279 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 
 The toggle works from any pane and stays on as you switch files. It is saved as `vim_mode` in `config.json`; Settings has the same switch as **Editor: Vim Mode**, and `croft import-vscode` turns it on when VSCodeVim is installed.
 
-A mode pill (`NORMAL` blue, `INSERT` green, `VISUAL` purple) and the active `:`/`/` line show in the status bar. `Cmd`/`Ctrl` shortcuts keep working in Normal mode.
+A mode pill (`NORMAL` blue, `INSERT` green, `VISUAL`, `V-LINE` or `V-BLOCK` purple) and the active `:`/`/` line show in the status bar. `Cmd` shortcuts keep working in Normal mode. In Normal or Visual mode, Vim handles `Ctrl` with `O`, `I`, `D`, `U`, `F`, `B`, `E`, `Y`, `R` or `V`.
 
 | Keys | Action |
 |------|--------|
 | `i` `a` `I` `A` `o` `O` | Enter Insert mode (at cursor, after, first non-blank, end of line, open below, open above) |
-| `Esc` | Leave Insert/Visual; clear a pending operator or count |
+| `Esc` | Leave Insert or Visual mode, or cancel a pending command |
 | `h` `j` `k` `l`, arrows | Move by one cell |
 | `w` `b` `e` | Word forward / back / end |
 | `0` `^` `$` | Line start / first non-blank / line end |
-| `gg` `G` `{n}G` | File start / file end / absolute line |
+| `gg` `G` `{n}G`, `%` | Jump to the start of the file, its end, a line number or the matching bracket |
 | `f`/`t`/`F`/`T` `{char}`, `;` `,` | Find char on the line, repeat / repeat-reversed |
 | `{n}` prefix | Count for the next motion or operator (`3j`, `2dw`, `5G`) |
-| `x` | Delete `{count}` chars under the cursor |
-| `d` `y` `c` + motion / text object | Delete / yank / change over a motion (`dw`, `d$`, `dfx`) or text object (`diw`, `ciw`, `daw`). `cw` on a word keeps the space after it |
+| `x`, `r{c}`, `J`, `D`, `C`, `s`, `S`, `Y`, `~` | Delete char, replace char(s), join lines, delete/change to EOL, substitute char/line, yank line, toggle char case |
+| `d` `y` `c` + motion / text object | Delete / yank / change over a motion (`dw`, `d$`, `dfx`, `d%`, `d'a`) or text object. `cw` on a word keeps the space after it |
+| `>` `<` (`>>` `<<` or + motion / object) | Indent / dedent lines |
+| `gU` `gu` `g~` (`gUU` `guu` `g~~` or + motion / object) | Uppercase / lowercase / toggle case |
+| Text objects (`i`/`a` + char, in operator-pending or Visual) | `w` `W` (word/WORD), `"` `'` `` ` `` (quotes), `(` `)` `b` `{` `}` `B` `[` `]` `<` `>` (brackets), `p` (paragraph), `s` (sentence), `t` (HTML/XML tag). The status bar reports unsupported objects |
 | `dd` `yy` `cc` | Linewise delete / yank / change |
-| `p` `P` | Paste after / before |
-| `u` | Undo. A change and everything typed before its `Esc` undo as one step |
-| `Ctrl`+`r` | Redo |
-| `v` `V` | Charwise / linewise Visual; a motion extends, `d` `y` `c` operate |
-| `/` `?` then `Enter`, `n` `N` | Search forward / back, jump to next / previous match |
-| `:w` `:q` `:wq` `:x` `:q!` `:qa`, `:{n}` | Write, close tab, write-and-close, quit-all, or jump to line n. `:q` and `:qa` ask about unsaved changes; `:q!` and `:qa!` discard them without asking |
+| `"{reg}` (`a`–`z`, `A`–`Z`, `+`, `*`, `"`, `_`, `0`), `p` `P` | Choose a register for yank, delete, change or paste. Use `p` to paste after the cursor and `P` to paste before it |
+| `m{a-zA-Z}`, `'{m}` `` `{m} `` `''` | Set a mark or jump to its line, its exact column or the previous jump position |
+| `u`, `Ctrl`+`r` | Undo or redo a change, including text typed through `Esc`, in one step |
+| `.`, `{n}.` | Repeat the last Normal-mode edit. A count overrides the operator count |
+| `Ctrl`+`v`, then a motion | Select a rectangle in screen columns. Use `I` or `A` to type at its edges, `d` or `c` to delete or change, `y` to copy rows, `r{c}` to replace or `Esc` to cancel |
+| `v` `V`, `o`, `gv` | Start character or line selection and extend with a motion or text object. `o` swaps ends and `gv` restores the selection. Apply `d` `y` `c` `r{c}` `J` `>` `<` `U` `u` or `~` |
+| `/` `?` then `Enter`, `*` `#`, `n` `N` | Search forward / back, whole-word under cursor forward / back, next / previous match |
+| `Ctrl`+`o` / `Ctrl`+`i` | Jump back / forward in navigation history |
+| `Ctrl`+`d` / `Ctrl`+`u`, `Ctrl`+`f` / `Ctrl`+`b`, `Ctrl`+`e` / `Ctrl`+`y` | Scroll half page / full page / single line down or up |
+| `:w` `:w {file}` `:wa` `:e` `:e {file}` `:q` `:wq` `:x` `:q!` `:qa` `:qa!` | Write, save as, save all, Quick Open or open file, close tab, write-and-close, quit-all. `:q` and `:qa` ask about unsaved changes. `:q!` and `:qa!` discard them without asking |
+| `:sp` `:vs`, `:bn` `:bp`, `:{n}` `:$` | Split horizontal / vertical, next / previous tab, jump to line n or end of file |
+| `:[range]s/pat/rep/[g][i][n]`, `:[range]g/pat/d`, `:[range]d`, `:noh` | Regex substitute (`%`, `.`, `$`, `'m`, `3,5`), global delete, range delete, clear search highlight |
+| `:set` | Show the active options. Set one or more with `:set wrap number expandtab ts=4` |
 
-* The toggle works with no file open, and the next launch starts in the mode you left.
-
-* `u`: `cw`…, `ciw`…, `cc`…, `o`…, `i`… each undo as one step.
+* For example, type `ci"WINTER` inside a quoted string and press `Esc`. The quotes remain. Press `u` to restore the original text or move to another string and press `.` to repeat the edit.
 
 * `:wq` whose write did not land asks about unsaved changes, as `Cmd+W` and `Ctrl+q` do.
 
-Not supported: `.` (repeat the last change) and `>>` / `<<` (indent). Pressing them says so in the status bar.
+* `.` remembers a Normal-mode edit and simple Insert typing through `Esc`. Motions, shortcuts and more than 16,384 keys during Insert cancel recording. Visual edits clear repeat. Terminal, palette and Ex commands are excluded.
+* `:set` changes the running session. `number`, `nonumber` and `relativenumber` affect all views. `wrap`, `nowrap`, `expandtab`, `noexpandtab` and `tabstop=1` through `tabstop=16` apply to the active editor. `shiftwidth` and `tabstop` share Croft's indentation width. Short forms include `nu`, `rnu`, `et`, `ts` and `sw`.
+* `:s` and `:g` use the same Vim regex syntax as `/`. Use `:s//new/` to reuse the last search pattern.
 
-When vim mode is on it supersedes the always-on `Cmd`+`d` `d` / `Cmd`+`g` `g` chords; turn it off to get those back.
+Turn Vim mode off to use the editor’s `Cmd`+`d` `d` and `Cmd`+`g` `g` chords again.
+
+## Interactive previews
+
+Install [TGK](https://github.com/terminal-graphics/tgk/releases/tag/v0.2.0) with Ladybird on the machine running Croft. Put `tg` on PATH or set `CROFT_TG` to its full path. Use the Croft app, Kitty, or an iTerm2 graphics terminal. Nothing starts until you open a preview. Press F5 to refresh, F12 to inspect the page, or Escape to return to the source. Close the tab to stop its renderer.
+
+* `Cmd+K` `F2` or `Ctrl+K` `F2` — Check preview setup and rendering.
+* `Cmd+K` `F3` or `Ctrl+K` `F3` — Compare Git image versions.
+* `Cmd+K` `F4` or `Ctrl+K` `F4` — Open an extension webview.
+* `Cmd+K` `F8` or `Ctrl+K` `F8` — Chart spreadsheet or table columns.
+* `Cmd+K` `F7` or `Ctrl+K` `F7` — Show interactive output from the selected notebook cell.
+* `Cmd+K` `F5` or `Ctrl+K` `F5` — Preview an interactive file in a split.
+* `Cmd+K` `F9` or `Ctrl+K` `F9` — Browse Storybook components.
+
+With **Extensions: Open Webview**, choose an enabled extension's panel. Review the program path, JavaScript and network access, and any request for messaging. Approval applies only to that tab. See [extension webviews](EXTENSIONS.md#extension-webviews) for a runnable sample.
+
+Run **Preview: Open Interactive File** on HTML or SVG to see animation, canvas and WebGL in an editor split. Review the trust prompt before running active content. The preview follows your unsaved edits and keeps the file on disk untouched. Direct scripts, stylesheets and images in the same directory or its subdirectories can be included. Press F5 after changing an asset. For module graphs and routing, start your development server and press `p` in PORTS.
+
+On Markdown, the same command renders tables, task lists, HTML and CSS. Install Mermaid below to interact with fenced `mermaid` blocks, `.mmd` and `.mermaid` files, and the Markdown document from CodeQL's **View CFG** command. Drag to pan, use **−** or **+** to zoom, **Fit** to reset and **Source** to see the original diagram. When a bundle is missing or a diagram is invalid, its source stays visible.
+
+In an interactive Markdown preview, click a heading link such as `[Setup](#quick-start)` to jump to `## Quick Start`. For another heading with the same text, use `#quick-start-1`, then `#quick-start-2`. Croft skips names already used by other targets. Use `## Quick Start {#setup}` to keep a stable link when a heading changes. Click the browser’s Back arrow to return to the previous section. A `<base href>` in the document controls where relative links go.
+
+For OpenAPI 3 or Swagger 2, open the JSON or YAML specification and run **Preview: Open Interactive File**. Browse operations in the split. Install the Swagger UI bundle below for filtering, schemas and **Try it out**. The online validator is disabled. Only trust specs whose references can be loaded. Executing a request contacts the chosen API and may change data.
+
+Run **Preview: Browse Storybook Components** and confirm the current PORTS address or type a trusted loopback server, including its base path. Croft reads `index.json` without redirects. Search by component or story name and press Enter to open the selected story in its own tab. A matching server restart keeps the component selected, even if the port changes.
+
+On `.eml` files, Croft decodes MIME and rebuilds the body from formatting tags, basic inline styles and raster attachments referenced by content ID. Links are inert. Scripts, forms, remote images and external stylesheets are excluded. For a trusted HTML template with CSS or scripts, preview its `.html` source instead.
+
+For GIFs and other images, the same command starts TGK playback from the selected file on disk. Opening an image normally keeps the existing still preview.
+
+Jupyter HTML, JavaScript, SVG, raster images, streams and errors work without extra libraries. A single `application/vnd.echarts+json` output uses TGK's chart renderer. For Plotly, Vega, Vega-Lite or charts mixed with other output, install the optional browser bundles once. Croft reads only the named packages from its preview directory or the absolute `node_modules` directory in `CROFT_PREVIEW_LIBS`. It never searches the open project or downloads a script from a CDN on your behalf.
+
+```sh
+npm install --prefix "${XDG_CONFIG_HOME:-$HOME/.config}/croft/preview" --ignore-scripts --no-audit --no-fund \
+    mermaid@13.0.0 swagger-ui-dist@5.36.0 \
+    plotly.js-dist-min@4.4.0 echarts@6.1.0 vega@6.5.0 vega-lite@6.6.0 vega-embed@8.0.2
+```
+
+### Check the preview setup
+
+If a split stays blank, run **Preview: Check Setup** from the command
+palette. The **Preview Setup** channel in Output shows whether Croft can
+draw images in this terminal and whether TGK rendered two built-in samples.
+The samples work without a development server. They check HTML with
+JavaScript and an ECharts bar chart on the host where Croft runs.
+
+Use `croft preview doctor` to test the renderer from a shell, or
+`croft preview doctor --json` in a script. The command works without a
+terminal and leaves the split display check to the editor. It exits
+successfully when both samples pass. The JSON result has `ok`, the
+reported `tgk` version when available, `html`, `chart` and `bundles`.
+`unavailable` means Croft could not start TGK. `timed_out` means no image
+arrived. `wrong_frame` means images arrived without the expected colors.
+A sample can also be `passed`, `failed` or `skipped`.
+Use `--timeout` to change the five-second limit per sample (1–30 seconds).
+
+If the renderer fails, check `CROFT_TG` and the Ladybird runtime.
+The file check looks for nonempty bundles within the size limit.
+It never runs or downloads these files. A missing bundle only affects
+the corresponding optional preview. Notebook ECharts files are separate
+from the chart engine built into TGK.
+
+### Compare images in Git
+
+Open a tracked raster image or focus its row in the Source Control list.
+Run **Git: Compare Image Versions** (`Cmd+K` `F3` or `Ctrl+K` `F3`).
+
+| Where you run it | First version | Second version |
+|---|---|---|
+| Editor | HEAD | Working tree |
+| Staged Changes | HEAD | Index |
+| Changes | Index | Working tree |
+
+Drag across the image to move the divider. **Blend** varies opacity and
+**Pair** puts both versions alongside each other. In **Difference**, white
+marks changes to any color channel or opacity. Both versions share a scale
+and a top-left origin. The count uses the original pixel grid, even when
+the preview is reduced. F5 reads the same path and pair again.
+
+Each side can be a PNG, JPEG, WebP, GIF, BMP, ICO or TIFF up to 8 MiB.
+Animated files use the first frame. The shared canvas is limited to
+8,192 pixels per side and 16 megapixels. A missing path in a selected
+change appears as **Absent**. Comparisons use the selected path, including
+the destination of a rename. Git objects are read locally without running
+checkout filters or fetching Git LFS content.
+
+### Explore JSON and HTTP responses
+
+Run **Preview: Open Interactive File** (`Cmd+K` `F5` or `Ctrl+K` `F5`) on
+`.json`, `.jsonc`, `.jsonl` or `.ndjson`. The preview follows unsaved edits.
+JSON files can also contain OpenAPI or ECharts documents, so review the
+trust prompt for those files. JSONC and JSON Lines open as data.
+
+After sending a request from a `.http` or `.rest` file, use the same command
+in the JSON response tab. Croft passes the body to the viewer and leaves
+out the commented request line and headers. F5 rereads the tab without
+repeating the request. Sensitive values in the body remain visible.
+
+Click a field to inspect it and see its JSON Pointer. Click a breadcrumb
+to go back. Search finds keys and values throughout the document. Choose
+**Table** on an array of objects with up to 24 distinct fields. JSON Lines
+appear as a single array. The viewer shows 50 results per page and accepts
+up to 30,000 values and 64 levels of nesting. Duplicate keys are rejected.
+The source and generated preview must each fit in 8 MiB.
+
+### Check a local app from a script or agent
+
+Run `croft preview check http://127.0.0.1:3000/` to print a JSON report.
+It includes visible page text, a sample of controls and their rectangles,
+recent resource timing entries and console warnings and errors.
+Use the actual URL from your development server. The check starts a fresh TGK
+browser and needs no graphical terminal. It does not reuse cookies or other
+state from an open editor tab.
+
+To exercise a page, save an array of steps as `smoke.json`. This example
+adds an item and checks its label.
+
+```json
+[
+  {"action":"fill","selector":"#task","value":"Record the demo"},
+  {"action":"click","selector":"#add"},
+  {"action":"expect","selector":"li:last-child","text":"Record the demo"}
+]
+```
+
+```sh
+croft preview check "$APP" --steps smoke.json --screenshot result.png
+croft view result.png
+```
+
+Each selector should match one visible element. `wait` waits for that element,
+`scroll` brings it into view, `click` calls its DOM click handler, and `expect`
+waits for a substring of its visible text. `fill` and `select` set a `value`.
+`check` takes a boolean `checked` for a checkbox. `count` waits for an exact
+`count` of matching nodes, including hidden nodes. Use `--steps -` to read
+from stdin. A plan is limited to 64 steps and 64 KiB. `--cols` and `--rows`
+set the TGK viewport in terminal cells. `--timeout` defaults to 15 seconds.
+
+A failed step produces a report with `ok` false and exits unsuccessfully.
+If requested, the check allows two more seconds to capture a private PNG,
+even after a failed step. Choose a new destination each time. If capture or
+writing fails, the check keeps the completed report and any step error,
+sets `ok` to false, includes `screenshot_error` and exits unsuccessfully.
+A launch failure, timeout, blocked script, page dialog or change of origin
+before the steps finish can stop the check without a report.
+
+Only run this on trusted local pages. It runs page scripts and can trigger
+real form submissions or network requests. Keep the steps within one document.
+Cross-document navigation can interrupt the check. A page controls its
+own output. Treat reports and screenshots as untrusted and potentially
+sensitive. This is a DOM smoke test, and it does not simulate physical
+keyboard or mouse events.
+
+### Navigator visualizations
+
+Select code, measurements or prose and choose **Navigator: Visualize Selection or Reply**
+(`Cmd+K` `F11` or `Ctrl+K` `F11`). With [Pair](MULTIPLAYER.md) active, choose an
+architecture diagram, benchmark comparison or interactive explanation. Edit the
+request and press Enter to send the selection to the current Navigator. With no
+selection the prompt offers the entire buffer. The limit is 64 KiB. Esc cancels.
+The request uses the current conversation and Croft refuses edits in this turn.
+
+When the reply arrives, use the same command to review a block. You can also
+review a selection or Markdown file containing complete `mermaid`, `echarts`
+(JSON option) or `html` fences without a provider. The picker shows up to eight
+blocks from each source and skips replies or local Markdown over 1 MiB.
+Clearing Navigator comments also clears the saved reply.
+
+Croft opens the code in a scratch tab. Press Esc to inspect and edit it, then
+choose **Preview: Open Interactive File** when ready. Only confirm code you
+trust. HTML and charts can run scripts or load remote resources. Later edits
+also run until the preview closes. Generated HTML should include its CSS and
+JavaScript inline. Croft does not bundle files from the workspace for it.
+Rendering uses the optional TGK setup above, including Mermaid for diagrams.
+
+### Interactive charts
+
+In a spreadsheet or database grid, move to the column you want to use as
+labels. Run **Sheet: Chart Columns** (`Cmd+K` `F8` or `Ctrl+K` `F8`) and
+pick a chart. **Preview: Open Interactive File** opens the same picker.
+For a table of numbers, plot by row, focus on one column or choose its
+histogram. Line charts leave gaps for blank cells. Mixed text columns are
+skipped. Candlesticks use the open, high, low and close prices.
+
+Press Esc to return to the sheet. The chart follows the same column positions
+through cell edits, worksheet changes and page turns. It uses the current
+page and stored numeric values, including unsaved edits you confirm with
+Enter. It never fetches other pages or recalculates formulas. The grid limit
+is 250,000 cells across at most 1,024 columns. A chart can show 128 series or
+eight dashboard panels. The captured data and chart must each fit in 8 MiB.
+
+Pipe data into `croft plot -i` in the integrated terminal. Hover for values, scroll to zoom or drag the slider. Choose Restore to reset. In Croft the chart stays in a split when the command finishes. From another terminal the same command starts TGK's full-screen chart. The inline chart and `--text` work without TGK.
+
+```sh
+printf 'day,api,web\nMon,8,6\nTue,3,7\nWed,9,4\n' | croft plot -i --x day --title Requests
+croft plot --type heatmap --x day < weekly.csv
+croft plot --type dashboard --x time --y latency --y requests < traces.csv
+croft plot --type candlestick --x day < prices.csv
+tail -f samples.jsonl | croft plot --live --window 120 --x time --y value
+```
+
+Use line, bar, spark, hist, scatter or area for a numeric series. A heatmap maps each numeric column to a row. A dashboard links up to eight plots along the same horizontal axis. Candlesticks take `open,high,low,close` columns or four `--y` selections in that order.
+
+`--live` accepts numbers, delimited rows with an optional header, or one flat JSON object per line. A possible header waits for the next sample or end of input. Keep column names and types consistent. Croft retains the initial series order when older samples leave the window. A missing measurement leaves a gap in a line or bar chart. Use `--y` to select the numeric fields when other columns can also be empty. It keeps 256 samples by default, adjustable from 1 to 4096 with `--window`. Each row can be up to 64 KiB. The window and the rendered option must each fit in 8 MiB. The input table is limited to one million cells after padding, with up to 128 displayed series and 250,000 displayed values. Closing the tab disconnects the producer.
+
+For a custom chart, pass a trusted ECharts JSON option to `croft plot --type echarts` or use **Preview: Open Interactive File** on a `.chart.json` or `.echarts.json` file. Options can reference remote resources. With `--live --type echarts`, send a complete option per line with a consistent set of series. Merges preserve the current zoom. F5 and periodic resets of a long stream redraw the latest window. `--print-option` exports the generated JSON without starting TGK.
+
+### Save charts as PNGs
+
+Use `croft plot -o sales.png` to save a chart without opening a split.
+The renderer runs on the machine where you run the command. It works
+without a graphical terminal, including over SSH and in CI.
+
+```sh
+croft plot --type bar --x day --title Sales -o sales.png < weekly.csv
+croft plot --type heatmap --x day --viewport 960x540 -o heat.png < weekly.csv
+croft plot --type dashboard --x day -o - < weekly.csv | croft view -
+```
+
+Choose a new filename. Croft writes a complete, owner-only file and refuses
+to replace an existing file or link. Use `-o -` to pipe PNG bytes to another
+program. The last example opens the image in the Croft hosting the terminal.
+
+The default is 1280×720 pixels. `--viewport WIDTHxHEIGHT` accepts up to
+4096 pixels per edge and 8,388,608 pixels in total. `--renderer svg`
+selects the SVG drawing backend in ECharts. The default backend is canvas.
+Both produce PNGs. For text and inline charts, use `--width` and `--height`
+in terminal cells.
+
+PNG export uses one complete dataset or trusted ECharts JSON option.
+Croft removes interactive controls from its own charts and leaves custom
+options intact. The renderer has 20 seconds to finish. Export is separate
+from `--live`, `--interactive`, `--text` and `--print-option`.
 
 ## Editor: previews
 
@@ -869,28 +1173,32 @@ Image tabs (`.png`, `.jpg`, `.jpeg`, `.gif`, `.bmp`, `.webp`, `.ico`, `.tif`, `.
 
 **Spreadsheet (`.csv`, `.tsv`, `.xlsx`, `.xls`, `.xlsb`, `.ods`)**
 
-CSV, TSV and xlsx grids are editable; in xlsx, a formula cell needs a second Cmd+S to confirm its overwrite. xls/ods/xlsb are read-only, and row/column structure commands are CSV/TSV only.
+CSV and TSV files open in croft itself. Workbooks need the Spreadsheets extension, which croft offers when you open one, and show 500 rows a page. CSV, TSV and xlsx grids are editable; in xlsx, a formula cell needs a second Cmd+S to confirm its overwrite. xls/ods/xlsb are read-only, and row/column structure commands are CSV/TSV only.
 
 | Keys | Action |
 |------|--------|
 | `↑` / `↓` / `←` / `→` | Move the cell cursor (viewport follows) |
 | `PageUp` / `PageDown` | Move a full viewport vertically |
-| `Home` / `End` | First / last column; with `Cmd`/`Ctrl` also first / last row (in a SQLite table, of the whole table) |
+| `Home` / `End` | First / last column; with `Cmd`/`Ctrl` also first / last row (in an extension's table, such as a worksheet or a SQLite file's, of the whole table) |
 | Type a character | Start editing the cell, replacing its value |
 | `Enter` / `F2` | Edit the cell in place (caret at the end) |
 | `Enter` (while editing) | Commit and move down; `Tab` commits and moves right; `Esc` cancels |
 | `Delete` | Clear the cell |
+| `Ctrl+Z` / `Cmd+Z` | Cancel a pending cell entry or undo one grid edit, row or column change, or sort |
+| `Ctrl+Y` / `Ctrl+Shift+Z` / `Cmd+Shift+Z` | Redo an undone grid edit |
 | `Cmd+S` | Save. CSV/TSV: unchanged rows are written back byte for byte, and changed rows are quoted the way the file is. xlsx: only the touched cells are written |
 | Click a cell | Select it; a second click on the selected cell opens the editor |
 | Palette: Sheet: Insert Row Below / Delete Row / Insert Column Right / Delete Column | Structure edits anchored on the selected cell |
 | Wheel down / up over the grid | Pan three rows |
-| `Tab` / `Shift+Tab` | Switch worksheet (multi-sheet workbooks) or table (SQLite databases, which browse read-only through this grid) |
+| `Tab` / `Shift+Tab` | Switch worksheet (multi-sheet workbooks) or table (SQLite databases, which the SQLite extension shows read-only in this grid) |
 
-* `Cmd+S` in a sheet: after an external change it refuses once and the next `Cmd+S` overwrites. An xlsx formula cell is held back separately; the `Cmd+S` after its refusal replaces the formula. TSV is never quoted.
+* `Cmd+S` in a sheet: after an external change it refuses once and the next `Cmd+S` overwrites. To replace your own read-only xlsx, press Save again when prompted. This preserves the permissions. Save All cannot confirm. An xlsx edit that replaces a formula is refused once, with the others beside it; the next `Cmd+S` replaces the formula. TSV is never quoted.
 
 * xlsx edits preserve styles, widths and untouched formulas. A changed or added CSV row is quoted as the file is: every field, every field but numbers, or only cells that need it.
 
-* SQLite: `Cmd`/`Ctrl`+`Home` / `End` load the table's first or last 500-row page.
+* In a workbook, undo reaches back to the last save or turned page.
+
+* SQLite files need the SQLite extension; croft offers it when you open one. `Cmd`/`Ctrl`+`Home` / `End` load the table's first or last 500-row page.
 
 **Hex viewer (any binary file; `File: Reopen as Hex` for the rest)**
 
@@ -915,14 +1223,17 @@ Binary files open here automatically, at any size. `File: Reopen as Text` switch
 
 * Hex find: the status line says whether hex or text was searched for.
 
-**Archive browser (`.zip`, `.jar`, `.whl` and other zip-based packages, `.tar`, `.tar.gz` / `.tgz`, `.tar.xz` / `.txz`, `.tar.bz2` / `.tbz2` / `.tbz`, `.tar.zst` / `.tzst`; misnamed containers detected by content)**
+**Archives (`.zip`, `.jar`, `.whl` and other zip-based packages, `.tar`, `.tar.gz` / `.tgz`, `.tar.xz` / `.txz`, `.tar.bz2` / `.tbz2` / `.tbz`, `.tar.zst` / `.tzst`; misnamed containers detected by content)**
+
+The `archives` extension shows them as a tree, and croft offers to add it when you open one without it.
 
 | Keys | Action |
 |------|--------|
-| `↑` / `↓` / `PageUp` / `PageDown` / `Home` / `End` | Move the member selection |
-| `Enter` | Extract the selected member to a scratch copy and open it with its real viewer |
-| `E` | Extract the selected member to a folder you pick |
-| Click a member | Select it; a second click opens it |
+| `↑` / `↓` / `PageUp` / `PageDown` / `Home` / `End` | Move the selection |
+| `←` / `→` | Close or open a folder, or move to its parent or first item |
+| `Enter` | Open or close the selected folder; open the selected file with its real viewer, as a read-only copy |
+| `E` | Extract the selected file to a folder you pick |
+| Click a folder or file | Open or close the folder; select the file, and a second click opens it |
 
 **Audio / video (`.mp3`, `.wav`, `.flac`, `.m4a`, `.mp4`, `.m4v`, `.mov`)**
 
@@ -930,7 +1241,7 @@ Open as a read-only info card: format, codec, duration, dimensions, sample rate,
 
 **Word documents (`.docx`, `.odt`, `.doc`)**
 
-Open as a rendered read-only document: headings, emphasis, lists, tables and embedded pictures. `File: Reopen as Text` moves on to the underlying container (archive browser / hex).
+The `documents` extension shows them, and croft offers to add it when you open one without it. They open as a rendered read-only document: headings, emphasis, lists, tables and embedded pictures. `File: Reopen as Text` shows the file's bytes.
 
 A Word 97-2003 `.doc` shows its text, headings, lists and tables, without emphasis or pictures. A password-protected or Word 95 document says so instead.
 
@@ -938,13 +1249,23 @@ A Word 97-2003 `.doc` shows its text, headings, lists and tables, without emphas
 
 Open as a rendered document (markdown cells, highlighted code with `In [n]` frames, outputs including inline images). `File: Reopen as Text` shows the raw JSON; `File: Reopen as Preview` returns to the render.
 
-Click a code cell's `▷` to run it in the notebook's kernel. The first run starts the kernel with a Python that has `jupyter_client` and `ipykernel`: the workspace's `.venv` or `venv`, then `$VIRTUAL_ENV`, then `python3`.
+Select a cell, then press `Enter` or double-click to edit its source with syntax highlighting. `Esc` commits the edit. `Shift+Enter` commits, runs code and selects the next cell. `Cmd+Enter` runs without advancing. Undo and redo work within the cell until you commit. The committed source change is one notebook undo step. Saving also commits the open edit.
+
+In command mode, `Up`/`Down` or `k`/`j` select cells. Press `a` or `b` to insert code above or below. Use `Shift+A` or `Shift+B` for Markdown. Press `d d` to delete the selected cell, `m` or `y` to change it to Markdown or code, and `Shift+Up` or `Shift+Down` to move it. `Alt+Up` and `Alt+Down` also move a cell. Press `c` to clear its outputs or `Shift+C` to clear all outputs. Change the notebook structure once the run queue is empty. Move embedded attachments out of a Markdown cell before converting it to code.
+
+Click a code cell's `▷` to run it in the notebook's kernel. The default `python3` kernel uses your workspace choice from `Python: Select Interpreter`, otherwise the nearest project environment, an activated or configured Python, or system `python3`. The status bar shows the running Python path. Use `Notebook: Restart Kernel` to apply a change to a running session.
+
+If that interpreter lacks `ipykernel`, Croft keeps the saved outputs and offers to switch interpreters. For a virtual environment, you can also choose **Install ipykernel**. The command runs in a terminal so you can see when it finishes. Run the cell again to start the kernel. `Esc` dismisses the offer.
 
 The notebook's `metadata.kernelspec.name` picks the kernel. If this machine does not have that kernel, a picker of the installed kernels opens, and the choice is written to `metadata.kernelspec`.
 
-A running or queued cell shows `In [*]`. Outputs are edits to the notebook: `Cmd+S` saves them and `Cmd+Z` takes them back.
+A running cell can ask for input. In **Notebook input**, `Enter` sends the exact line (including an empty line). `Esc` or a click outside interrupts the cell. Password prompts mask what you type. Progress bars that overwrite a line update in place, including in the saved output.
 
-Palette: `Notebook: Run All Cells`, `Notebook: Interrupt Kernel` (stops the running cell and keeps the kernel), `Notebook: Restart Kernel` and `Notebook: Select Kernel`. Closing croft shuts the kernels down.
+A running or queued cell shows `In [*]`. Cell edits and outputs are edits to the notebook: `Cmd+S` saves them and `Cmd+Z` takes them back.
+
+**Notebook: Show Interactive Cell Output** opens the selected code cell beside its source in a [TGK preview](#interactive-previews). Trust the cell only if its HTML and JavaScript, including future runs, may make network requests. Select a different cell and run the command again for another tab. A moved cell is tracked by ID. With older notebooks, the code must stay unique and unchanged.
+
+Palette: `Notebook: Edit Cell`, `Notebook: Insert Code Cell Above/Below`, `Notebook: Insert Markdown Cell Above/Below`, `Notebook: Delete Cell`, `Notebook: Move Cell Up/Down`, `Notebook: Change Cell to Code/Markdown`, `Notebook: Clear Cell Outputs`, `Notebook: Clear All Outputs`, `Notebook: Run All Cells`, `Notebook: Interrupt Kernel` (stops the running cell and keeps the kernel), `Notebook: Restart Kernel` and `Notebook: Select Kernel`. Closing croft shuts the kernels down.
 
 * `File: Reopen as Text` sticks for the tab. A kernel this machine lacks (a `conda-env-…` or a venv kernel from someone else's machine) opens the picker; it starts on the kernel for the notebook's language, and Save keeps the choice.
 
@@ -960,7 +1281,7 @@ Opens as a rendered preview. `File: Reopen as Text` switches the tab to the edit
 
 Breakpoint debugging. Adapters by language:
 
-* **Python** — debugpy, set up on first use in a private `~/.croft/debug-venv` (CPython 3.14+). The program runs under the project's own interpreter (the nearest `.venv` / `venv` / `.env` in the workspace, else `python3`); a launch.json `python` overrides it.
+* **Python** — debugpy, set up on first use in a private `~/.croft/debug-venv` (CPython 3.14+). Run and F5 on the active file start in its workspace folder even when the script or its virtual environment is in a subfolder. Both use the selected interpreter, a nearby virtual environment or the configured Python fallback. A `launch.json` configuration can specify its own `python` and `cwd`.
 
 * **JavaScript / TypeScript** — under Node via **vscode-js-debug**, whose pinned `js-debug` server is downloaded to `~/.croft/js-debug` on first use. `node` must be on `PATH`, and TypeScript binds through source maps.
 
@@ -976,13 +1297,17 @@ Breakpoint debugging. Adapters by language:
 
 croft reads **debug configurations** from `.vscode/launch.json` (JSONC) and `.croft/launch.json` (same schema, for repos that don't want a `.vscode/` directory; it also accepts a bare configuration array).
 
+Open a `.code-workspace` file to include its `launch.configurations` and `launch.compounds` alongside the entries from every folder. The picker shows the declaring folder or workspace filename. F5 and Run remember that choice when you change editors. Within one folder, `.croft/launch.json` takes precedence over `.vscode/launch.json`.
+
+A workspace-level launch uses the first folder by default. Use `${workspaceFolder:Frontend}` for a folder named `Frontend` in the workspace file. A folder without a name uses its directory name.
+
 Mapped fields: `name`, `type` (`python`/`debugpy`, `lldb`/`cppdbg`, `node`/`pwa-node`, `chrome`/`pwa-chrome`, `msedge`/`pwa-msedge`), `request` (`launch`/`attach`), `program`, `module`, `args`, `env`, `envFile`, `cwd`, `preLaunchTask`, `stopOnEntry`, `port` (node and python attach), and `processId` (lldb attach). Every other field passes through to the adapter.
 
 * `preLaunchTask` matches a Tasks: Run Task label. The launch waits for exit 0, or, for an `"isBackground": true` watch task, for its first build to end with no errors.
 
 * A `cppdbg` configuration's `environment` and `stopAtEntry` map to `env` and `stopOnEntry`; its gdb-only keys (`MIMode`, `miDebuggerPath`, `setupCommands`, …) have no effect.
 
-* A Python session steps through your own code only unless the configuration sets `"justMyCode": false`.
+* A Python session steps through your own code only unless the configuration sets `"justMyCode": false`. Python launches and Debug Test default to `"subProcess": false` so workers can run while you debug the parent. Breakpoints apply to the parent. Croft passes through an explicit `"subProcess": true`, but cannot attach to the children automatically, so they may wait for a debugger.
 
 * A background `preLaunchTask` (such as `tsc --watch` with `$tsc-watch`) keeps running after its first build.
 
@@ -990,11 +1315,11 @@ Mapped fields: `name`, `type` (`python`/`debugpy`, `lldb`/`cppdbg`, `node`/`pwa-
 
 * Adapter-specific keys such as `justMyCode` and `sourceMaps` pass through.
 
-`${workspaceFolder}`, `${file}`, `${fileBasename}`, `${fileBasenameNoExtension}`, `${fileDirname}`, `${fileExtname}`, `${cwd}`, `${pathSeparator}`, and `${env:VAR}` substitute; an unresolvable variable fails the launch with a named error. `console` is forced to `internalConsole`.
+`${workspaceFolder}`, `${file}`, `${fileBasename}`, `${fileBasenameNoExtension}`, `${fileDirname}`, `${fileExtname}`, `${cwd}`, `${pathSeparator}`, and `${env:VAR}` substitute; an unresolvable variable fails the launch with a named error. Python and Node default to `"console": "internalConsole"`. For programs that read stdin, set `"console": "integratedTerminal"` in a launch configuration. The debugger opens a terminal pane for the program. Type input there and use the Debug Console for expression evaluation. `"externalTerminal"` uses the same pane. For lldb-dap use `"runInTerminal": true` or `"terminal": "integrated"`. Attach sessions cannot start local terminal programs.
 
 **Compounds** (`"compounds": [{ "name": …, "configurations": [...] }]`) are read from the same file and listed in that picker. Selecting one launches every member as its own debug session; "Debug: Switch Session" moves between them.
 
-* Members may be bare names or `{ "folder", "name" }` objects.
+* A member like `{ "folder": "Frontend", "name": "Run web" }` starts the configuration in the named folder. A bare name looks in the declaring file first. In a workspace compound a bare name can also select a unique folder configuration. If several folders share that name, specify the folder.
 
 * A member that fails to start leaves the others running, and `"stopAll": true` stops the rest when one ends.
 
@@ -1012,7 +1337,7 @@ Mapped fields: `name`, `type` (`python`/`debugpy`, `lldb`/`cppdbg`, `node`/`pwa-
 
 "Debug: Add Configuration…" writes a new entry to `.croft/launch.json`. A `.croft/launch.json` with comments or trailing commas is left alone and the entry is shown for you to paste in; a `.vscode/launch.json` is never touched.
 
-Pick a configuration with "Debug: Select and Start Debugging" or the config row under the Run and Debug panel's button. `F5` and restart launch that pick, and an edited launch.json is re-read on the next `F5`.
+Pick a configuration with "Debug: Select and Start Debugging" or the config row under the Run and Debug panel's button. `F5` and restart launch that pick, and an edited launch.json is re-read on the next `F5`. Use "Debug: Run Without Debugging" (`Alt`+`F5`) or the Run button to launch that selection without breakpoints. Restart keeps the current mode. Attach configurations require `F5`.
 
 Every launch (`F5`, restart, a picked configuration or compound, Debug Test, the Run button) first saves the unsaved editors (VS Code's `debug.saveBeforeStart`), without format on save. A file changed on disk since it was opened is not overwritten; the status line names it.
 
@@ -1051,18 +1376,28 @@ Right-click the editor **gutter** for a breakpoint menu on that line: **Add Brea
 
 When paused, the Run and Debug panel shows the **call stack** (click a frame to inspect it), an expandable **variables** tree, and a **debug console** with a `❯` **REPL prompt** that evaluates expressions in the selected frame.
 
+Scroll the debug tree with the mouse wheel, drag its scrollbar, or press `PageUp` / `PageDown` from the prompt. `Tab` from an empty prompt or `Shift+Tab` moves to the first or last row. Use the arrows, `Home`, `End` and the page keys to move through rows, `Enter` to open a row and `Esc` to return to the prompt.
+
 The console is mirrored to the OUTPUT panel's **Debug Console** channel, where it can be searched and copied. Hovering a variable in the editor shows its current value.
 
 The panel's rows take the keys too, as VS Code's VARIABLES, WATCH and CALL STACK lists do:
 
 | Key | Action |
 |-----|--------|
-| `Tab` / `Shift+Tab` (at the `❯` prompt) | Move the keys to the first / last row. `Tab`, `Shift+Tab`, `Esc` or a click on the prompt hand them back, and typing on a row goes to the prompt |
+| `↑` / `↓` at the prompt | Recall an expression or return to the unsent draft. The last 100 distinct expressions stay in memory per workspace |
+| `←` / `→`, `Home` / `End`, `Ctrl+A` / `Ctrl+E` at the prompt | Move the caret or go to the start or end |
+| Paste at the prompt | Insert text at the caret. `↵` marks a line break and `⇥` marks a tab. Only `Enter` runs the expression |
+| `Tab` with text at the prompt | Ask a supporting debugger for completions in the selected frame. Use `↑` / `↓` to choose, click or press `Tab` or `Enter` to insert, `Esc` to dismiss |
+| `Tab` (empty prompt or no completion support) / `Shift+Tab` | Move the keys to the first / last row. `Tab`, `Shift+Tab`, `Esc` or a click on the prompt hand them back, and typing on a row goes to the prompt |
 | `↑` / `↓`, `Home` / `End`, `PageUp` / `PageDown` | Move between rows; section headers are skipped |
 | `→` / `←` | Expand / collapse a variable or scope; `←` elsewhere steps to the row it sits under |
+| `F2` on a variable, `Enter` on a leaf | Set Value when the paused debugger supports assignment. The context menu offers the same action. Variables, watches and inline values refresh after each edit or console evaluation |
 | `Enter` / `Space` | What a click on the row does: inspect a frame, expand a variable, jump to a breakpoint, add a watch |
 | `Delete` (`Cmd+Backspace` on a Mac) | Stop watching a WATCH row, or remove a BREAKPOINTS row. Plain `Backspace` edits the prompt, as typing does |
 | `Shift+F10` / Menu key | The row's right-click menu: Copy Value, Copy as Expression, Add to Watch, Remove Expression, Copy Call Stack |
+
+* Click a structured watch or use `Enter` or `→` to expand it. Hover to read the full value. Expanded watches reopen at the next pause.
+* CONSOLE RESULTS holds the last 32 distinct object expressions at this pause. Expand one to inspect its children without running the command again. Leaving the frame clears these rows and keeps the console transcript.
 
 * Program output keeps its colours (pytest `--color=yes`, chalk, coloured logging) and long lines wrap to the panel's width. The OUTPUT channel shows it at full width, without colour codes.
 
@@ -1088,6 +1423,10 @@ Jump here with `Cmd+Shift+X` (or the activity-bar icon, or the Command Palette's
 
 To uninstall an INSTALLED catalog extension, click its **trash button** (🗑) or select the row and press `Delete`; `Enter` on the confirmation popup removes it, `Esc` keeps it. A manifest you added by hand has no trash button and is never deleted; disable it instead.
 
+When a newer version of an INSTALLED extension is on offer, its row says so and shows an **Update button** (a cloud with an arrow) left of the trash button. `Cmd+K` `Cmd+Shift+X` (*Extensions: Update All* in the Command Palette) updates every one. An update leaves a disabled extension disabled, and croft asks again before the new version runs anything.
+
+A row also says when its extension is **downloading**, why an add or update **failed** (`+Add` then reads `Retry`), and when its program **stopped** by itself; croft starts it again the next time it is used. Hover the row for the whole message.
+
 **MCP sidecar extensions** contribute commands to the Command Palette (`Cmd+Shift+P`). Adding **Web Fetch** gives *"Web: Fetch URL as Markdown"*: it prompts for a URL, fetches it via the `mcp-server-fetch` sidecar and opens the result in a Markdown scratch buffer.
 
 The first time you run a sidecar command, a one-time consent popup shows the exact command croft will run. A tool whose definition has changed since is refused; turning the extension off and on, or uninstalling and re-adding it, approves the new definition.
@@ -1107,9 +1446,11 @@ A filter box at the top narrows all three sections by name, blurb, or id.
 | `Up` / `Down` | Move the selection |
 | `Space` / `Enter` | Flip the selected extension's toggle (on AVAILABLE rows, add it) |
 | `Delete` | Uninstall the selected INSTALLED catalog extension (back to AVAILABLE) |
+| `Cmd+K` `Cmd+Shift+X` | Update every extension that has a newer version |
 | `Esc` | Clear the filter, or leave the view when it's already empty |
 | Click a row | Select it |
 | Click the toggle switch | Flip that extension on/off |
+| Click the Update button | Update that extension |
 | Click the `✕` in the filter box | Clear the filter |
 | Hover any row | Tooltip explaining the toggle / `+Add` / how to uninstall |
 
@@ -1324,18 +1665,45 @@ The panel's layout survives restarts: the pane arrangement, each pane's director
 
 The PORTS tab in the bottom panel (palette: "View: Show Ports") lists the loopback ports croft has noticed this session, from terminal output and the shell's processes. A newly announced port also raises a click-only toast in the bottom-right corner.
 
-A port drops off the list when it stops listening. On a remote session, forwarding uses the existing SSH connection; on a local session the only action is to open it.
+A port drops off the list when it stops listening. On a remote session, forwarding uses the existing SSH connection.
 
 | Keys | Action |
 |------|--------|
 | `↑` / `↓` | Move the selection |
 | `⏎` | Open the selected port in your browser (forwarding it home first on a remote session) |
+| `p` / `Shift+P` | Preview a trusted server on this host, reusing the quick preview with `p` or opening a separate tab with `Shift+P`. |
 | `f` | Forward the selected remote port without opening |
 | `c` | Copy the selected port's address |
 | `x` | On a forwarded port, stop forwarding it; the row stays. Otherwise dismiss the row, which also stops croft re-detecting that port this session |
 | `r` | Request an immediate socket scan |
 | Click a port row | Select it; **double-click** opens it in your browser, same as `⏎` |
-| Click the toast buttons | `Forward & Open` / `Forward` / `Open` / dismiss, depending on whether the session is remote |
+| Click the toast buttons | Local ports offer `Open` and `Preview in split`. Remote ports offer `Forward & Open`, `Forward` and `Preview in split`. Click the cross to dismiss. |
+
+**Preview in split** uses [TGK 0.2.0](https://github.com/terminal-graphics/tgk/releases/tag/v0.2.0) with its Ladybird runtime. Set `CROFT_TG` to the absolute path of `bin/tg` or put it on your PATH. Open croft in its own window or a terminal with Kitty or iTerm2 images. Install TGK on the machine running Croft. In an SSH window the renderer connects to the server on the remote machine, even when you have forwarded the port to another number at home. The SSH session carries the frames. Previewing leaves existing forwards alone. Only preview servers you trust. A port opens on loopback, but the page runs JavaScript and can navigate or load resources over the network.
+
+* `Cmd+K` `F6` or `Ctrl+K` `F6` — Open a browser address in a new split.
+* `Cmd+K` `F12` or `Ctrl+K` `F12` — Show the focused browser console.
+* `Cmd+K` `F10` or `Ctrl+K` `F10` — Save the focused preview as PNG.
+
+For an address you enter yourself, run **Browser: Open Address in Split** in the command palette. Only HTTP and HTTPS URLs without embedded credentials are accepted. Each tab keeps its own page, history and zoom while hidden. Click or type in the page and drag the divider to resize it. The header hides the query and fragment. Click the address to edit the full URL.
+
+| In a browser tab | Action |
+|---|---|
+| `F6` or `Cmd/Ctrl+L` | Edit the current address |
+| `F12` | Toggle the page inspector, where page scripts are allowed |
+| `Alt+←` / `Alt+→` | Back / forward |
+| `F5` or `Cmd/Ctrl+R` | Reload or retry |
+| `Cmd/Ctrl+.` | Stop loading |
+| `Cmd/Ctrl++` / `Cmd/Ctrl+-` / `Cmd/Ctrl+0` | Zoom in / out / reset |
+| `Esc` / `Cmd/Ctrl+W` | Focus the left editor group / close this tab |
+
+Use **Elements** to filter the DOM or **Pick** to highlight an element and see its box and computed styles. **Network** reads navigation and resource timings. Refresh the list after an interaction. The page may restrict which sizes, timings and statuses are visible. The inspector runs inside the page. It cannot see private request headers or response bodies.
+
+**Browser: Show Console** opens the current tab’s recent console messages in Output and follows new ones. **Browser: Save Snapshot as PNG** saves the rendered view to a new file on the session host, relative to the workspace unless you enter an absolute path. Existing files are left alone.
+
+The browser labels JavaScript questions and HTML dropdowns with their origin. Press `Esc` to cancel. Use `Cmd/Ctrl+C` to copy selected page text or `Cmd/Ctrl+V` to paste up to 1 MiB. Only an explicit copy can write to the clipboard.
+
+Refresh on save depends on your dev server. If the same command restarts in the same terminal and folder, the open tab can follow its new listening port. When croft cannot identify a unique replacement, select the new port and press `p`. Closing the tab stops the renderer and ends automatic reconnection.
 
 * Ports are found from `http://localhost:PORT` banners and `listening on :PORT` lines, and from a periodic poll of each pane's own processes. Quiet socket scans back off from 3 seconds to at most 30 seconds; terminal activity or pressing `r` restores the 3-second cadence. A port outside them (one a container publishes) is found from terminal output only.
 
@@ -1378,6 +1746,7 @@ When the line carries a `path:line` that resolves to an existing file, that file
 | `⌘⇧E` / `⌘⇧F` / `⌘⇧S` / `⌘⇧D` / `⌘⇧R` / `⌘⇧X` | Jump to Explorer / Search / Source Control / Run and Debug / Remote / Extensions |
 | `⌘⇧L` | Disconnect a remote session |
 | `⌘⇧B` | Run the project's build task (auto-detected); iTerm2's View ▸ Show Toolbelt is relocated to `⌃⌘B` |
+| `⌘N` | New untitled text file; iTerm2's Shell ▸ New Window is relocated to `⌃⌘N` |
 | `⌘⇧N` | Explorer "New folder" prompt |
 | `⌃⇧J` | Maximize the terminal pane |
 | `⌥⌘R` | Reveal in Finder: the selected Explorer entry, or the active editor file when the editor is focused (local macOS only) |
@@ -1412,11 +1781,11 @@ When the line carries a `path:line` that resolves to an existing file, that file
 
 ## Ghostty key mappings
 
-By default Ghostty's own keybinds swallow several croft chords: on macOS (`new_tab`, `goto_tab`, ...) they take `⌘T`, `⌘1`..`⌘9`, and the `Cmd` chords; on Linux they take `Ctrl+Shift+P` / `E` / `F` / `O` / `N` / `Enter` / `J` / `V` (see [LINUX.md](LINUX.md#ghostty-kitty-and-wezterm-default-ctrlshift-binds)). `croft setup-ghostty` adds a managed `keybind` block to your Ghostty config that forwards them via Ghostty's `csi:` action; reload the config (`⌘⇧,` on macOS, `Ctrl+Shift+,` on Linux) or restart Ghostty afterwards.
+By default Ghostty's own keybinds swallow several croft chords: on macOS (`new_tab`, `new_window`, `goto_tab`, ...) they take `⌘T`, `⌘N`, `⌘1`..`⌘9`, and the `Cmd` chords; on Linux they take `Ctrl+Shift+P` / `E` / `F` / `O` / `N` / `Enter` / `J` / `V` (see [LINUX.md](LINUX.md#ghostty-kitty-and-wezterm-default-ctrlshift-binds)). `croft setup-ghostty` adds a managed `keybind` block to your Ghostty config that forwards them via Ghostty's `csi:` action; reload the config (`⌘⇧,` on macOS, `Ctrl+Shift+,` on Linux) or restart Ghostty afterwards.
 
 The config is the last of `config`, `config.ghostty` found in `$XDG_CONFIG_HOME/ghostty` (default `~/.config/ghostty`) and, on macOS, `~/Library/Application Support/com.mitchellh.ghostty`. Only the block between croft's marker comments is rewritten on each run.
 
-* **macOS:** the chord set is identical to the [iTerm2 key mappings](#iterm2-key-mappings) above (`⌘T` / `⌘W` / `⌘[` / `⌘]`, `⌘1`..`⌘9` / `⌘0`, the `⌘F12` family, and user `Cmd` bindings), and `⌘V` stays on Ghostty's native paste. With no Ghostty config, a new `config` is created in `~/Library/Application Support/com.mitchellh.ghostty`.
+* **macOS:** the chord set is identical to the [iTerm2 key mappings](#iterm2-key-mappings) above (`⌘T` / `⌘N` / `⌘W` / `⌘[` / `⌘]`, `⌘1`..`⌘9` / `⌘0`, the `⌘F12` family, and user `Cmd` bindings), and `⌘V` stays on Ghostty's native paste. With no Ghostty config, a new `config` is created in `~/Library/Application Support/com.mitchellh.ghostty`.
 * **Linux:** opt-in forwards for the colliding `Ctrl+Shift` chords (`P`, `E`, `F`, `O`, `N`, `Enter`, `J`), plus `Ctrl+Alt+V` sending `Ctrl+Shift+V` so Ghostty keeps `Ctrl+Shift+V` for clipboard paste (and keeps `Ctrl+Shift+C` / `T` / `W`). The command lists the Ghostty default actions you give up before asking to confirm. Or leave Ghostty's config untouched and press `Super+Shift+<key>` instead. With no Ghostty config, a new `config` is created in `$XDG_CONFIG_HOME/ghostty`.
 
 ## Mouse bindings in `keybindings.json`

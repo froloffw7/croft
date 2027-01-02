@@ -1,0 +1,12 @@
+# Workbooks as tables; xlsx and its kind can be edited. croft asks this extension
+# about every .xlsx, .xls, .xlsb and .ods, and any other file that is a workbook
+# inside (#3095), whether or not it is here yet, and offers to add it.
+id = "spreadsheets"
+name = "Spreadsheets"
+version = "0.2.0"
+description = "Browse and edit Excel workbooks, and read xls, xlsb and OpenDocument ones"
+api_version = 2
+
+[runtime]
+program = "bin/spreadsheet_tables"
+tables = ["ods", "xlam", "xls", "xlsb", "xlsm", "xlsx", "xlt", "xltm", "xltx"]

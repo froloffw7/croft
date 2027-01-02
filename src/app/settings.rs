@@ -95,36 +95,68 @@ fn read_override_layer_file(
 }
 
 impl App {
-    /// Replace the gear menu with the Color Theme picker: one row per theme,
-    /// a check on the active one. Selecting a row switches + persists it.
+    /// Open the searchable Color Theme picker (#1036): themes grouped into
+    /// Dark, Light, and High Contrast with a check on the active one. Moving
+    /// the highlight previews the theme live without persisting; Enter or
+    /// clicking a row commits and persists it; Esc, clicking outside, or
+    /// losing window focus restores the original theme.
     pub(super) fn open_theme_picker(&mut self) {
-        let origin = self.settings_menu_origin();
-        let active = self.theme;
-        let items: Vec<(String, MenuAction)> = crate::theme::Theme::all()
-            .iter()
-            .map(|&t| {
-                let mark = if t == active { "✔ " } else { "  " };
-                (format!("{mark}{}", t.label()), MenuAction::SetTheme(t))
-            })
-            .collect();
-        let selected = crate::theme::Theme::all()
-            .iter()
-            .position(|&t| t == active)
-            .unwrap_or(0);
-        self.context_menu = Some(ContextMenu {
-            crumb: None,
-            scroll: Default::default(),
-            submenu_scroll: Default::default(),
-            look: MenuLook::Panel,
-            keyed: true,
-            origin,
-            items: items.into_iter().map(MenuEntry::from).collect(),
-            selected,
-            open_submenu: None,
-            submenu_selected: 0,
-            target_dir: self.workspace_root().to_path_buf(),
-        });
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        self.context_menu = None;
+        let origin = self.theme_preview_origin.unwrap_or(self.theme);
+        let mut rows = Vec::new();
+        let mut groups = Vec::new();
+        type ThemeBucket = (&'static str, fn(crate::theme::Theme) -> bool);
+        let buckets: [ThemeBucket; 3] = [
+            ("Dark", |t| !t.is_light() && !t.high_contrast()),
+            ("Light", |t| t.is_light() && !t.high_contrast()),
+            ("High Contrast", |t| t.high_contrast()),
+        ];
+        for (group_name, matches_group) in buckets {
+            for &t in crate::theme::Theme::all() {
+                if matches_group(t) {
+                    let mark = if t == origin { "✔ " } else { "  " };
+                    rows.push(ListRow {
+                        id: t.id().to_string(),
+                        label: format!("{mark}{}", t.label()),
+                    });
+                    groups.push(group_name);
+                }
+            }
+        }
+        let selected = rows.iter().position(|r| r.id == origin.id()).unwrap_or(0);
+        let mut picker = ListPicker::new(ListPurpose::ColorTheme, "Select Color Theme", rows)
+            .with_groups(groups);
+        picker.selected = selected;
+        self.theme_preview_origin = Some(origin);
+        self.open_list_picker(picker, "No color themes available");
         self.overlays.activity.mark_dirty();
+    }
+
+    /// Preview whichever theme is currently highlighted in the Color Theme
+    /// picker without persisting it (#1036). When the filter matches no rows,
+    /// temporarily shows the original theme until a match returns.
+    pub(super) fn preview_selected_theme(&mut self) {
+        let Some(picker) = self.list_picker.as_ref() else {
+            return;
+        };
+        if picker.purpose != crate::widgets::list_picker::ListPurpose::ColorTheme {
+            return;
+        }
+        let target = picker
+            .selected_row()
+            .and_then(|row| {
+                crate::theme::Theme::all()
+                    .iter()
+                    .copied()
+                    .find(|t| t.id() == row.id)
+            })
+            .or(self.theme_preview_origin);
+        if let Some(theme) = target
+            && theme != self.theme
+        {
+            self.apply_theme_visuals(theme);
+        }
     }
 
     /// Switch the IDE color theme: persist it, repaint the iTerm2 session
@@ -140,7 +172,7 @@ impl App {
         // directly instead — a workspace-set theme must not be written back
         // into the user's own config.
         if !cfg!(test) {
-            self.report_unsaved_setting(crate::prefs::save_theme(theme));
+            self.report_unsaved_setting(crate::theme::save_theme(theme));
         }
     }
 
@@ -195,8 +227,8 @@ impl App {
         self.overlays.activity.request_clear();
     }
 
-    /// Preferences: Open Settings — a searchable hub over the toggleable
-    /// settings plus shortcuts to the raw JSON files and the theme picker. Each
+    /// Preferences: Open Settings — search the settings table alongside quick
+    /// toggles and shortcuts to the raw JSON files and the theme picker. Each
     /// toggle row shows its current value; confirming a toggle flips it live and
     /// reopens the hub so the change is visible and more can be flipped.
     pub fn open_settings_view(&mut self) {
@@ -212,7 +244,7 @@ impl App {
                 other => format!("  · {}", other.label()),
             }
         };
-        let rows = vec![
+        let mut rows = vec![
             ListRow {
                 id: String::from("toggle:auto_close_pairs"),
                 label: format!(
@@ -263,6 +295,22 @@ impl App {
                     "Editor: Bracket Pair Colorization: {}{}",
                     on_off(self.bracket_colors_enabled),
                     prov("disable_bracket_colors")
+                ),
+            },
+            ListRow {
+                id: String::from("toggle:word_wrap"),
+                label: format!(
+                    "Editor: Word Wrap: {}{}",
+                    self.word_wrap.label(),
+                    prov("word_wrap")
+                ),
+            },
+            ListRow {
+                id: String::from("toggle:minimap"),
+                label: format!(
+                    "Editor: Minimap: {}{}",
+                    on_off(self.minimap.visible),
+                    prov("layout")
                 ),
             },
             ListRow {
@@ -350,6 +398,10 @@ impl App {
                 label: format!("Color Theme: {}{}", self.theme.label(), prov("theme")),
             },
             ListRow {
+                id: String::from("cmd:open_settings_editor"),
+                label: String::from("Browse all settings and edit layers…"),
+            },
+            ListRow {
                 id: String::from("cmd:open_settings_json"),
                 label: String::from("Open User Settings (JSON)"),
             },
@@ -399,10 +451,44 @@ impl App {
                 ),
             },
         ];
+        // Preserve the hub's fast toggles and their layer-aware writes.
+        // The remaining entries open the same controls as Settings (UI).
+        let quick: std::collections::BTreeSet<_> = rows
+            .iter()
+            .filter_map(|row| self.settings_hub_toggle_spec(&row.id).map(|s| s.0))
+            .chain(["theme"])
+            .collect();
+        let mut more: Vec<_> = crate::settings_table::SETTINGS
+            .iter()
+            .filter(|entry| !quick.contains(entry.key))
+            .filter_map(|entry| {
+                let help = crate::settings_table::help(entry.key)?;
+                Some(ListRow {
+                    id: format!("setting:{}", entry.key),
+                    label: format!("{}  ·  {}", help.title, help.description),
+                })
+            })
+            .collect();
+        more.sort_by(|a, b| a.label.cmp(&b.label));
+        rows.extend(more);
         self.open_list_picker(
             ListPicker::new(ListPurpose::Settings, "Settings", rows),
             "No settings",
         );
+    }
+
+    /// Change the saved default from the Settings hub. The palette's
+    /// Toggle Word Wrap command still applies to the active tab alone.
+    pub(super) fn cycle_word_wrap_default(&mut self) {
+        self.word_wrap = self.word_wrap.next();
+        self.apply_view_prefs();
+        self.status = format!("Word wrap default: {}", self.word_wrap.label());
+        if !cfg!(test) || self.config_dir != crate::paths::config_dir() {
+            self.report_unsaved_setting(crate::prefs::save_word_wrap_in(
+                &self.config_dir,
+                self.word_wrap,
+            ));
+        }
     }
 
     /// Backing `Prefs` key, human label, next JSON value, and next display
@@ -476,6 +562,27 @@ impl App {
                     "Bracket Pair Colorization",
                     serde_json::Value::Bool(!next),
                     on_off(next),
+                ))
+            }
+            "toggle:word_wrap" => {
+                let next = self.word_wrap.next().label();
+                Some(("word_wrap", "Word Wrap", next.into(), next.to_string()))
+            }
+            "toggle:minimap" => {
+                if crate::config_layers::layer_of(&self.settings_provenance, "layout")
+                    <= crate::config_layers::LayerKind::User
+                {
+                    return None; // Use the normal Customize Layout toggle.
+                }
+                // An override of layout replaces the whole object. Keep
+                // the rest of the winning layer's chrome choices intact.
+                let mut layout = self.merged_settings_for_hub().prefs.layout;
+                layout.minimap = !self.minimap.visible;
+                Some((
+                    "layout",
+                    "Minimap",
+                    serde_json::to_value(layout).ok()?,
+                    on_off(layout.minimap),
                 ))
             }
             "toggle:render_whitespace" => {
@@ -656,7 +763,7 @@ impl App {
             &text,
             key,
             next_val,
-            crate::config_layers::current_platform(),
+            crate::layer_file::current_platform(),
         ) {
             Ok(t) => t,
             Err(e) => {
@@ -691,6 +798,13 @@ impl App {
         self.config_watch.set_paths(watch_paths);
         self.settings_provenance = merged.provenance;
         self.apply_merged_settings(&merged.prefs);
+        if row_id == "toggle:minimap" {
+            // Other layout keys normally take effect on the next launch.
+            self.minimap.visible = merged.prefs.layout.minimap;
+            if !self.minimap.visible {
+                self.disable_minimap_image();
+            }
+        }
         self.status = if already_there {
             format!("{name}: {val_label} (saved to {target_label})")
         } else {
@@ -742,7 +856,7 @@ impl App {
             &self.user_settings_dir(),
             &self.config_dir,
             Some(self.roots.primary()),
-            crate::config_layers::current_platform(),
+            crate::layer_file::current_platform(),
         )
     }
 
@@ -770,7 +884,14 @@ impl App {
             self.status = e;
             return;
         }
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                self.status = format!("{}: {e}", path.display());
+                return;
+            }
+        };
         let new = match crate::settings_editor::set_key(&text, key, value) {
             Ok(t) => t,
             Err(e) => {
@@ -874,11 +995,18 @@ impl App {
             ),
             _ => (self.user_settings_dir().join("config.json"), "user"),
         };
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                self.status = format!("{}: {e}", path.display());
+                return;
+            }
+        };
         let new = match crate::settings_editor::remove_key(
             &text,
             key,
-            crate::config_layers::current_platform(),
+            crate::layer_file::current_platform(),
         ) {
             Ok(Some(t)) => t,
             Ok(None) => {
@@ -920,12 +1048,68 @@ impl App {
         };
     }
 
+    /// Keep the settings filter and target layer while an input or choice
+    /// picker is on top. Opening a choice does not write a value.
+    pub(super) fn edit_selected_setting(&mut self, step: bool) {
+        use crate::settings_editor::Kind;
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        let Some(row) = self
+            .settings_editor
+            .as_ref()
+            .and_then(|ed| ed.selected_row())
+            .cloned()
+        else {
+            return;
+        };
+        match &row.kind {
+            Kind::Choice(choices) if !step => {
+                let now = row.value.as_str().unwrap_or_default();
+                let selected = choices.iter().position(|value| value == now).unwrap_or(0);
+                let rows = choices
+                    .iter()
+                    .map(|value| ListRow {
+                        id: value.clone(),
+                        label: if value.is_empty() {
+                            row.label(&serde_json::Value::Null)
+                        } else {
+                            value.clone()
+                        },
+                    })
+                    .collect();
+                let mut picker = ListPicker::new(ListPurpose::SettingChoice, row.help.title, rows);
+                picker.selected = selected;
+                self.open_list_picker(picker, "No choices available");
+            }
+            Kind::Bool | Kind::Choice(_) => {
+                if let Some(v) = crate::settings_editor::next_value(&row) {
+                    self.write_setting(&row.key, v);
+                }
+            }
+            Kind::Number | Kind::Text => {
+                use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
+                let now = if row.value.is_null() || row.value == "" {
+                    String::new()
+                } else {
+                    crate::settings_editor::display(&row.value)
+                };
+                self.open_input_prompt(
+                    InputPrompt::new(
+                        InputPurpose::SettingValue { key: row.key },
+                        row.help.title.to_string(),
+                        String::from("new value"),
+                    )
+                    .with_value(now),
+                );
+            }
+            Kind::Json => self.open_setting_in_json(&row.key),
+        }
+    }
+
     /// Keys while the Settings editor is open (#612): typing searches, Enter
     /// edits the selected setting, Del resets it (#1655), Tab switches
     /// between the user and the workspace layer.
     pub(super) fn handle_settings_editor_key(&mut self, key: KeyEvent) {
         use crate::config_layers::LayerKind;
-        use crate::settings_editor::Kind;
         let Some(ed) = self.settings_editor.as_mut() else {
             return;
         };
@@ -942,40 +1126,8 @@ impl App {
                     LayerKind::Workspace
                 };
             }
-            (KeyCode::Enter, _) => {
-                let Some(row) = ed.selected_row().cloned() else {
-                    return;
-                };
-                match row.kind {
-                    Kind::Bool | Kind::Choice(_) => {
-                        if let Some(v) = crate::settings_editor::next_value(&row) {
-                            self.write_setting(&row.key, v);
-                        }
-                    }
-                    Kind::Number | Kind::Text => {
-                        use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
-                        // An unset optional setting, or an empty one,
-                        // opens empty, not on the `(default)` label, which
-                        // typing would extend and which, confirmed as is,
-                        // would unset an explicitly empty `review_ai_prefix`.
-                        let now = if row.value.is_null() || row.value == "" {
-                            String::new()
-                        } else {
-                            crate::settings_editor::display(&row.value)
-                        };
-                        self.open_input_prompt(
-                            InputPrompt::new(
-                                InputPurpose::SettingValue {
-                                    key: row.key.clone(),
-                                },
-                                row.key.replace('_', " "),
-                                String::from("new value"),
-                            )
-                            .with_value(now),
-                        );
-                    }
-                    Kind::Json => self.open_setting_in_json(&row.key),
-                }
+            (KeyCode::Enter, modifiers) => {
+                self.edit_selected_setting(modifiers.contains(KeyModifiers::SHIFT))
             }
             (KeyCode::Delete, _) => {
                 if let Some(key) = ed.selected_row().map(|r| r.key.clone()) {
@@ -1282,6 +1434,7 @@ impl App {
         let (map, _) = crate::keymap::Keymap::load_with_warnings(&self.keybindings_file);
         self.keymap = map;
         self.snippets = load_all_snippets(self.roots.iter());
+        self.refresh_pending_workspace();
         let shown = name
             .as_deref()
             .map(crate::profiles::display_name)
@@ -1322,107 +1475,6 @@ impl App {
         );
     }
 
-    /// Bind `cmd` to the chord `key` in keybindings.json (#612) and reload.
-    /// Plain typing cannot be a shortcut (it would stop being typing), so
-    /// only function keys and Cmd/Ctrl/Alt chords are accepted, the same rule
-    /// the keymap itself applies.
-    pub(super) fn record_shortcut(
-        &mut self,
-        cmd: crate::widgets::command_palette::Command,
-        key: KeyEvent,
-    ) {
-        if key.code == KeyCode::Esc {
-            self.status = String::from("Shortcut unchanged");
-            return;
-        }
-        if !is_rebindable_chord(key) {
-            self.status = String::from(
-                "A shortcut needs a function key or Cmd/Ctrl/Alt; press Keyboard Shortcuts again to retry",
-            );
-            return;
-        }
-        // The command the chord runs now: a user binding, else a built-in
-        // shortcut no user binding has taken (#1482). Taking it from that
-        // command waits for Enter, so a slip of the finger cannot silently
-        // cost a shortcut like Toggle Line Comment's.
-        let chord = crate::keymap::Chord::from_event(key);
-        // A built-in chord can be shared (F7 is both Merge: Next Conflict
-        // and Go to Next Change), and a user binding takes it from all of
-        // them, so every other owner is named.
-        let owners: Vec<_> = match self.keymap.command_for(key) {
-            Some(bound) => vec![bound],
-            None => crate::keymap::builtin_commands_on(chord),
-        }
-        .into_iter()
-        .filter(|c| *c != cmd)
-        .collect();
-        if !owners.is_empty() {
-            self.status = format!(
-                "{} is {}'s shortcut: Enter to give it to \u{201c}{}\u{201d}, Esc to cancel",
-                chord.to_config_string(),
-                quoted_titles(&owners),
-                cmd.title()
-            );
-            self.shortcut_capture = Some(ShortcutCapture::Confirming {
-                cmd,
-                chord: key,
-                owners,
-            });
-            return;
-        }
-        self.write_shortcut(cmd, key, &[]);
-    }
-
-    /// Write `key` as `cmd`'s shortcut in keybindings.json (#612) and
-    /// reload; `previous` are the other commands the chord ran until now.
-    pub(super) fn write_shortcut(
-        &mut self,
-        cmd: crate::widgets::command_palette::Command,
-        key: KeyEvent,
-        previous: &[crate::widgets::command_palette::Command],
-    ) {
-        let chord = crate::keymap::Chord::from_event(key).to_config_string();
-        let path = self.keybindings_file.clone();
-        // Only a missing file starts fresh: one that exists but cannot be
-        // read would otherwise be overwritten with this single binding.
-        let src = match std::fs::read_to_string(&path) {
-            Ok(s) => Some(s),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                self.status = format!("Could not read {}: {e}", path.display());
-                return;
-            }
-        };
-        let Some(text) = crate::keymap::rebind_text(src.as_deref(), cmd.id(), &chord) else {
-            self.status = format!(
-                "{} does not parse; fix it before recording a shortcut",
-                path.display()
-            );
-            return;
-        };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        // Loaded just below, so it is croft's own write: the config watch
-        // must not reload it and replace the message saying what the
-        // shortcut now runs (#2874).
-        if let Err(e) = crate::config_sync::write_own(&path, text) {
-            self.status = format!("Could not write {}: {e}", path.display());
-            return;
-        }
-        let (map, _) = crate::keymap::Keymap::load_with_warnings(&path);
-        self.keymap = map;
-        self.status = if previous.is_empty() {
-            format!("{chord} now runs \u{201c}{}\u{201d}", cmd.title())
-        } else {
-            format!(
-                "{chord} now runs \u{201c}{}\u{201d} (it ran {})",
-                cmd.title(),
-                quoted_titles(previous)
-            )
-        };
-    }
-
     /// Apply croft's own config files that changed on disk outside croft
     /// (#262): a file that arrived by config sync, or was written by another
     /// tool. Returns true when something was reloaded, for a redraw.
@@ -1452,6 +1504,7 @@ impl App {
     /// applies too.
     pub(super) fn reload_project_snippets(&mut self) {
         self.snippets = load_all_snippets(self.roots.iter());
+        self.refresh_pending_workspace();
         self.watch_project_snippets();
     }
 
@@ -1467,14 +1520,7 @@ impl App {
     /// folder's `.vscode` directory, its `.croft/snippets.json` and its
     /// project snippets files.
     pub(super) fn project_snippet_watch_paths(&self) -> Vec<PathBuf> {
-        let mut paths = Vec::new();
-        for root in self.roots.iter() {
-            paths.push(root.join(".vscode"));
-            // Watched before it exists, so creating or pulling it applies.
-            paths.push(root.join(".croft").join("snippets.json"));
-            paths.extend(crate::snippets::project_files(root));
-        }
-        paths
+        snippet_watch_paths(self.roots.iter())
     }
 
     /// After a save, if the file was one of croft's JSON configs, re-read it so
@@ -1497,6 +1543,9 @@ impl App {
     pub(super) fn reload_config_for_path(&mut self, path: &std::path::Path) {
         // Applied now, so the config watch does not reload it a second time.
         self.config_watch.note(path);
+        if path.file_name() == Some(std::ffi::OsStr::new(".editorconfig")) {
+            self.refresh_open_tabs_editorconfig();
+        }
         if path == crate::keymap::keybindings_path() {
             // The non-reporting loader: this path needs the warnings itself
             // for the status summary below, and `load` would print each one to
@@ -1513,6 +1562,7 @@ impl App {
             self.status = keybindings_reload_status(&warns);
         } else if path == crate::snippets::snippets_path() {
             self.snippets = load_all_snippets(self.roots.iter());
+            self.refresh_pending_workspace();
             self.status =
                 snippets_reload_status(self.snippets.is_broken(), self.snippets.warnings());
         } else if self.is_project_snippets_path(path) {
@@ -1619,7 +1669,11 @@ impl App {
             let path = e.path.as_ref()?;
             (!e.has_non_text_view()
                 && !e.language_picked_by_hand()
-                && e.language() == crate::highlight::lang_for_path(path))
+                && e.language()
+                    == crate::highlight::lang_for_path_and_first_line(
+                        path,
+                        e.lines.first().map(String::as_str),
+                    ))
             .then(|| path.clone())
         };
         let following: Vec<PathBuf> = self
@@ -1632,7 +1686,7 @@ impl App {
             .lsp
             .last_seen
             .keys()
-            .map(|p| (p.clone(), crate::lsp::manager::path_to_language(p)))
+            .map(|p| (p.clone(), self.lsp_language_for_path(p)))
             .collect();
         let empty = std::collections::BTreeMap::new();
         for gone in self
@@ -1649,13 +1703,14 @@ impl App {
         self.files_associations_roots = roots;
         let mut dropped_any = false;
         for (path, before) in servers_before {
-            if crate::lsp::manager::path_to_language(&path) == before {
+            if self.lsp_language_for_path(&path) == before {
                 continue;
             }
             if let Some(lsp) = self.lsp.manager.as_ref() {
                 lsp.close_doc(path.clone());
             }
             self.lsp.last_seen.remove(&path);
+            self.lsp.last_seen_tab.remove(&path);
             dropped_any |= self.lsp.diagnostics.remove(&path).is_some();
             self.code_lens_requested.remove(&path);
         }
@@ -1671,7 +1726,10 @@ impl App {
             let Some(path) = e.path.clone().filter(|p| following.contains(p)) else {
                 continue;
             };
-            let lang = crate::highlight::lang_for_path(&path);
+            let lang = crate::highlight::lang_for_path_and_first_line(
+                &path,
+                e.lines.first().map(String::as_str),
+            );
             if lang != e.language() {
                 e.set_language(lang);
             }
@@ -1697,20 +1755,19 @@ impl App {
     /// startup-read settings still say "next launch".
     pub(super) fn remerge_settings(&mut self) {
         let merged = crate::config_layers::load_merged(Some(self.roots.primary()));
+        let mut paths = config_watch_paths(&merged.chain);
+        paths.extend(self.project_snippet_watch_paths());
+        self.config_watch.set_paths(paths);
+        self.install_merged_settings(merged);
+        self.refresh_pending_workspace();
+    }
+
+    /// Apply a settings snapshot after its watch paths are installed.
+    pub(super) fn install_merged_settings(&mut self, merged: crate::config_layers::MergedConfig) {
         for w in &merged.warnings {
             crate::output::push("Settings", crate::output::OutputLevel::Warn, w);
         }
         self.settings_chain = merged.chain;
-        // The chain follows the primary root and the `extends` targets, so
-        // the watch follows the chain (#1435).
-        // The project snippets stay watched too (#1484).
-        let mut paths = config_watch_paths(&self.settings_chain);
-        for path in self.project_snippet_watch_paths() {
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-        self.config_watch.set_paths(paths);
         self.settings_provenance = merged.provenance;
         self.apply_merged_settings(&merged.prefs);
         self.status = if let Some(error) = &merged.user_config_error {
@@ -1769,8 +1826,10 @@ impl App {
             // into the user's config.
             self.apply_theme_visuals(theme);
         }
-        crate::lsp::config::set_user_args(&p.lsp);
+        crate::ext_manifest::config::set_user_args(&p.lsp);
+        self.lsp.settings = crate::lsp::settings::from_prefs(p, self.workspace_root());
         self.format_on_save = p.format_on_save;
+        self.code_actions_on_save = p.code_actions_on_save.clone();
         self.default_formatter = p.default_formatter.clone();
         self.language_formatters = p.language_formatters.clone();
         self.format_on_type = p.format_on_type;
@@ -1779,7 +1838,7 @@ impl App {
         self.auto_save = p.auto_save;
         self.auto_save_on_focus_change = p.auto_save_on_focus_change;
         self.copy_on_select = p.copy_on_select;
-        self.multi_cursor_persist = p.multi_cursor_persist;
+        self.multi_cursor_persist = p.multi_cursor_persist.0;
         self.apply_project_excludes(p);
         self.tree.set_compact_folders(!p.disable_compact_folders);
         self.apply_file_associations(p);
@@ -1798,11 +1857,15 @@ impl App {
             self.codeql_jobs.cli_setting = p.codeql_cli_path.clone();
             self.resolve_codeql_cli();
         }
+        self.apply_python_interpreter_setting(p);
         // Live like every other pref here (#363): editing a group in
         // config.json takes effect on the next fleet run without a restart.
         self.fleet_groups = p.fleet_groups.clone();
+        self.fleet_timeout_secs = p.fleet_timeout_secs;
         self.code_scanning = p.code_scanning;
         self.multiline_paste_warning = p.terminal_multiline_paste_warning;
+        self.pointer_shape_names = p.pointer_shape_names;
+        self.http_request_timeout_secs = p.http_request_timeout_secs;
         let was_excluded = std::mem::replace(
             &mut self.remote_offer_excluded,
             p.remote_offer_excluded_hosts.clone(),
@@ -1860,6 +1923,7 @@ impl App {
         self.paste_reindent = !p.disable_paste_reindent;
 
         self.save_cleanup = crate::widgets::editor::SaveCleanup::from_prefs(p);
+        self.indent_prefs = p.indentation;
         self.follow_vim_mode_pref(p.vim_mode);
         if !p.disable_inline_blame && !self.inline_blame_enabled {
             // Re-enabling refetches, like toggle_inline_blame.
@@ -1870,6 +1934,7 @@ impl App {
         self.editor.blame_enabled = self.inline_blame_enabled;
         self.indent_guides_enabled = !p.disable_indent_guides;
         self.home_walks_rows = p.home_walks_wrapped_rows;
+        self.word_wrap = p.word_wrap;
         self.bracket_colors_enabled = !p.disable_bracket_colors;
         self.whitespace_mode =
             crate::widgets::editor::WhitespaceMode::from_pref(&p.render_whitespace);
@@ -1913,10 +1978,12 @@ impl App {
             self.refresh_inline_values();
         }
         self.save_before_debug = !p.disable_save_before_debug;
+        self.quick_open_preview = p.quick_open_preview;
         self.explorer_views = ExplorerViewVisibility::from_prefs(p.explorer_views);
         self.set_host_accents(&p.host_accents);
         let old = std::mem::replace(&mut self.applied_settings, p.clone());
         self.apply_changed_startup_settings(&old, p);
+        self.configure_language_servers();
     }
 
     /// The settings a reload applied only at the next start before #2907,
@@ -1924,7 +1991,7 @@ impl App {
     /// [`settings_to_build_with`]) as on every reload. Only on a change: a
     /// session toggle (the PROBLEMS scope, the auto-hide side bar) stays as
     /// the user left it when another setting is saved. `locale`,
-    /// `disabled_extensions`, `layout` and `tour_done` are read once, at start
+    /// `disabled_extensions`, `layout`, `disable_editor_restore` and `tour_done` are read once, at start
     /// (`crate::settings_table::Applies::NextStart`).
     fn apply_changed_startup_settings(
         &mut self,
@@ -1938,11 +2005,14 @@ impl App {
             self.refresh_problems_badge();
         }
         if old.problems_project_scope != p.problems_project_scope {
-            self.problems_project_scope = if p.problems_project_scope.is_empty() {
-                String::from("auto")
+            self.problems_project_scope =
+                Self::project_scope_mode(&p.problems_project_scope).to_string();
+            self.project_check_auto_too_large = false;
+            if Self::project_scope_mode(&self.problems_project_scope) == "off" {
+                self.project_check_auto_due = None;
             } else {
-                p.problems_project_scope.clone()
-            };
+                self.arm_startup_project_check();
+            }
         }
         if old.diff_ignore_whitespace != p.diff_ignore_whitespace {
             // The default a diff opens with; one already open keeps its own.
@@ -1990,10 +2060,25 @@ impl App {
         // failed was never in the file, so it holds for the session.
         for revoked in old.mcp_consented.difference(&p.mcp_consented) {
             self.consented_extensions.remove(revoked);
+            self.consented_manifests.remove(revoked);
+            self.stop_program(revoked);
         }
-        for granted in p.mcp_consented.difference(&old.mcp_consented) {
+        for granted in &p.mcp_consented {
+            let given_for = p.mcp_consented_manifests.get(granted);
+            if old.mcp_consented.contains(granted)
+                && old.mcp_consented_manifests.get(granted) == given_for
+            {
+                continue;
+            }
             self.consented_extensions.insert(granted.clone());
+            match given_for {
+                Some(sha256) => self
+                    .consented_manifests
+                    .insert(granted.clone(), sha256.clone()),
+                None => self.consented_manifests.remove(granted),
+            };
         }
+        self.sync_coloring_programs();
     }
 }
 
@@ -2031,6 +2116,18 @@ pub(super) fn load_snippets(path: &std::path::Path) -> crate::snippets::SnippetS
         crate::output::push("Snippets", crate::output::OutputLevel::Warn, w);
     }
     set
+}
+
+/// The locations that can change a workspace's snippets, including
+/// directories where a new snippet file could appear.
+pub(super) fn snippet_watch_paths<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for root in roots {
+        paths.push(root.join(".vscode"));
+        paths.push(root.join(".croft").join("snippets.json"));
+        paths.extend(crate::snippets::project_files(root));
+    }
+    paths
 }
 
 /// The user's snippets, then each workspace folder's project snippets

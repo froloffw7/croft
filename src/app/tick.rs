@@ -39,6 +39,7 @@ fn status_fingerprint(s: &str) -> u64 {
 /// Run one background pass: every poll and drain, in the order the main loop
 /// has always run them. Each call's own effects (the status line, a panel's
 /// state) happen here; the answer says only whether the screen needs drawing.
+#[inline(never)]
 pub(super) fn tick_background(app: &mut App) -> BackgroundTick {
     let status_before = status_fingerprint(&app.status);
     let (mut changed, symbol_views_settled) = tick_file_changes(app);
@@ -97,8 +98,10 @@ fn tick_file_changes(app: &mut App) -> (bool, bool) {
 /// CodeQL's jobs, search hits, the log index, remote config, pulls and relay
 /// copies, Go to File's line checks, view and hook requests, and the
 /// pull-request and code-scanning polls.
+#[inline(never)]
 fn tick_background_results(app: &mut App) -> bool {
-    let ext_index_changed = app.drain_ext_index_refresh();
+    let ext_index_changed =
+        app.drain_ext_index_refresh() | app.drain_extension_adds() | app.drain_table_asks();
     let codeql_changed = app.drain_codeql_run()
         | app.drain_codeql_ast()
         | app.drain_codeql_model()
@@ -119,11 +122,12 @@ fn tick_background_results(app: &mut App) -> bool {
         | app.drain_codeql_variant_results()
         | app.drain_codeql_variant_export()
         | app.drain_codeql_queries();
-    let search_changed = app.drain_search_results();
+    let search_changed = app.drain_search_results() | app.poll_search_refresh();
     let log_index_changed = app.poll_log_index();
     let remote_changed = app.refresh_remote_if_config_changed();
     let pulls_changed = app.drain_remote_pulls() | app.drain_relay_copies();
     let finder_changed = app.sync_file_finder_open_lines()
+        | app.poll_file_finder_paths()
         | app
             .file_finder
             .as_mut()
@@ -147,17 +151,22 @@ fn tick_background_results(app: &mut App) -> bool {
 
 /// Agent approvals and their ledger, notebook kernels, forwarded ports,
 /// and the people in a shared session.
+#[inline(never)]
 fn tick_agents_and_collaborators(app: &mut App) -> bool {
     app.sync_approval_check();
     app.persist_agent_ledger(false);
     let kernel_changed = app.poll_notebook_kernels();
+    let python_changed = app.poll_python_interpreters();
     let ports_changed = app.drain_ports_and_poll();
+    let preview_changed = app.poll_web_preview();
     let session_presence_changed = app.poll_session_presence();
     let session_typing_changed = app.poll_session_typing();
     let collab_changed = app.poll_collab();
     crate::startup_trace::mark("agents, ports and collaborators polled");
     kernel_changed
+        || python_changed
         || ports_changed
+        || preview_changed
         || session_presence_changed
         || session_typing_changed
         || collab_changed
@@ -166,8 +175,10 @@ fn tick_agents_and_collaborators(app: &mut App) -> bool {
 /// Same-file tabs again, terminal bells, finished blocks and their
 /// outputs, pane labels, agent and fleet events, the terminal session, auto
 /// save and hot exit.
+#[inline(never)]
 fn tick_panes_and_saves(app: &mut App, symbol_views_settled: bool) -> bool {
-    let symbol_views_changed = app.sync_symbol_views() | symbol_views_settled;
+    let symbol_views_changed =
+        app.sync_symbol_views() | symbol_views_settled | app.sync_active_diff_buffer();
     let bells_changed = app.drain_terminal_bells();
     // A block whose command has finished gets its output box (#354).
     let captures_changed = app.settle_block_captures();
@@ -177,6 +188,7 @@ fn tick_panes_and_saves(app: &mut App, symbol_views_settled: bool) -> bool {
     let labels_changed =
         app.refresh_terminal_labels() | app.drain_agent_events() | app.drain_fleet_results();
     app.flush_terminal_session();
+    app.poll_recent_saver();
     let auto_save_changed = app.tick_auto_save();
     let hot_exit_changed = app.tick_hot_exit(std::time::Instant::now());
     // OUTPUT follows its channel while on screen (#2861).
@@ -193,6 +205,7 @@ fn tick_panes_and_saves(app: &mut App, symbol_views_settled: bool) -> bool {
 
 /// Highlighting, pictures baked off the UI thread, and the bookmarks of
 /// closed tabs.
+#[inline(never)]
 fn tick_highlights_and_pictures(app: &mut App) -> bool {
     let highlights_changed = app.poll_highlights();
     // Pictures baked off the UI thread (#1973) go up as they land.
@@ -202,6 +215,7 @@ fn tick_highlights_and_pictures(app: &mut App) -> bool {
         | app.poll_pdf_previews();
     // A closed tab's bookmarks are kept, and come back with its file.
     let bookmarks_changed = app.settle_bookmarks();
+    app.flush_due_marks_save();
     crate::startup_trace::mark("highlights and pictures polled");
     highlights_changed || images_changed || bookmarks_changed
 }
@@ -209,6 +223,7 @@ fn tick_highlights_and_pictures(app: &mut App) -> bool {
 /// Live Run, Markdown previews and the minimap, code lenses, the config
 /// watcher, inline suggestions, review jobs, the connect and install dialogs,
 /// update checks, HTTP replies and redaction reveals.
+#[inline(never)]
 fn tick_watchers_and_dialogs(app: &mut App) -> bool {
     let live_run_changed = app.tick_live_run()
         | app.sync_markdown_side_previews()
@@ -246,6 +261,7 @@ fn sync_language_servers(app: &mut App) {
 
 /// Markdown lint, SARIF results and their marks, git gutters, blame and
 /// provenance.
+#[inline(never)]
 fn tick_lint_gutters_and_blame(app: &mut App) -> bool {
     let markdown_lint_changed = app.sync_markdown_lint();
     let sarif_diagnostics_changed = app.sync_sarif_diagnostics();
@@ -253,7 +269,7 @@ fn tick_lint_gutters_and_blame(app: &mut App) -> bool {
     app.sync_sarif_step_marks();
     app.refresh_sarif_preview();
     let sarif_download_changed = app.poll_sarif_download();
-    app.sync_git_gutters();
+    let gutters_changed = app.sync_git_gutters();
     app.sync_blame();
     let provenance_changed = app.sync_provenance();
     let blame_changed = app.drain_blame()
@@ -264,11 +280,13 @@ fn tick_lint_gutters_and_blame(app: &mut App) -> bool {
     markdown_lint_changed
         || sarif_diagnostics_changed
         || sarif_download_changed
+        || gutters_changed
         || provenance_changed
         || blame_changed
 }
 
 /// The OUTLINE, workspace symbols, and the Explorer's other views.
+#[inline(never)]
 fn tick_outline_and_explorer(app: &mut App) -> bool {
     // Request/refresh the OUTLINE for the active file (after sync_lsp so the
     // edit-seq it reads is current) and advance follow-cursor.
@@ -284,6 +302,7 @@ fn tick_outline_and_explorer(app: &mut App) -> bool {
 }
 
 /// The language servers' replies, each to its own feature.
+#[inline(never)]
 fn tick_language_server_replies(app: &mut App) -> bool {
     app.refresh_semantic_tokens_if_requested();
     app.refresh_inlay_hints_if_requested();
@@ -357,11 +376,12 @@ fn tick_language_server_replies(app: &mut App) -> bool {
 
 /// The debugger, the test runner and its coverage and watch, and the
 /// notice of a red test run.
+#[inline(never)]
 fn tick_debugger_and_tests(app: &mut App) -> bool {
     let dap_changed = app.poll_dap() | app.poll_debug_build() | app.poll_debug_setups();
     let tests_changed = app.test_worker.drain(&mut app.testing)
         | app.drain_pending_test_debug()
-        | app.drain_pending_cargo_launch()
+        | app.drain_pending_program_launch()
         | app.say_why_test_runs_ended();
     // One notification per red run (#358), from the latch the panel
     // sets when a run ends, never per test case.
@@ -384,22 +404,31 @@ fn tick_debugger_and_tests(app: &mut App) -> bool {
 }
 
 /// MCP servers and the pair navigator.
+#[inline(never)]
 fn tick_ai_tools(app: &mut App) -> bool {
     let mcp_changed = app.poll_mcp();
-    let pair_changed =
-        app.maybe_seat_navigator() | app.poll_pair() | app.tick_proactive_navigator();
+    let pair_changed = app.maybe_seat_navigator()
+        | app.recheck_inline_model()
+        | app.poll_pair()
+        | app.tick_proactive_navigator()
+        | app.poll_navigator_models();
     crate::startup_trace::mark("AI tools polled");
     mcp_changed || pair_changed
 }
 
 /// Voice input, hints and Screencast Mode that expire, the zoxide
-/// install, and language-server installs.
+/// install, the jump popup's folder listing and typed-path check, and
+/// language-server installs.
+#[inline(never)]
 fn tick_timers_and_installs(app: &mut App) -> bool {
     let voice_changed = app.drain_voice();
     let zen_hint_changed = app.expire_zen_hint(std::time::Instant::now());
     let cmd_k_changed = app.expire_cmd_k(std::time::Instant::now());
     let screencast_changed = app.screencast.expire(std::time::Instant::now());
-    let zoxide_changed = app.poll_zoxide_install();
+    let zoxide_changed = app.poll_zoxide_install()
+        | app.poll_zoxide_paths()
+        | app.poll_zoxide_path_check()
+        | app.poll_workspace_load();
     // Surface managed language-server install progress in the status bar so
     // the background work (which can take a few seconds) is visible.
     let install_status_changed = match crate::lsp::install::take_status() {
@@ -409,15 +438,33 @@ fn tick_timers_and_installs(app: &mut App) -> bool {
         }
         None => false,
     };
-    // When a managed install finishes, forget the LSP sync state for the
-    // docs that language serves so the next `sync_lsp` re-opens them. That
-    // re-open makes the manager re-probe and spawn the just-installed
-    // server, so "installed" becomes "working" without a further action.
+    // When a managed install finishes, re-probe any missing servers on the
+    // live roots of that language and of every other language its server
+    // serves (#1119) — including when a sibling server (such as ruff
+    // alongside ty) is already running — and forget sync state for open docs
+    // of that language so tabs that opened while zero servers were running
+    // get `didOpen` too.
     let just_installed = crate::lsp::install::take_just_installed();
-    if !just_installed.is_empty() {
-        app.lsp
-            .last_seen
-            .retain(|path, _| !just_installed_covers_path(&just_installed, path));
+    let installed_changed = !just_installed.is_empty();
+    if installed_changed {
+        if let Some(lsp) = app.lsp.manager.as_ref() {
+            for &lang in &just_installed {
+                lsp.probe_installed_servers(lang);
+            }
+        }
+        let covered_open: std::collections::HashSet<PathBuf> = app
+            .editor_layout
+            .all_groups(&app.editor)
+            .flat_map(|g| g.iter_tabs())
+            .filter_map(|tab| {
+                let path = tab.path.as_ref()?;
+                let lang = tab_lsp_language(tab)?;
+                just_installed_covers_lang(&just_installed, lang).then(|| path.clone())
+            })
+            .collect();
+        app.lsp.last_seen.retain(|path, _| {
+            !covered_open.contains(path) && !just_installed_covers_path(&just_installed, path)
+        });
     }
     voice_changed
         || zen_hint_changed
@@ -425,6 +472,7 @@ fn tick_timers_and_installs(app: &mut App) -> bool {
         || screencast_changed
         || zoxide_changed
         || install_status_changed
+        || installed_changed
 }
 
 impl App {
@@ -433,7 +481,8 @@ impl App {
     /// - active CodeQL query runs (`M:SS` elapsed clock)
     /// - active terminal asciicast recordings (`M:SS` elapsed clock)
     /// - agent auto-approval countdowns (`M:SS` remaining)
-    /// - visible F8 performance HUD 1-second samples
+    /// - elapsed time for an in-flight HTTP request (one second)
+    /// - visible performance HUD 1-second samples
     /// - unanswered manual approval checks crossing `CHECK_PATIENCE` (one-shot)
     /// - active SSH workspace offers crossing `SSH_OFFER_TTL` (one-shot)
     /// - collaborator caret name fadeouts (`CARET_LABEL_FADE`, one-shot)
@@ -446,9 +495,14 @@ impl App {
         let codeql = self.codeql_jobs.run.as_ref().map_or(0u128, |(_, since)| {
             u128::from(since.elapsed().as_secs()) + 1
         });
-        let cast = self.recording.as_ref().map_or(0u128, |(_, _, started)| {
-            u128::from(started.elapsed().as_secs()) + 1
-        });
+        let http = self
+            .http_run
+            .as_ref()
+            .map_or(0u128, |run| u128::from(run.started.elapsed().as_secs()) + 1);
+        let cast = self
+            .recording
+            .as_ref()
+            .map_or(0u128, |r| u128::from(r.started.elapsed().as_secs()) + 1);
         let auto_approve = self.auto_approve.as_ref().map_or(0u128, |(_, until)| {
             u128::from(until.saturating_duration_since(now).as_secs()) + 1
         });
@@ -510,5 +564,6 @@ impl App {
             | ((collab_labels & 0x3f) << 52)
             | ((progress_tick & 0xffff) << 36)
             | ((connect_tick & 0xffff) << 20)
+            | (http & 0xf_ffff)
     }
 }

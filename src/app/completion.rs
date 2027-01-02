@@ -184,7 +184,7 @@ impl App {
             result.request_id,
         );
         let filtered = popup.visible_indices().len();
-        crate::lsp::log_file::log(&format!(
+        crate::log_file::log(&format!(
             "popup filter: prefix={prefix:?} server={server_count} visible={filtered}"
         ));
         if popup.visible_is_empty() {
@@ -447,13 +447,23 @@ impl App {
         let Some(path) = self.editor.path.clone() else {
             return;
         };
+        // A typed '(' or ',' asks here, before the next tick's sync. The
+        // server must see the new call before it can pick the argument.
+        if self.lsp.last_seen.get(&path) != Some(&self.editor.edit_seq) {
+            self.sync_lsp();
+        }
         let (line, character) = self
             .editor
             .pos_to_utf16(self.editor.cursor_row, self.editor.cursor_col);
         let Some(lsp) = self.lsp.manager.as_mut() else {
             return;
         };
-        let id = lsp.request_signature_help(path, line, character);
+        let previous = self
+            .signature_help_popup
+            .as_ref()
+            .filter(|p| p.path == path)
+            .and_then(|p| Some((p.source.clone()?, p.active_signature)));
+        let id = lsp.request_signature_help(path, line, character, previous);
         self.signature_help_request_id = Some(id);
         self.signature_help_anchor = Some((
             self.editor.cursor_row,
@@ -475,7 +485,11 @@ impl App {
     /// longer inside a call; a non-empty reply keeps it open with the active
     /// parameter following the caret. Cheap: only runs while a popup is up.
     pub(super) fn refresh_signature_help_if_moved(&mut self) {
-        if self.signature_help_popup.is_none() {
+        let Some(popup) = self.signature_help_popup.as_ref() else {
+            return;
+        };
+        if self.focus != Pane::Editor || self.editor.path.as_ref() != Some(&popup.path) {
+            self.dismiss_signature_help();
             return;
         }
         let now = (
@@ -484,12 +498,6 @@ impl App {
             self.editor.edit_seq,
         );
         if self.signature_help_anchor == Some(now) {
-            return;
-        }
-        // The caret left the editor entirely (focus moved to tree/terminal):
-        // drop the hint rather than re-query against a stale position.
-        if self.focus != Pane::Editor {
-            self.dismiss_signature_help();
             return;
         }
         self.trigger_signature_help();
@@ -506,6 +514,9 @@ impl App {
             if Some(result.request_id) != self.signature_help_request_id {
                 continue;
             }
+            if self.focus != Pane::Editor || self.editor.path.as_ref() != Some(&result.path) {
+                continue;
+            }
             if result.signatures.is_empty() {
                 if self.signature_help_popup.is_some() {
                     self.signature_help_popup = None;
@@ -516,15 +527,18 @@ impl App {
             let Some((cx, cy)) = self.editor.cursor_screen_pos() else {
                 continue;
             };
-            self.signature_help_popup = Some(
-                crate::widgets::signature_help_popup::SignatureHelpPopup::new(
-                    result.signatures,
-                    result.active_signature,
-                    (cx, cy),
-                    result.path,
-                    result.request_id,
-                ),
+            let mut popup = crate::widgets::signature_help_popup::SignatureHelpPopup::new(
+                result.signatures,
+                result.active_signature,
+                (cx, cy),
+                result.path,
+                result.request_id,
             );
+            popup.source = result.source;
+            if let Some(previous) = &self.signature_help_popup {
+                popup.keep_choice(previous);
+            }
+            self.signature_help_popup = Some(popup);
             changed = true;
         }
         changed
@@ -644,7 +658,8 @@ impl App {
         // vim change both go in the change's own step, since Vim takes back
         // all an Insert added with one `u` (#934).
         let in_change = self.editor.undo_group_open();
-        let group = (item.resolve.is_some() && !in_change).then(next_remote_undo_group);
+        let group = ((item.resolve.is_some() || item.is_snippet) && !in_change)
+            .then(next_remote_undo_group);
         self.editor
             .apply_span_edits_as_in(&edits, crate::provenance::Seat::Generated, group);
         self.editor.cursor_row = caret_row.max(0) as usize;
@@ -691,7 +706,7 @@ impl App {
     /// the list (#928); [`Self::apply_resolved_completion`] adds it.
     pub(super) fn request_completion_imports(
         &mut self,
-        item: std::sync::Arc<lsp_types::CompletionItem>,
+        item: std::sync::Arc<crate::lsp::manager::ListedItem>,
         start: (usize, usize),
         undo: ImportUndo,
     ) -> Option<()> {
@@ -1020,6 +1035,102 @@ impl App {
         }
     }
 
+    /// An incompatible local seat must not silently redirect the buffer
+    /// to the cloud just because an API key also exists.
+    pub(super) fn inline_model_for_record(
+        record: Option<crate::session::PairRecord>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<crate::inline_complete::Config, String> {
+        let local = if let Some(r) =
+            record.filter(|r| r.enabled && crate::pair::is_local(r.provider.as_deref()))
+        {
+            let url = r
+                .base_url
+                .unwrap_or_else(|| String::from("http://localhost:11434"));
+            if r.tuning
+                .api
+                .as_deref()
+                .is_some_and(|api| api.eq_ignore_ascii_case("openai"))
+                || crate::pair::local::learned_openai(&url)
+            {
+                return Err(String::from(
+                    "the active local navigator uses an unsupported API for inline suggestions",
+                ));
+            }
+            Some((url, r.model))
+        } else {
+            None
+        };
+        crate::inline_complete::resolve(local, env)
+    }
+
+    /// Resolve the inline-suggestions model backend for this workspace: only an
+    /// active (`enabled`) local `croft pair` seat (`local` or `ollama`) takes
+    /// precedence over `ANTHROPIC_API_KEY` (#1045).
+    pub(super) fn resolve_inline_model(
+        &self,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<crate::inline_complete::Config, String> {
+        Self::inline_model_for_record(
+            crate::session::read_pair_record(&self.pair.record_path),
+            env,
+        )
+    }
+
+    /// Resolve the inline-suggestions model again once the pair record
+    /// changed: the 1s pair-record check (see `maybe_seat_navigator`) flags
+    /// every rewrite, whichever process made it (#1045 review). Whether
+    /// anything changed on screen.
+    pub(super) fn recheck_inline_model(&mut self) -> bool {
+        std::mem::take(&mut self.pair.inline_recheck)
+            && self.refresh_inline_model(|k| std::env::var(k).ok())
+    }
+
+    /// Resolve the inline-suggestions model again after the pair record
+    /// changed (#1045 review). The backend is cached when suggestions are
+    /// turned on, so without this `croft pair --off` (from another process,
+    /// or the palette) left every later typing pause asking the local model;
+    /// a seat turned back on takes precedence again. Nothing to do while
+    /// suggestions are off: turning them on resolves afresh. An answer still
+    /// owed by the old backend is dropped. Whether anything changed.
+    pub(super) fn refresh_inline_model(&mut self, env: impl Fn(&str) -> Option<String>) -> bool {
+        if !self.inline_enabled {
+            return false;
+        }
+        match self.resolve_inline_model(env) {
+            Ok(config) if self.inline_config.as_ref() == Some(&config) => return false,
+            Ok(config) => {
+                // Cleared first: a worker that fails to start leaves no
+                // stale backend behind to ask.
+                self.inline_config = None;
+                self.inline_job = None;
+                self.turn_inline_model_on(config);
+            }
+            // Already answered by the language server alone.
+            Err(_) if self.inline_config.is_none() => return false,
+            Err(why) if self.editor_offers_inline_completion() => {
+                self.inline_config = None;
+                self.inline_job = None;
+                self.inline_asked = None;
+                self.inline_backoff_until = None;
+                self.status = format!(
+                    "Inline suggestions: on from the language server (no model: {why}); Tab accepts, Esc dismisses"
+                );
+            }
+            Err(why) => {
+                self.inline_enabled = false;
+                self.inline_config = None;
+                self.editor.ghost = None;
+                self.inline_job = None;
+                self.inline_lsp = None;
+                self.inline_asked = None;
+                self.inline_backoff_until = None;
+                self.status = format!("Inline suggestions: off (no model: {why})");
+            }
+        }
+        true
+    }
+
     /// Editor: Toggle Inline Suggestions (#607, Cmd+K Shift+G). Turning it on
     /// resolves the backend first and says plainly when there is none; a
     /// file whose language server offers suggestions needs no model.
@@ -1030,23 +1141,15 @@ impl App {
             self.inline_job = None;
             self.inline_lsp = None;
             self.inline_asked = None;
+            self.inline_backoff_until = None;
             self.status = String::from("Inline suggestions: off");
             return;
         }
-        let local =
-            crate::session::read_pair_record(&crate::session::pair_record_path(&self.tree.root))
-                .filter(|r| r.provider.as_deref() == Some("ollama"))
-                .map(|r| {
-                    (
-                        r.base_url
-                            .unwrap_or_else(|| String::from("http://localhost:11434")),
-                        r.model,
-                    )
-                });
-        match crate::inline_complete::resolve(local, |k| std::env::var(k).ok()) {
+        match self.resolve_inline_model(|k| std::env::var(k).ok()) {
             Ok(config) => self.turn_inline_model_on(config),
             Err(why) if self.editor_offers_inline_completion() => {
                 self.inline_config = None;
+                self.inline_backoff_until = None;
                 self.inline_enabled = true;
                 self.status = format!(
                     "Inline suggestions: on from the language server (no model: {why}); Tab accepts, Esc dismisses"
@@ -1132,6 +1235,8 @@ impl App {
             config.model
         );
         self.inline_config = Some(config);
+        self.inline_backoff_until = None;
+        self.inline_asked = None;
         self.inline_enabled = true;
     }
 
@@ -1171,13 +1276,27 @@ impl App {
                 && self.editor.cursor_col == col;
             match done.result {
                 Ok(Some(text)) if still => {
+                    self.inline_backoff_until = None;
                     self.editor.ghost =
                         Some(crate::inline_complete::Ghost::insert(row, col, seq, text));
                     changed = true;
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    self.inline_backoff_until = None;
+                }
                 Err(e) => {
-                    self.status = format!("Inline suggestion: {e}");
+                    if e.connection_refused {
+                        self.inline_backoff_until = Some(
+                            std::time::Instant::now()
+                                + crate::inline_complete::CONNECTION_REFUSED_BACKOFF,
+                        );
+                        self.status = format!(
+                            "Inline suggestion: {} (pausing requests for 60s; toggle to retry)",
+                            e.message
+                        );
+                    } else {
+                        self.status = format!("Inline suggestion: {}", e.message);
+                    }
                     changed = true;
                 }
             }
@@ -1243,11 +1362,35 @@ impl App {
             }
             return changed;
         }
+        if self
+            .inline_backoff_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            return changed;
+        }
         let (Some(worker), Some(config)) = (&self.inline_worker, &self.inline_config) else {
             return changed;
         };
         if worker.is_stopped() {
             return changed;
+        }
+        // The record poll runs only once a second. Between polls an active
+        // local seat can replace the cloud destination, or become incompatible.
+        // Verify the destination before constructing a prompt with buffer text.
+        let record = crate::session::read_pair_record(&self.pair.record_path);
+        let check_destination = matches!(
+            config.backend,
+            crate::inline_complete::Backend::Local { .. }
+        ) || record
+            .as_ref()
+            .is_some_and(|r| r.enabled && crate::pair::is_local(r.provider.as_deref()));
+        if check_destination
+            && Self::inline_model_for_record(record, |k| std::env::var(k).ok())
+                .as_ref()
+                .ok()
+                != Some(config)
+        {
+            return self.refresh_inline_model(|k| std::env::var(k).ok()) || changed;
         }
         let id = self.inline_next_id;
         self.inline_next_id += 1;

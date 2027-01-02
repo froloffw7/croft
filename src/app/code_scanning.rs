@@ -15,14 +15,15 @@ pub(super) fn fetch_sarif_source(url: &str) -> Result<Vec<u8>, String> {
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .get(url)
-        .set("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| match e {
-            ureq::Error::Status(404, _) => String::from("not found (a private repository?)"),
-            ureq::Error::Status(code, _) => format!("HTTP {code}"),
+            ureq::Error::StatusCode(404) => String::from("not found (a private repository?)"),
+            ureq::Error::StatusCode(code) => format!("HTTP {code}"),
             other => other.to_string(),
         })?;
-    crate::net::read_capped(resp.into_reader(), SARIF_SOURCE_CAP).map_err(|e| e.to_string())
+    crate::net::read_capped(resp.into_body().into_reader(), SARIF_SOURCE_CAP)
+        .map_err(|e| e.to_string())
 }
 
 /// How long one code scanning `gh` call may take before it is killed and
@@ -1051,7 +1052,7 @@ impl App {
     /// setting, then drain finished lookups and fetches. Returns true when
     /// something on screen changed.
     pub(super) fn poll_code_scanning(&mut self) -> bool {
-        use crate::sarif::github::CodeScanningMode;
+        use crate::prefs::CodeScanningMode;
         let mut changed = false;
         let mut i = 0;
         while i < self.code_scan_asks.len() {
